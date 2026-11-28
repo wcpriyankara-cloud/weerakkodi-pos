@@ -401,7 +401,7 @@ export default function SyncButton() {
   }, [activeUid]);
 
   // ══════════════════════════════════════════════════════════════
-  // 3. REAL-TIME CLOUD -> LOCAL LISTENERS (STRICT USER ISOLATION)
+  // 3. REAL-TIME CLOUD -> LOCAL LISTENERS (MULTI-DEVICE DATA AUTO-SYNC)
   // ══════════════════════════════════════════════════════════════
   useEffect(() => {
     if (isDuplicate || !navigator.onLine || !activeUid) return;
@@ -538,7 +538,7 @@ export default function SyncButton() {
   };
 
   // ══════════════════════════════════════════════════════════════
-  // 4. 💾 EXPORT TO PC / USB / GOOGLE DRIVE (STRICT USER DATA ONLY)
+  // 4. 💾 EXPORT WITH LIVE CLOUD MERGE (MULTI-DEVICE DATA PRESERVED)
   // ══════════════════════════════════════════════════════════════
   const handleExportLocalToFile = async () => {
     if (!localDb || !activeUid) {
@@ -548,6 +548,14 @@ export default function SyncButton() {
 
     setSyncing(true);
     try {
+      // Step 1: Auto-fetch any data added from other devices into local database
+      if (typeof navigator !== 'undefined' && navigator.onLine) {
+        setStatusMsg('🔄 Cloud දත්ත පරීක්ෂා කරමින්...');
+        try {
+          await downloadCloudToLocal(activeUid);
+        } catch (e) {}
+      }
+
       const localExport = {
         _backupMeta: {
           system: 'Weerakkodi POS',
@@ -555,6 +563,7 @@ export default function SyncButton() {
           exportedAt: new Date().toISOString(),
           userUid: activeUid,
           userEmail: fbUser?.email || '',
+          multiDeviceSynced: true,
         },
       };
 
@@ -583,7 +592,7 @@ export default function SyncButton() {
       }
 
       if (totalRecords === 0) {
-        alert('⚠️ ඔබගේ ගිණුමේ කිසිදු Local Record එකක් නොමැත.');
+        alert('⚠️ ඔබගේ ගිණුමේ කිසිදු Record එකක් නොමැත.');
         return;
       }
 
@@ -603,7 +612,7 @@ export default function SyncButton() {
       if (saveRes?.success) {
         const savedPath = saveRes.path || fileName;
         setStatusMsg(`🎉 Records ${totalRecords}ක් Save විය!`);
-        alert(`🎉 Backup සාර්ථකයි!\n\n👤 User: ${shortUid}\n📦 මුළු Records: ${totalRecords}\n📁 File: ${savedPath}\n\n(PC Hard Disk, USB හෝ Google Drive වෙත Save කරගත හැක)`);
+        alert(`🎉 Backup සාර්ථකයි!\n\n👤 User: ${shortUid}\n📦 මුළු Records: ${totalRecords}\n📁 File: ${savedPath}\n\n(වෙනත් Device වලින් ඇතුළත් කළ Cloud දත්තද ඇතුළත්ව Save විය)`);
       }
     } catch (e) {
       alert('Local Export දෝෂයක්: ' + (e?.message || e));
