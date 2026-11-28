@@ -10,7 +10,7 @@ import {
   query,
   where,
   onSnapshot,
-  getFirestore
+  getFirestore,
 } from 'firebase/firestore';
 import localDb from '@/lib/localDb';
 import { onAuthStateChanged } from 'firebase/auth';
@@ -113,6 +113,59 @@ const safeBulkPut = async (table, records) => {
     if (!isOpen) return;
     await table.bulkPut(records);
   } catch (err) {}
+};
+
+// ══════════════════════════════════════════════════════════════
+// WINDOWS FOLDER & FILE PICKER (PC, USB, GOOGLE DRIVE)
+// ══════════════════════════════════════════════════════════════
+const saveJsonFileWithPicker = async (fileName, jsonContent) => {
+  // 1. Electron Native Save As Dialog
+  if (typeof window !== 'undefined' && window.electronAPI?.saveBackupFile) {
+    try {
+      const res = await window.electronAPI.saveBackupFile({ fileName, content: jsonContent });
+      if (res && res.success) return { success: true, path: res.filePath || fileName };
+      if (res && res.canceled) return { cancelled: true };
+    } catch (e) {
+      console.warn('[SyncButton] Electron save error:', e);
+    }
+  }
+
+  // 2. Windows File System Access API (Save As Dialog: C:, D:, USB, Google Drive)
+  if (typeof window !== 'undefined' && typeof window.showSaveFilePicker === 'function') {
+    try {
+      const handle = await window.showSaveFilePicker({
+        suggestedName: fileName,
+        types: [
+          {
+            description: 'JSON User Backup (*.json)',
+            accept: { 'application/json': ['.json'] },
+          },
+        ],
+      });
+      const writable = await handle.createWritable();
+      await writable.write(jsonContent);
+      await writable.close();
+      return { success: true, path: handle.name };
+    } catch (saveErr) {
+      if (saveErr?.name === 'AbortError') return { cancelled: true };
+    }
+  }
+
+  // 3. Fallback: Browser Download
+  try {
+    const blob = new Blob([jsonContent], { type: 'application/json;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    return { success: true, path: fileName };
+  } catch (err) {
+    return { success: false, error: err?.message || String(err) };
+  }
 };
 
 export default function SyncButton() {
@@ -280,16 +333,16 @@ export default function SyncButton() {
     isSyncingRef.current = true;
     try {
       const syncTargets = [
-        { table: localDb.items,             col: 'items',             idKey: 'id' },
-        { table: localDb.customers,         col: 'customers',         idKey: 'id' },
-        { table: localDb.customerLoans,     col: 'customerLoans',     idKey: 'id' },
-        { table: localDb.invoices,          col: 'invoices',          idKey: 'id' },
-        { table: localDb.purchases,         col: 'purchases',         idKey: 'id' },
+        { table: localDb.items,                             col: 'items',            idKey: 'id' },
+        { table: localDb.customers,                         col: 'customers',        idKey: 'id' },
+        { table: localDb.customerLoans,                     col: 'customerLoans',    idKey: 'id' },
+        { table: localDb.invoices,                          col: 'invoices',         idKey: 'id' },
+        { table: localDb.purchases,                         col: 'purchases',        idKey: 'id' },
         { table: localDb['purchase-returns'] || localDb.purchaseReturns, col: 'purchase-returns', idKey: 'id' },
-        { table: localDb.suppliers,         col: 'suppliers',         idKey: 'id' },
-        { table: localDb.payments,          col: 'payments',          idKey: 'id' },
-        { table: localDb.cashTransactions,  col: 'cashTransactions',  idKey: 'id' },
-        { table: localDb.bankAccounts,      col: 'bankAccounts',      idKey: 'id' },
+        { table: localDb.suppliers,                         col: 'suppliers',        idKey: 'id' },
+        { table: localDb.payments,                          col: 'payments',         idKey: 'id' },
+        { table: localDb.cashTransactions,                  col: 'cashTransactions', idKey: 'id' },
+        { table: localDb.bankAccounts,                      col: 'bankAccounts',      idKey: 'id' },
       ];
 
       const nowIso = new Date().toISOString();
@@ -298,9 +351,9 @@ export default function SyncButton() {
       for (const target of syncTargets) {
         if (!target.table) continue;
         const allLocal = await getSafeDocs(target.table);
-        
-        const unsynced = allLocal.filter(r => 
-          (String(r.uid || r.userId || '').trim() === activeUid || r.uid === 'pos_local_user' || !r.uid) && 
+
+        const unsynced = allLocal.filter((r) =>
+          (String(r.uid || r.userId || '').trim() === activeUid || r.uid === 'pos_local_user' || !r.uid) &&
           isItemUnsynced(r)
         );
 
@@ -348,7 +401,7 @@ export default function SyncButton() {
   }, [activeUid]);
 
   // ══════════════════════════════════════════════════════════════
-  // 3. 🛡️ REAL-TIME CLOUD -> LOCAL LISTENERS (STRICT USER ISOLATION)
+  // 3. REAL-TIME CLOUD -> LOCAL LISTENERS (STRICT USER ISOLATION)
   // ══════════════════════════════════════════════════════════════
   useEffect(() => {
     if (isDuplicate || !navigator.onLine || !activeUid) return;
@@ -361,10 +414,7 @@ export default function SyncButton() {
     const setupListener = (colName, localTable, customMapping) => {
       if (!localTable) return;
       try {
-        const q = query(
-          collection(firestore, colName),
-          where('uid', '==', activeUid)
-        );
+        const q = query(collection(firestore, colName), where('uid', '==', activeUid));
 
         const unsub = onSnapshot(
           q,
@@ -373,7 +423,6 @@ export default function SyncButton() {
             snapshot.docChanges().forEach((change) => {
               if (change.type === 'added' || change.type === 'modified') {
                 const data = change.doc.data();
-                
                 if (String(data.uid || data.userId || '').trim() !== activeUid) return;
 
                 docsToPut.push(
@@ -427,9 +476,7 @@ export default function SyncButton() {
     };
   }, [isDuplicate, activeUid]);
 
-  // ══════════════════════════════════════════════════════════════
-  // 4. CONTINUOUS BACKGROUND AUTO-SYNC LOOP
-  // ══════════════════════════════════════════════════════════════
+  // Continuous background auto-sync loop
   useEffect(() => {
     if (isDuplicate || !activeUid) return;
 
@@ -451,9 +498,6 @@ export default function SyncButton() {
     };
   }, [autoUploadLocalToCloud, downloadCloudToLocal, isDuplicate, activeUid]);
 
-  // ══════════════════════════════════════════════════════════════
-  // 5. MANUAL BI-DIRECTIONAL SYNC NOW HANDLER
-  // ══════════════════════════════════════════════════════════════
   const handleManualSyncNow = async () => {
     if (!activeUid) {
       alert('කරුණාකර පළමුව Login වන්න.');
@@ -494,35 +538,8 @@ export default function SyncButton() {
   };
 
   // ══════════════════════════════════════════════════════════════
-  // BACKUP & RESTORE UTILITIES (SCOPED TO ACTIVE USER)
+  // 4. 💾 EXPORT TO PC / USB / GOOGLE DRIVE (STRICT USER DATA ONLY)
   // ══════════════════════════════════════════════════════════════
-  const saveJsonFileWithPicker = async (fileName, jsonContent) => {
-    if (typeof window !== 'undefined' && 'showSaveFilePicker' in window) {
-      try {
-        const handle = await window.showSaveFilePicker({
-          suggestedName: fileName,
-          types: [{ description: 'JSON Full System Backup', accept: { 'application/json': ['.json'] } }],
-        });
-        const writable = await handle.createWritable();
-        await writable.write(jsonContent);
-        await writable.close();
-        return true;
-      } catch (saveErr) {
-        if (saveErr?.name === 'AbortError') return false;
-      }
-    }
-    const blob = new Blob([jsonContent], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = fileName;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-    return true;
-  };
-
   const handleExportLocalToFile = async () => {
     if (!localDb || !activeUid) {
       alert('කරුණාකර පළමුව Login වන්න.');
@@ -531,40 +548,62 @@ export default function SyncButton() {
 
     setSyncing(true);
     try {
-      const localExport = {};
+      const localExport = {
+        _backupMeta: {
+          system: 'Weerakkodi POS',
+          version: '2.0',
+          exportedAt: new Date().toISOString(),
+          userUid: activeUid,
+          userEmail: fbUser?.email || '',
+        },
+      };
+
       const tables = [
         { name: 'items', table: localDb.items, label: 'Items' },
         { name: 'customers', table: localDb.customers, label: 'Customers' },
         { name: 'customerLoans', table: localDb.customerLoans, label: 'Loans' },
         { name: 'invoices', table: localDb.invoices, label: 'Invoices' },
         { name: 'purchases', table: localDb.purchases, label: 'Purchases' },
+        { name: 'purchase-returns', table: localDb['purchase-returns'] || localDb.purchaseReturns, label: 'Purchase Returns' },
         { name: 'suppliers', table: localDb.suppliers, label: 'Suppliers' },
         { name: 'payments', table: localDb.payments, label: 'Payments' },
         { name: 'cashTransactions', table: localDb.cashTransactions, label: 'Cash Transactions' },
+        { name: 'bankAccounts', table: localDb.bankAccounts, label: 'Bank Accounts' },
       ];
 
       let totalRecords = 0;
       for (const t of tables) {
         if (!t.table) continue;
-        setStatusMsg(`💾 Local ${t.label} කියවමින්...`);
+        setStatusMsg(`💾 ${t.label} කියවමින්...`);
         const docs = await getSafeDocs(t.table);
-        const userDocs = docs.filter(d => String(d.uid || d.userId || '').trim() === activeUid);
+        // STRICT USER ISOLATION
+        const userDocs = docs.filter((d) => d && String(d.uid || d.userId || '').trim() === activeUid);
         localExport[t.name] = userDocs;
         totalRecords += userDocs.length;
       }
 
       if (totalRecords === 0) {
-        alert('⚠️ ඔබගේ ගිණුමේ Local Records නොමැත.');
+        alert('⚠️ ඔබගේ ගිණුමේ කිසිදු Local Record එකක් නොමැත.');
         return;
       }
 
+      const now = new Date();
+      const dateStr = now.toISOString().slice(0, 10);
+      const timeStr = `${String(now.getHours()).padStart(2, '0')}-${String(now.getMinutes()).padStart(2, '0')}`;
       const shortUid = activeUid.slice(0, 8);
-      const fileName = `POS_Backup_${shortUid}_${new Date().toISOString().slice(0, 10)}.json`;
-      const saved = await saveJsonFileWithPicker(fileName, JSON.stringify(localExport, null, 2));
+      const fileName = `POS_Backup_${shortUid}_${dateStr}_${timeStr}.json`;
 
-      if (saved) {
+      const saveRes = await saveJsonFileWithPicker(fileName, JSON.stringify(localExport, null, 2));
+
+      if (saveRes?.cancelled) {
+        setStatusMsg('ℹ️ සුරැකීම අවලංගු විය.');
+        return;
+      }
+
+      if (saveRes?.success) {
+        const savedPath = saveRes.path || fileName;
         setStatusMsg(`🎉 Records ${totalRecords}ක් Save විය!`);
-        alert(`🎉 Backup සාර්ථකයි!\n\n👤 User: ${shortUid}\n📦 මුළු Records: ${totalRecords}\n📄 File: ${fileName}`);
+        alert(`🎉 Backup සාර්ථකයි!\n\n👤 User: ${shortUid}\n📦 මුළු Records: ${totalRecords}\n📁 File: ${savedPath}\n\n(PC Hard Disk, USB හෝ Google Drive වෙත Save කරගත හැක)`);
       }
     } catch (e) {
       alert('Local Export දෝෂයක්: ' + (e?.message || e));
@@ -596,9 +635,11 @@ export default function SyncButton() {
         { key: 'customerLoans', table: localDb.customerLoans, label: 'Loans' },
         { key: 'invoices', table: localDb.invoices, label: 'Invoices' },
         { key: 'purchases', table: localDb.purchases, label: 'Purchases' },
+        { key: 'purchase-returns', table: localDb['purchase-returns'] || localDb.purchaseReturns, label: 'Purchase Returns' },
         { key: 'suppliers', table: localDb.suppliers, label: 'Suppliers' },
         { key: 'payments', table: localDb.payments, label: 'Payments' },
         { key: 'cashTransactions', table: localDb.cashTransactions, label: 'Cash Transactions' },
+        { key: 'bankAccounts', table: localDb.bankAccounts, label: 'Bank Accounts' },
       ];
 
       const CHUNK = 500;
@@ -616,6 +657,7 @@ export default function SyncButton() {
             id,
             docId: id,
             uid: activeUid,
+            userId: activeUid,
             synced: rec.synced ?? 1,
             _synced: rec._synced ?? true,
             _localSaved: false,
@@ -638,7 +680,7 @@ export default function SyncButton() {
 
       if (totalRestored > 0 && confirm('Restore කළ Records Cloud (Firebase) එකටත් Sync කරන්නද?')) {
         for (const { table, records } of restoredByTable) {
-          const flagged = records.map((r) => ({ ...r, synced: 0, _synced: false, uid: activeUid }));
+          const flagged = records.map((r) => ({ ...r, synced: 0, _synced: false, uid: activeUid, userId: activeUid }));
           await safeBulkPut(table, flagged);
         }
         await autoUploadLocalToCloud();
@@ -656,7 +698,7 @@ export default function SyncButton() {
     if (typeof window !== 'undefined' && 'showOpenFilePicker' in window) {
       try {
         const [handle] = await window.showOpenFilePicker({
-          types: [{ description: 'POS JSON Backup', accept: { 'application/json': ['.json'] } }],
+          types: [{ description: 'POS JSON Backup (*.json)', accept: { 'application/json': ['.json'] } }],
           multiple: false,
         });
         const file = await handle.getFile();
@@ -773,7 +815,7 @@ export default function SyncButton() {
             boxShadow: '0 10px 25px rgba(0,0,0,0.25)',
             border: '1px solid #cbd5e1',
             padding: '8px',
-            minWidth: '270px',
+            minWidth: '280px',
             display: 'flex',
             flexDirection: 'column',
             gap: '6px',
@@ -825,13 +867,13 @@ export default function SyncButton() {
             <small style={{ opacity: 0.85 }}>Cloud ➔ PC</small>
           </button>
 
-          {/* Backup to File */}
+          {/* 💾 Backup to File (PC, USB, Google Drive) */}
           <button
             onClick={() => { setShowMenu(false); handleExportLocalToFile(); }}
             disabled={syncing}
             style={{
               padding: '10px 14px',
-              backgroundColor: '#7c3aed',
+              backgroundColor: '#10b981',
               color: '#fff',
               border: 'none',
               borderRadius: '8px',
@@ -844,7 +886,7 @@ export default function SyncButton() {
               fontSize: '13px',
             }}
           >
-            <span>💾 Backup to File</span>
+            <span>💾 Save to PC / USB / Google Drive</span>
             <small style={{ opacity: 0.85 }}>PC ➔ JSON</small>
           </button>
 
