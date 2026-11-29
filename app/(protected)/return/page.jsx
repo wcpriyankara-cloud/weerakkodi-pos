@@ -1,11 +1,12 @@
 'use client';
 // app/(protected)/return/page.jsx
+// ✅ Multi-Tenant Isolation by cleanUid (Dexie + Firestore)
 // ✅ Customer balance read BEFORE return — previousOutstanding/newOutstanding FIXED
+// ✅ customerTransactions integrated for Credit Adjustments (Sync with Customer History)
 // ✅ null instead of 0 for missing balance — allows InvoiceOutputManager fallback
-// ✅ InvoiceOutputManager integrated
-// ✅ Firestore index fallback
-// ✅ Return history with send bill
-// ✅ Multi-Layer PC Hard Disk Storage (Dexie Local DB + Local JSON Hard Disk Backup)
+// ✅ Instant Thermal Print (<0.05s) & WhatsApp options via InvoiceOutputManager
+// ✅ Multi-Layer PC Hard Disk Storage (Dexie Local DB + Local JSON Hard Disk Backup via Electron)
+// ✅ Firestore index fallback & offline resilience
 
 import React, { useState, useEffect, useCallback, useMemo, lazy, Suspense } from 'react';
 import { db } from '@/lib/firebase';
@@ -13,7 +14,7 @@ import { useUserAuth } from '@/context/UserContext';
 import { useLang } from '@/hooks/useLang';
 import {
   collection, query, where, getDocs, getDoc,
-  addDoc, increment, writeBatch, doc,
+  increment, writeBatch, doc,
   serverTimestamp, orderBy, limit,
 } from 'firebase/firestore';
 
@@ -64,11 +65,10 @@ const roundQty = (v) => Math.round(toNum(v) * 100) / 100;
 /* ═══════════════════════════════════════
    LOCAL PC HARD DISK BACKUP HELPER
 ═══════════════════════════════════════ */
-const saveToLocalAndHardDisk = async (returnData, updatedInvoice, affectedItemUpdates, updatedCustomerData) => {
+const saveToLocalAndHardDisk = async (returnData, updatedInvoice, affectedItemUpdates, updatedCustomerData, returnTxDoc) => {
   try {
-    // Clean payload stripping React references and non-serializable objects
     const cleanReturnData = JSON.parse(JSON.stringify(returnData));
-
+    
     // 1. Save to Dexie Local IndexedDB
     if (typeof window !== 'undefined') {
       try {
@@ -79,7 +79,8 @@ const saveToLocalAndHardDisk = async (returnData, updatedInvoice, affectedItemUp
             await localDb.returns.put({
               ...cleanReturnData,
               id: cleanReturnData.returnId || cleanReturnData.id,
-              synced: true,
+              synced: 1,
+              _synced: true,
               updatedAt: new Date().toISOString(),
             });
           }
@@ -92,6 +93,7 @@ const saveToLocalAndHardDisk = async (returnData, updatedInvoice, affectedItemUp
                   await localDb.items.update(itemUpd.id, {
                     stock: itemUpd.stock,
                     currentStock: itemUpd.stock,
+                    'stocks.Main_Store': itemUpd.stock,
                     updatedAt: new Date().toISOString(),
                   });
                 }
@@ -107,6 +109,15 @@ const saveToLocalAndHardDisk = async (returnData, updatedInvoice, affectedItemUp
                 updatedAt: new Date().toISOString(),
               });
             }
+          }
+          // Save Customer Ledger Transaction locally
+          if (localDb.customerTransactions && returnTxDoc) {
+            await localDb.customerTransactions.put({
+              ...JSON.parse(JSON.stringify(returnTxDoc)),
+              synced: 1,
+              _synced: true,
+              updatedAt: new Date().toISOString(),
+            });
           }
           // Update invoice locally
           if (localDb.invoices && updatedInvoice?.id) {
@@ -237,11 +248,13 @@ const buildReturnOutputInvoice = ({ completedReturn, originalInvoice, refundMeth
     completedReturn.originalInvoiceNo ||
     (originalInvoice?.id ? `INV-${originalInvoice.id.slice(0, 8).toUpperCase()}` : '');
   const effectiveRefundMethod = refundMethod || completedReturn.refundMethod || 'cash';
+
   const items = (completedReturn.items || []).map((it, idx) => {
     const qty       = toNum(it.returnQty || it.qty || 1);
     const unitPrice =
       toNum(it.effectivePrice || it.yourPrice || it.sellingPrice) ||
       (qty > 0 ? toNum(it.returnAmount) / qty : 0);
+
     return {
       id:             `${returnId}-${idx}`,
       itemId:         it.itemId || '',
@@ -258,18 +271,21 @@ const buildReturnOutputInvoice = ({ completedReturn, originalInvoice, refundMeth
       photoURL:       it.photoURL || '',
     };
   });
+
   const total   = toNum(completedReturn.totalReturnAmount);
   const remarks = [
     'Sales Return',
     originalNo ? `Original: ${originalNo}` : '',
     completedReturn.reason || '',
   ].filter(Boolean).join(' | ');
+
   const createdAt =
     completedReturn.createdAt?.toDate
       ? completedReturn.createdAt
       : completedReturn.createdAt
         ? { toDate: () => new Date(completedReturn.createdAt) }
         : { toDate: () => new Date() };
+
   const refundMethodLabel =
     effectiveRefundMethod === 'cash'    ? 'Cash Refund'       :
     effectiveRefundMethod === 'credit'  ? 'Credit Adjustment' :
@@ -279,7 +295,6 @@ const buildReturnOutputInvoice = ({ completedReturn, originalInvoice, refundMeth
                   completedReturn.previousOutstanding !== null;
   const hasNext = completedReturn.newOutstanding !== undefined &&
                   completedReturn.newOutstanding !== null;
-
   const prevVal = hasPrev ? toNum(completedReturn.previousOutstanding) : null;
   const nextVal = hasNext ? toNum(completedReturn.newOutstanding)      : null;
 
@@ -368,7 +383,8 @@ const TRANSLATIONS = {
     creditInfo:          'පාරිභෝගිකයාගේ ණය ශේෂයෙන් අඩු කෙරේ',
     items:               'භාණ්ඩ',
     done:                'සම්පූර්ණයි!',
-    sendReturn:          'Return බිල්පත යවන්න',
+    sendReturn:          'WhatsApp / Share',
+    printReturn:         'Print Receipt (මුද්‍රණය)',
     cashCustomer:        'Cash Customer',
     loadingInvoices:     'සියලුම ඉන්වොයිස් පූරණය වෙමින්...',
     totalInvoices:       'මුළු ඉන්වොයිස්',
@@ -381,6 +397,7 @@ const TRANSLATIONS = {
     pastReturns:         'පැරණි Returns',
     noReturns:           'Returns හමු නොවීය',
     sendBill:            'යවන්න',
+    printBill:           'මුද්‍රණය',
     loadingReturns:      'Returns පූරණය වෙමින්...',
     refund:              'ආපසු',
     method:              'ක්‍රමය',
@@ -427,7 +444,8 @@ const TRANSLATIONS = {
     creditInfo:          'Will be deducted from customer credit balance',
     items:               'items',
     done:                'Done!',
-    sendReturn:          'Send Return Bill',
+    sendReturn:          'WhatsApp / Share',
+    printReturn:         'Print Receipt',
     cashCustomer:        'Cash Customer',
     loadingInvoices:     'Loading all invoices...',
     totalInvoices:       'Total invoices',
@@ -439,7 +457,8 @@ const TRANSLATIONS = {
     returnHistory:       'Return History',
     pastReturns:         'Past Returns',
     noReturns:           'No returns found',
-    sendBill:            'Send',
+    sendBill:            'Share',
+    printBill:           'Print',
     loadingReturns:      'Loading returns...',
     refund:              'Refund',
     method:              'Method',
@@ -451,30 +470,32 @@ const TRANSLATIONS = {
 /* ═══════════════════════════════════════
    RETURN HISTORY LIST
 ═══════════════════════════════════════ */
-function ReturnHistoryList({ user, t, onSend }) {
+function ReturnHistoryList({ user, t, onAction }) {
   const [returns,  setReturns ] = useState([]);
   const [loading,  setLoading ] = useState(true);
   const [error,    setError   ] = useState('');
   const [search,   setSearch  ] = useState('');
   const [expanded, setExpanded] = useState(null);
 
+  const cleanUid = useMemo(() => String(user?.uid || user?.userId || '').trim(), [user]);
+
   useEffect(() => {
-    if (!user) return;
+    if (!cleanUid) return;
     const loadReturns = async () => {
       setLoading(true); setError('');
       try {
         const q = query(
           collection(db, 'returns'),
-          where('uid', '==', user.uid),
+          where('uid', '==', cleanUid),
           orderBy('createdAt', 'desc'),
           limit(100)
         );
         const snap = await getDocs(q);
         setReturns(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
       } catch (e) {
-        console.warn('Indexed query failed, fallback:', e.message);
+        console.warn('Indexed query failed, fallback to local/unindexed:', e.message);
         try {
-          const fq = query(collection(db, 'returns'), where('uid', '==', user.uid), limit(200));
+          const fq = query(collection(db, 'returns'), where('uid', '==', cleanUid), limit(200));
           const fs = await getDocs(fq);
           const data = fs.docs.map((d) => ({ id: d.id, ...d.data() }));
           data.sort((a, b) => {
@@ -487,7 +508,11 @@ function ReturnHistoryList({ user, t, onSend }) {
           try {
             const { localDb } = await import('@/lib/localDb');
             if (localDb && localDb.returns) {
-              const localData = await localDb.returns.toArray();
+              // Strictly isolate by cleanUid locally
+              const localData = await localDb.returns
+                .filter((r) => String(r.uid || r.userId || '').trim() === cleanUid)
+                .toArray();
+              localData.sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
               setReturns(localData);
             } else {
               setError(fe.message);
@@ -499,13 +524,19 @@ function ReturnHistoryList({ user, t, onSend }) {
       } finally { setLoading(false); }
     };
     loadReturns();
-  }, [user]);
+  }, [cleanUid]);
 
   const filtered = useMemo(() => {
     const term = normalizeText(search);
     if (!term) return returns;
     return returns.filter((r) => {
-      const hay = [normalizeText(r.customerName), normalizeText(r.customerPhone), normalizeText(r.originalInvoiceNo), String(r.id || '').toLowerCase()].join(' ');
+      const hay = [
+        normalizeText(r.customerName),
+        normalizeText(r.customerPhone),
+        normalizeText(r.originalInvoiceNo),
+        String(r.id || '').toLowerCase(),
+        String(r.returnId || '').toLowerCase(),
+      ].join(' ');
       return term.split(/\s+/).every((w) => hay.includes(w));
     });
   }, [returns, search]);
@@ -543,8 +574,10 @@ function ReturnHistoryList({ user, t, onSend }) {
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           {filtered.map((ret) => {
             const isOpen   = expanded === ret.id;
-            const returnNo = `RTN-${String(ret.id).slice(0, 6).toUpperCase()}`;
+            const retIdStr = String(ret.returnId || ret.id || '');
+            const returnNo = `RTN-${retIdStr.slice(0, 6).toUpperCase()}`;
             const refLabel = ret.refundMethod === 'cash' ? '💵 Cash Refund' : ret.refundMethod === 'credit' ? '🏦 Credit' : '🔄 Exchange';
+
             return (
               <div key={ret.id} style={{ background: 'white', borderRadius: 12, border: '1px solid #fecaca', overflow: 'hidden', boxShadow: '0 1px 4px rgba(0,0,0,0.05)' }}>
                 <div onClick={() => setExpanded(isOpen ? null : ret.id)}
@@ -577,10 +610,17 @@ function ReturnHistoryList({ user, t, onSend }) {
                       ))}
                     </div>
                     {ret.reason && (<div style={{ fontSize: 12, color: '#64748b', fontStyle: 'italic', marginBottom: 10, padding: '6px 10px', background: '#f8fafc', borderRadius: 6 }}>📝 &quot;{ret.reason}&quot;</div>)}
-                    <button onClick={() => onSend(ret)}
-                      style={{ width: '100%', padding: '13px 16px', background: 'linear-gradient(135deg,#dc2626,#b91c1c)', color: 'white', border: 'none', borderRadius: 10, fontWeight: 800, fontSize: 15, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 10 }}>
-                      📤 {t.sendBill}
-                    </button>
+                    
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                      <button onClick={() => onAction(ret, 'print')}
+                        style={{ padding: '11px', background: '#0284c7', color: 'white', border: 'none', borderRadius: 8, fontWeight: 800, fontSize: 13, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
+                        🖨️ {t.printBill}
+                      </button>
+                      <button onClick={() => onAction(ret, 'whatsapp')}
+                        style={{ padding: '11px', background: 'linear-gradient(135deg,#dc2626,#b91c1c)', color: 'white', border: 'none', borderRadius: 8, fontWeight: 800, fontSize: 13, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
+                        💬 {t.sendBill}
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>
@@ -600,6 +640,8 @@ export default function ReturnPage() {
   const { lang } = useLang();
   const t        = useMemo(() => TRANSLATIONS[lang] || TRANSLATIONS.si, [lang]);
 
+  const cleanUid = useMemo(() => String(user?.uid || user?.userId || '').trim(), [user]);
+
   const [allInvoices,     setAllInvoices    ] = useState([]);
   const [invoicesLoading, setInvoicesLoading] = useState(true);
   const [invoicesError,   setInvoicesError  ] = useState('');
@@ -615,6 +657,7 @@ export default function ReturnPage() {
   const [step,            setStep           ] = useState('search');
   const [completedReturn, setCompletedReturn] = useState(null);
   const [outputInvoice,   setOutputInvoice  ] = useState(null);
+  const [outputMode,      setOutputMode     ] = useState('whatsapp');
   const [activeTab,       setActiveTab      ] = useState('new');
 
   const showToast = useCallback((msg) => {
@@ -624,11 +667,11 @@ export default function ReturnPage() {
 
   /* ── Load invoices with local offline fallback ── */
   const loadAllInvoices = useCallback(async () => {
-    if (!user) return;
+    if (!cleanUid) return;
     setInvoicesLoading(true); setInvoicesError('');
     let invoices = [];
     try {
-      const q    = query(collection(db, 'invoices'), where('uid', '==', user.uid));
+      const q    = query(collection(db, 'invoices'), where('uid', '==', cleanUid));
       const snap = await getDocs(q);
       snap.docs.forEach((d) => {
         const data = d.data();
@@ -645,7 +688,11 @@ export default function ReturnPage() {
       try {
         const { localDb } = await import('@/lib/localDb');
         if (localDb && localDb.invoices) {
-          const localInvs = await localDb.invoices.toArray();
+          // Strictly filter by cleanUid
+          const localInvs = await localDb.invoices
+            .filter((inv) => String(inv.uid || inv.userId || '').trim() === cleanUid)
+            .toArray();
+            
           localInvs.forEach((data) => {
             if (data.status === 'draft') return;
             const customerName  = data.customerName  || data.customer?.name  || '';
@@ -668,14 +715,14 @@ export default function ReturnPage() {
       setAllInvoices(invoices);
       setInvoicesLoading(false);
     }
-  }, [user]);
+  }, [cleanUid]);
 
-  useEffect(() => { if (user) loadAllInvoices(); }, [user, loadAllInvoices]);
+  useEffect(() => { if (cleanUid) loadAllInvoices(); }, [cleanUid, loadAllInvoices]);
 
   /* ── Direct ID search ── */
   const searchById = useCallback(async () => {
     const raw = directId.trim();
-    if (!raw || !user) { showToast('Invoice ID ඇතුළත් කරන්න'); return; }
+    if (!raw || !cleanUid) { showToast('Invoice ID ඇතුළත් කරන්න'); return; }
     setDirectSearching(true);
     try {
       const tries = [raw, raw.toUpperCase(), raw.toLowerCase(), raw.replace(/^inv-?/i, ''), raw.replace(/^inv-?/i, '').toUpperCase()];
@@ -686,7 +733,7 @@ export default function ReturnPage() {
       for (const id of tries) {
         try {
           const snap = await getDoc(doc(db, 'invoices', id));
-          if (snap.exists() && snap.data().uid === user.uid) {
+          if (snap.exists() && snap.data().uid === cleanUid) {
             const data = snap.data();
             selectInvoice({ id: snap.id, ...data, customerName: data.customerName || '', customerPhone: data.customerPhone || '', _search: '', _sid: snap.id.slice(0, 6).toLowerCase() });
             return;
@@ -696,7 +743,7 @@ export default function ReturnPage() {
       showToast(`"${raw}" හමු නොවීය`);
     } catch (err) { showToast(err.message); }
     finally { setDirectSearching(false); }
-  }, [directId, user, allInvoices, showToast]);
+  }, [directId, cleanUid, allInvoices, showToast]);
 
   /* ── Filter ── */
   const filteredInvoices = useMemo(() => {
@@ -709,12 +756,18 @@ export default function ReturnPage() {
   const customerSummary = useMemo(() => {
     if (filteredInvoices.length === 0) return null;
     const map = {};
-    filteredInvoices.forEach(inv => { const name = inv.customerName || t.cashCustomer; if (!map[name]) map[name] = { count: 0, total: 0 }; map[name].count++; map[name].total += toNum(inv.netAmount || inv.grandTotal); });
+    filteredInvoices.forEach(inv => {
+      const name = inv.customerName || t.cashCustomer;
+      if (!map[name]) map[name] = { count: 0, total: 0 };
+      map[name].count++;
+      map[name].total += toNum(inv.netAmount || inv.grandTotal);
+    });
     return map;
   }, [filteredInvoices, t.cashCustomer]);
 
   /* ── Select invoice ── */
   const selectInvoice = async (inv) => {
+    if (!inv) return;
     setSelectedInvoice(inv);
     const returnedByLine = {}, returnedByItem = {};
     if (Array.isArray(inv.returnedItems)) {
@@ -724,8 +777,9 @@ export default function ReturnPage() {
         else if (ri.itemId) returnedByItem[ri.itemId] = toNum(returnedByItem[ri.itemId]) + qty;
       });
     }
+
     try {
-      const rq = query(collection(db, 'returns'), where('originalInvoiceId', '==', inv.id), where('uid', '==', user.uid));
+      const rq = query(collection(db, 'returns'), where('originalInvoiceId', '==', inv.id), where('uid', '==', cleanUid));
       const rs = await getDocs(rq);
       const dbByLine = {}, dbByItem = {};
       rs.docs.forEach((rd) => {
@@ -738,14 +792,25 @@ export default function ReturnPage() {
       Object.entries(dbByLine).forEach(([k, v]) => { returnedByLine[k] = Math.max(toNum(returnedByLine[k]), toNum(v)); });
       Object.entries(dbByItem).forEach(([k, v]) => { returnedByItem[k] = Math.max(toNum(returnedByItem[k]), toNum(v)); });
     } catch (e) { console.error('Returns fetch error:', e); }
+
     const items = (inv.items || []).map((item, index) => {
       const itemId = item.itemId || item.id || '', lineKey = buildLineKey(item, index);
       const already = toNum(returnedByLine[lineKey] || returnedByItem[itemId] || 0);
       const originalQty = toNum(item.qty), availableQty = Math.max(0, originalQty - already);
       const effectivePrice = Math.round(getEffectivePrice(item) * 100) / 100;
-      return { ...item, itemId, lineKey, originalQty, alreadyReturned: already, availableQty, returnQty: 0, selected: false, effectivePrice, sourceBatchAllocations: getSourceBatchAllocations(item) };
+      return {
+        ...item, itemId, lineKey, originalQty,
+        alreadyReturned: already, availableQty,
+        returnQty: 0, selected: false,
+        effectivePrice,
+        sourceBatchAllocations: getSourceBatchAllocations(item)
+      };
     });
-    setReturnItems(items); setReturnReason(''); setRefundMethod('cash'); setStep('items');
+
+    setReturnItems(items);
+    setReturnReason('');
+    setRefundMethod('cash');
+    setStep('items');
   };
 
   const toggleItem = (index) => {
@@ -767,7 +832,11 @@ export default function ReturnPage() {
 
   const toggleSelectAll = () => {
     const allSelected = returnItems.every(i => i.selected || i.availableQty === 0);
-    setReturnItems(prev => prev.map(item => ({ ...item, selected: allSelected ? false : item.availableQty > 0, returnQty: allSelected ? 0 : item.availableQty })));
+    setReturnItems(prev => prev.map(item => ({
+      ...item,
+      selected: allSelected ? false : item.availableQty > 0,
+      returnQty: allSelected ? 0 : item.availableQty
+    })));
   };
 
   const itemsToReturn    = useMemo(() => returnItems.filter(i => i.selected && i.returnQty > 0), [returnItems]);
@@ -776,13 +845,14 @@ export default function ReturnPage() {
   const hasBatchRestore  = useMemo(() => itemsToReturn.some(i => Array.isArray(i.sourceBatchAllocations) && i.sourceBatchAllocations.length > 0), [itemsToReturn]);
 
   /* ══════════════════════════════════════════════════════
-     PROCESS RETURN & SAVE TO PC HARD DISK + FIRESTORE
+     PROCESS RETURN & DUAL SAVE (PC HARD DISK + FIRESTORE)
   ══════════════════════════════════════════════════════ */
   const processReturn = async () => {
     if (!itemsToReturn.length) { showToast(t.selectItemsToReturn); return; }
     for (const item of itemsToReturn) {
       if (item.returnQty > item.availableQty) { showToast(`${item.name}: ${t.maxReturnExceeded}`); return; }
     }
+
     setIsProcessing(true);
     try {
       const fbBatch      = writeBatch(db);
@@ -810,20 +880,18 @@ export default function ReturnPage() {
       let customerBalanceBefore = null;
       const customerId     = selectedInvoice.customerId;
       const isCashCustomer = !customerId || customerId === 'CASH_CUSTOMER' || customerId === 'walk-in';
+
       if (!isCashCustomer) {
         try {
           const custSnap = await getDoc(doc(db, 'customers', customerId));
           if (custSnap.exists()) {
             customerBalanceBefore = toNum(custSnap.data().currentBalance ?? 0);
           } else {
-            try {
-              const { localDb } = await import('@/lib/localDb');
-              const localCust = await localDb?.customers?.get(customerId);
-              if (localCust) customerBalanceBefore = toNum(localCust.currentBalance ?? 0);
-            } catch {}
+            const { localDb } = await import('@/lib/localDb');
+            const localCust = await localDb?.customers?.get(customerId);
+            if (localCust) customerBalanceBefore = toNum(localCust.currentBalance ?? 0);
           }
         } catch (e) {
-          console.warn('Customer balance fetch error:', e.message);
           try {
             const { localDb } = await import('@/lib/localDb');
             const localCust = await localDb?.customers?.get(customerId);
@@ -832,7 +900,7 @@ export default function ReturnPage() {
         }
       }
 
-      // Balance AFTER return — only credit refunds change customer balance
+      // Balance AFTER return — only credit refunds reduce customer debt
       const customerBalanceAfter = customerBalanceBefore !== null
         ? (refundMethod === 'credit'
             ? customerBalanceBefore - totalRefund
@@ -841,18 +909,18 @@ export default function ReturnPage() {
 
       const nowIso = new Date().toISOString();
       const returnData = {
-        uid:               user.uid,
-        originalInvoiceId: selectedInvoice.id,
-        originalInvoiceNo: selectedInvoice.invoiceNo || `INV-${selectedInvoice.id.slice(0, 6).toUpperCase()}`,
-        customerId:        selectedInvoice.customerId || '',
-        customerName:      selectedInvoice.customerName || '',
-        customerPhone:     selectedInvoice.customerPhone || '',
-        items:             normalizedReturnItems,
-        totalReturnAmount: totalRefund,
+        uid:                 cleanUid,
+        originalInvoiceId:   selectedInvoice.id,
+        originalInvoiceNo:   selectedInvoice.invoiceNo || `INV-${selectedInvoice.id.slice(0, 6).toUpperCase()}`,
+        customerId:          selectedInvoice.customerId || '',
+        customerName:        selectedInvoice.customerName || '',
+        customerPhone:       selectedInvoice.customerPhone || '',
+        items:               normalizedReturnItems,
+        totalReturnAmount:   totalRefund,
         refundMethod,
-        reason:            returnReason,
-        createdAt:         nowIso,
-        status:            'completed',
+        reason:              returnReason,
+        createdAt:           nowIso,
+        status:              'completed',
         previousOutstanding: customerBalanceBefore,
         newOutstanding:      customerBalanceAfter,
       };
@@ -862,6 +930,33 @@ export default function ReturnPage() {
         ...returnData,
         createdAt: serverTimestamp(),
       });
+
+      /* ── Optional: Customer Transaction Ledger entry for Credit Adjustment ── */
+      let returnTxDoc = null;
+      if (!isCashCustomer && refundMethod === 'credit') {
+        const txDocRef = doc(collection(db, 'customerTransactions'));
+        returnTxDoc = {
+          id: txDocRef.id,
+          uid: cleanUid,
+          customerId,
+          customerName: selectedInvoice.customerName || '',
+          type: 'return_credit',
+          transactionNo: `RTN-${returnDocRef.id.slice(0, 8).toUpperCase()}`,
+          amount: totalRefund,
+          previousBalance: customerBalanceBefore,
+          newBalance: customerBalanceAfter,
+          referenceId: returnDocRef.id,
+          invoiceNo: selectedInvoice.invoiceNo || `INV-${selectedInvoice.id.slice(0, 6).toUpperCase()}`,
+          paymentMethod: 'credit',
+          note: returnReason ? `Return Credit Note: ${returnReason}` : 'Sales Return Credit Adjustment',
+          createdAt: nowIso,
+          synced: 1,
+        };
+        fbBatch.set(txDocRef, {
+          ...returnTxDoc,
+          createdAt: serverTimestamp(),
+        });
+      }
 
       /* ── Batch restore ── */
       const batchRestoreMap   = {};
@@ -908,7 +1003,7 @@ export default function ReturnPage() {
 
       for (const colName of ['purchases', 'purchaseInvoices', 'stockIn']) {
         try {
-          const snap = await getDocs(query(collection(db, colName), where('uid', '==', user.uid)));
+          const snap = await getDocs(query(collection(db, colName), where('uid', '==', cleanUid)));
           snap.docs.forEach((ds) => {
             const refKey = `${colName}/${ds.id}`, data = ds.data(), items = [...(data.items || [])];
             if (batchRestoreMap[refKey]) {
@@ -955,6 +1050,7 @@ export default function ReturnPage() {
           returnLineKey: i.returnLineKey,
         })),
       ];
+
       const allFullyReturned = returnItems.every(item => {
         const nowRet = normalizedReturnItems.find(r => r.returnLineKey === item.lineKey)?.returnQty || 0;
         return roundQty(item.alreadyReturned + nowRet) >= roundQty(item.originalQty);
@@ -983,7 +1079,8 @@ export default function ReturnPage() {
         finalReturn,
         { id: selectedInvoice.id, returnedItems: appendedReturnedItems, returnStatus: allFullyReturned ? 'full' : 'partial' },
         affectedItemUpdates,
-        !isCashCustomer ? { id: customerId, currentBalance: customerBalanceAfter } : null
+        !isCashCustomer ? { id: customerId, currentBalance: customerBalanceAfter } : null,
+        returnTxDoc
       );
 
       setCompletedReturn(finalReturn);
@@ -995,8 +1092,8 @@ export default function ReturnPage() {
         originalInvoice: selectedInvoice,
         refundMethod,
       });
-
       setOutputInvoice(outputInv);
+      setOutputMode('print'); // Automatically prepare for quick thermal print
       loadAllInvoices();
     } catch (error) {
       console.error('Return error:', error);
@@ -1009,29 +1106,30 @@ export default function ReturnPage() {
   const resetForm = () => {
     setSearchText(''); setSelectedInvoice(null); setReturnItems([]);
     setReturnReason(''); setRefundMethod('cash'); setCompletedReturn(null);
-    setDirectId(''); setStep('search');
+    setDirectId(''); setStep('search'); setOutputInvoice(null);
   };
 
-  const handleSendPastReturn = useCallback((returnDoc) => {
+  const handleActionPastReturn = useCallback((returnDoc, mode = 'print') => {
     const outputInv = buildReturnOutputInvoice({
-      completedReturn: { ...returnDoc, returnId: returnDoc.id },
+      completedReturn: { ...returnDoc, returnId: returnDoc.returnId || returnDoc.id },
       originalInvoice: null,
       refundMethod:    returnDoc.refundMethod || 'cash',
     });
     setOutputInvoice(outputInv);
+    setOutputMode(mode);
   }, []);
 
   /* ═══════════════════════════════════════
      RENDER
   ═══════════════════════════════════════ */
   return (
-    <div style={{ maxWidth: 800, margin: '0 auto', padding: 16, backgroundColor: '#f8fafc', minHeight: '100vh' }}>
+    <div style={{ maxWidth: 840, margin: '0 auto', padding: 16, backgroundColor: '#f8fafc', minHeight: '100vh' }}>
       {/* InvoiceOutputManager */}
       {outputInvoice && (
         <Suspense fallback={<div style={{ padding: 20, textAlign: 'center' }}>Loading output bill manager...</div>}>
           <InvoiceOutputManager
             invoice={outputInvoice}
-            initialMode="whatsapp"
+            initialMode={outputMode}
             onClose={() => setOutputInvoice(null)}
           />
         </Suspense>
@@ -1046,7 +1144,7 @@ export default function ReturnPage() {
 
       {/* Header */}
       <div style={{ background: 'linear-gradient(135deg,#dc2626,#b91c1c)', color: 'white', padding: '20px 24px', borderRadius: 16, marginBottom: 20, boxShadow: '0 4px 15px rgba(220,38,38,0.3)' }}>
-        <h2 style={{ margin: 0, fontSize: 22 }}>↩️ {t.pageTitle}</h2>
+        <h2 style={{ margin: 0, fontSize: 22, fontWeight: 900 }}>↩️ {t.pageTitle}</h2>
       </div>
 
       {/* Tabs */}
@@ -1061,8 +1159,8 @@ export default function ReturnPage() {
       {/* HISTORY TAB */}
       {activeTab === 'history' && (
         <div style={{ background: 'white', borderRadius: 16, padding: 20, boxShadow: '0 2px 10px rgba(0,0,0,0.08)' }}>
-          <h3 style={{ margin: '0 0 16px', color: '#dc2626', fontSize: 18 }}>↩️ {t.pastReturns}</h3>
-          <ReturnHistoryList user={user} t={t} onSend={handleSendPastReturn} />
+          <h3 style={{ margin: '0 0 16px', color: '#dc2626', fontSize: 18, fontWeight: 800 }}>↩️ {t.pastReturns}</h3>
+          <ReturnHistoryList user={user} t={t} onAction={handleActionPastReturn} />
         </div>
       )}
 
@@ -1092,7 +1190,7 @@ export default function ReturnPage() {
                     {searchText && (<button onClick={() => setSearchText('')} style={{ position: 'absolute', right: 12, top: '50%', transform: 'translateY(-50%)', background: '#fee2e2', border: 'none', borderRadius: '50%', width: 28, height: 28, cursor: 'pointer', fontSize: 14, color: '#dc2626', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>✕</button>)}
                   </div>
                   <div style={{ background: '#fefce8', border: '1px solid #fde047', borderRadius: 10, padding: 12, marginBottom: 16 }}>
-                    <div style={{ fontSize: 13, color: '#854d0e', marginBottom: 8 }}>🔎 Invoice ID එකෙන් සොයන්න:</div>
+                    <div style={{ fontSize: 13, color: '#854d0e', marginBottom: 8, fontWeight: 700 }}>🔎 Invoice ID එකෙන් සොයන්න:</div>
                     <div style={{ display: 'flex', gap: 8 }}>
                       <input type="text" value={directId} onChange={(e) => setDirectId(e.target.value)} placeholder="Invoice ID"
                         style={{ flex: 1, padding: '10px 12px', borderRadius: 8, border: '1px solid #fde047', fontSize: 14, outline: 'none' }}
@@ -1214,7 +1312,7 @@ export default function ReturnPage() {
           {/* STEP 3: CONFIRM */}
           {step === 'confirm' && (
             <div style={{ background: 'white', borderRadius: 16, padding: 20, boxShadow: '0 2px 10px rgba(0,0,0,0.08)' }}>
-              <h3 style={{ margin: '0 0 16px', color: '#dc2626', fontSize: 20 }}>{t.confirmTitle}</h3>
+              <h3 style={{ margin: '0 0 16px', color: '#dc2626', fontSize: 20, fontWeight: 800 }}>{t.confirmTitle}</h3>
               <div style={{ background: '#f8fafc', padding: 16, borderRadius: 12, border: '1px solid #e2e8f0', marginBottom: 20 }}>
                 <div style={{ fontSize: 13, color: '#64748b', marginBottom: 4 }}>{t.originalInvoice}: <strong style={{ color: '#dc2626' }}>INV-{selectedInvoice.id.slice(0, 6).toUpperCase()}</strong></div>
                 <div style={{ fontSize: 13, color: '#64748b', marginBottom: 12 }}>👤 {selectedInvoice.customerName || t.cashCustomer}</div>
@@ -1263,8 +1361,9 @@ export default function ReturnPage() {
           {step === 'done' && completedReturn && (
             <div style={{ background: 'white', borderRadius: 16, padding: 24, boxShadow: '0 2px 10px rgba(0,0,0,0.08)', textAlign: 'center' }}>
               <div style={{ width: 80, height: 80, borderRadius: '50%', background: '#f0fdf4', border: '3px solid #16a34a', display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto 16px', fontSize: 40 }}>✅</div>
-              <h3 style={{ color: '#16a34a', marginBottom: 8, fontSize: 22 }}>{t.done}</h3>
-              <p style={{ color: '#64748b', fontSize: 14, marginBottom: 24 }}>{t.returnId}: <strong style={{ color: '#dc2626' }}>RTN-{completedReturn.returnId.slice(0, 6).toUpperCase()}</strong></p>
+              <h3 style={{ color: '#16a34a', marginBottom: 8, fontSize: 22, fontWeight: 900 }}>{t.done}</h3>
+              <p style={{ color: '#64748b', fontSize: 14, marginBottom: 24 }}>{t.returnId}: <strong style={{ color: '#dc2626' }}>RTN-{(completedReturn.returnId || completedReturn.id || '').slice(0, 6).toUpperCase()}</strong></p>
+              
               <div style={{ background: '#f8fafc', padding: 18, borderRadius: 12, border: '1px solid #e2e8f0', textAlign: 'left', marginBottom: 24 }}>
                 <div style={{ fontWeight: 'bold', fontSize: 17, marginBottom: 12, textAlign: 'center', color: '#dc2626', paddingBottom: 10, borderBottom: '2px dashed #fecaca' }}>↩️ RETURN CREDIT NOTE</div>
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, fontSize: 13, marginBottom: 12 }}>
@@ -1287,11 +1386,25 @@ export default function ReturnPage() {
                 </div>
                 {completedReturn.reason && (<div style={{ marginTop: 8, fontSize: 12, color: '#64748b', textAlign: 'center', fontStyle: 'italic' }}>&quot;{completedReturn.reason}&quot;</div>)}
               </div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-                <button onClick={resetForm} style={{ padding: 16, background: '#f1f5f9', color: '#64748b', border: 'none', borderRadius: 10, fontSize: 16, fontWeight: 'bold', cursor: 'pointer' }}>↩️ {t.newReturn}</button>
-                <button onClick={() => setOutputInvoice(buildReturnOutputInvoice({ completedReturn, originalInvoice: selectedInvoice, refundMethod }))}
-                  style={{ padding: 16, background: 'linear-gradient(135deg,#dc2626,#b91c1c)', color: 'white', border: 'none', borderRadius: 10, fontSize: 15, fontWeight: 'bold', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 10 }}>
-                  📤 {t.sendReturn}
+
+              {/* Action Buttons: New Return, Print Receipt (<0.05s), WhatsApp */}
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.2fr 1.2fr', gap: 10 }}>
+                <button onClick={resetForm} style={{ padding: 14, background: '#f1f5f9', color: '#64748b', border: 'none', borderRadius: 10, fontSize: 14, fontWeight: 'bold', cursor: 'pointer' }}>
+                  ↩️ {t.newReturn}
+                </button>
+                <button onClick={() => {
+                  setOutputInvoice(buildReturnOutputInvoice({ completedReturn, originalInvoice: selectedInvoice, refundMethod }));
+                  setOutputMode('print');
+                }}
+                  style={{ padding: 14, background: '#0284c7', color: 'white', border: 'none', borderRadius: 10, fontSize: 14, fontWeight: 'bold', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
+                  🖨️ {t.printReturn}
+                </button>
+                <button onClick={() => {
+                  setOutputInvoice(buildReturnOutputInvoice({ completedReturn, originalInvoice: selectedInvoice, refundMethod }));
+                  setOutputMode('whatsapp');
+                }}
+                  style={{ padding: 14, background: 'linear-gradient(135deg,#dc2626,#b91c1c)', color: 'white', border: 'none', borderRadius: 10, fontSize: 14, fontWeight: 'bold', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
+                  💬 {t.sendReturn}
                 </button>
               </div>
             </div>
