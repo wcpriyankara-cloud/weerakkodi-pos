@@ -1,4 +1,8 @@
 'use client';
+// components/SyncButton.jsx · v2.5 (Sales Returns + Customer Transactions + Live Cloud Merge + Draggable Floating UI)
+// 🛡️ Strict Multi-Tenant Isolation: Only logged-in user's data is synced, exported, or restored.
+// 🔄 Continuous 10s auto-sync loop + Real-time onSnapshot + Folder/File Picker JSON export.
+// ✅ Aligned 100% with return/page.jsx and UserCloudBackup.jsx
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { db, auth, getDb, app } from '@/lib/firebase';
@@ -264,7 +268,9 @@ export default function SyncButton() {
       },
       { col: 'customers', table: localDb.customers },
       { col: 'customerLoans', table: localDb.customerLoans },
+      { col: 'customerTransactions', table: localDb.customerTransactions },
       { col: 'invoices', table: localDb.invoices },
+      { col: 'returns', table: localDb.returns }, // ✅ Sales returns
       { col: 'purchases', table: localDb.purchases },
       { col: 'purchase-returns', table: localDb['purchase-returns'] || localDb.purchaseReturns },
       { col: 'suppliers', table: localDb.suppliers },
@@ -333,16 +339,18 @@ export default function SyncButton() {
     isSyncingRef.current = true;
     try {
       const syncTargets = [
-        { table: localDb.items,                             col: 'items',            idKey: 'id' },
-        { table: localDb.customers,                         col: 'customers',        idKey: 'id' },
-        { table: localDb.customerLoans,                     col: 'customerLoans',    idKey: 'id' },
-        { table: localDb.invoices,                          col: 'invoices',         idKey: 'id' },
-        { table: localDb.purchases,                         col: 'purchases',        idKey: 'id' },
+        { table: localDb.items,                                col: 'items',                idKey: 'id' },
+        { table: localDb.customers,                            col: 'customers',            idKey: 'id' },
+        { table: localDb.customerLoans,                        col: 'customerLoans',        idKey: 'id' },
+        { table: localDb.customerTransactions,                 col: 'customerTransactions', idKey: 'id' },
+        { table: localDb.invoices,                             col: 'invoices',             idKey: 'id' },
+        { table: localDb.returns,                              col: 'returns',              idKey: 'id' }, // ✅ Sales returns
+        { table: localDb.purchases,                            col: 'purchases',            idKey: 'id' },
         { table: localDb['purchase-returns'] || localDb.purchaseReturns, col: 'purchase-returns', idKey: 'id' },
-        { table: localDb.suppliers,                         col: 'suppliers',        idKey: 'id' },
-        { table: localDb.payments,                          col: 'payments',         idKey: 'id' },
-        { table: localDb.cashTransactions,                  col: 'cashTransactions', idKey: 'id' },
-        { table: localDb.bankAccounts,                      col: 'bankAccounts',      idKey: 'id' },
+        { table: localDb.suppliers,                            col: 'suppliers',            idKey: 'id' },
+        { table: localDb.payments,                             col: 'payments',             idKey: 'id' },
+        { table: localDb.cashTransactions,                     col: 'cashTransactions',     idKey: 'id' },
+        { table: localDb.bankAccounts,                         col: 'bankAccounts',         idKey: 'id' },
       ];
 
       const nowIso = new Date().toISOString();
@@ -362,7 +370,7 @@ export default function SyncButton() {
         const batch = unsynced.slice(0, 20);
         for (const item of batch) {
           try {
-            const rawId = item[target.idKey] || item.docId || item.localId || item.firestoreId;
+            const rawId = item[target.idKey] || item.returnId || item.docId || item.localId || item.firestoreId;
             if (!rawId) continue;
             const docId = String(rawId).replace(/[/\\#?]/g, '_');
 
@@ -463,7 +471,9 @@ export default function SyncButton() {
     }));
     setupListener('customers', localDb.customers);
     setupListener('customerLoans', localDb.customerLoans);
+    setupListener('customerTransactions', localDb.customerTransactions);
     setupListener('invoices', localDb.invoices);
+    setupListener('returns', localDb.returns); // ✅ Realtime listener for returns
     setupListener('purchases', localDb.purchases);
     setupListener('purchase-returns', localDb['purchase-returns'] || localDb.purchaseReturns);
     setupListener('suppliers', localDb.suppliers);
@@ -548,7 +558,7 @@ export default function SyncButton() {
 
     setSyncing(true);
     try {
-      // Step 1: Auto-fetch any data added from other devices into local database
+      // Auto-fetch any data added from other devices into local database
       if (typeof navigator !== 'undefined' && navigator.onLine) {
         setStatusMsg('🔄 Cloud දත්ත පරීක්ෂා කරමින්...');
         try {
@@ -559,7 +569,7 @@ export default function SyncButton() {
       const localExport = {
         _backupMeta: {
           system: 'Weerakkodi POS',
-          version: '2.0',
+          version: '2.5',
           exportedAt: new Date().toISOString(),
           userUid: activeUid,
           userEmail: fbUser?.email || '',
@@ -571,7 +581,9 @@ export default function SyncButton() {
         { name: 'items', table: localDb.items, label: 'Items' },
         { name: 'customers', table: localDb.customers, label: 'Customers' },
         { name: 'customerLoans', table: localDb.customerLoans, label: 'Loans' },
+        { name: 'customerTransactions', table: localDb.customerTransactions, label: 'Customer Transactions' },
         { name: 'invoices', table: localDb.invoices, label: 'Invoices' },
+        { name: 'returns', table: localDb.returns, label: 'Sales Returns' }, // ✅ Sales returns
         { name: 'purchases', table: localDb.purchases, label: 'Purchases' },
         { name: 'purchase-returns', table: localDb['purchase-returns'] || localDb.purchaseReturns, label: 'Purchase Returns' },
         { name: 'suppliers', table: localDb.suppliers, label: 'Suppliers' },
@@ -630,19 +642,24 @@ export default function SyncButton() {
 
     try {
       const text = await file.text();
-      let parsed;
+      let rawParsed;
       try {
-        parsed = JSON.parse(text);
+        rawParsed = JSON.parse(text);
       } catch {
         alert('⚠️ මෙය වලංගු JSON File එකක් නොවේ!');
         return;
       }
 
+      // Support both { data: { ... } } and flat { items: [ ... ] } formats
+      const parsed = rawParsed.data && typeof rawParsed.data === 'object' ? rawParsed.data : rawParsed;
+
       const restoreMap = [
         { key: 'items', table: localDb.items, label: 'Items' },
         { key: 'customers', table: localDb.customers, label: 'Customers' },
         { key: 'customerLoans', table: localDb.customerLoans, label: 'Loans' },
+        { key: 'customerTransactions', table: localDb.customerTransactions, label: 'Customer Transactions' },
         { key: 'invoices', table: localDb.invoices, label: 'Invoices' },
+        { key: 'returns', table: localDb.returns, label: 'Sales Returns' }, // ✅ Sales returns
         { key: 'purchases', table: localDb.purchases, label: 'Purchases' },
         { key: 'purchase-returns', table: localDb['purchase-returns'] || localDb.purchaseReturns, label: 'Purchase Returns' },
         { key: 'suppliers', table: localDb.suppliers, label: 'Suppliers' },
@@ -660,7 +677,7 @@ export default function SyncButton() {
         if (!records.length || !r.table) continue;
 
         const normalized = records.map((rec, idx) => {
-          const id = String(rec.id || rec.docId || `${r.key}_${Date.now()}_${idx}`);
+          const id = String(rec.id || rec.docId || rec.returnId || `${r.key}_${Date.now()}_${idx}`);
           return {
             ...rec,
             id,
