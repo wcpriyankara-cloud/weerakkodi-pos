@@ -1,63 +1,30 @@
 'use client';
-// components/Customers.jsx · v5.2 (Strict Tenant Isolation + Show All & Unlimited Pagination)
-// ✅ Retains 100% of original UI, Styling, Modals, Contact Picker, Photo Upload & Loans Integration
-// ✅ Strict multi-tenant data isolation: other users' customers NEVER leak or show up
-// ✅ Flexible pagination: 25, 50, 100, 250, 500, 1000 & "Show All (සියල්ල)" view toggle
+// components/Customers.jsx · v7.0 (Complete Edition: Edit, Quick Bill, WhatsApp, Loans, Multi-Device Sync)
+// 🛡️ GUARANTEE: Zero cross-tenant data leakage. Strict Active UID Multi-Tenant Protection.
+// ⚡ Dual Save: Dexie IndexedDB (Offline Hard Disk) + Cloud Firestore. Instant POS Printing.
 
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
-
-// ✅ Safe Firebase import with null fallback
-let db = null;
-let collection, query, where, addDoc, updateDoc, doc, getDocs, getDoc, setDoc;
-let serverTimestamp, increment, onSnapshot, Timestamp, getFirestore;
-
-try {
-  const firestore = require('firebase/firestore');
-  collection = firestore.collection;
-  query = firestore.query;
-  where = firestore.where;
-  addDoc = firestore.addDoc;
-  updateDoc = firestore.updateDoc;
-  doc = firestore.doc;
-  getDocs = firestore.getDocs;
-  getDoc = firestore.getDoc;
-  setDoc = firestore.setDoc;
-  serverTimestamp = firestore.serverTimestamp;
-  increment = firestore.increment;
-  onSnapshot = firestore.onSnapshot;
-  Timestamp = firestore.Timestamp;
-  getFirestore = firestore.getFirestore;
-
-  try {
-    const fb = require('@/lib/firebase');
-    db = fb.db || (fb.default && fb.default.db) || null;
-  } catch {}
-
-  if (db && typeof db._databaseId === 'undefined' && db.type !== 'firestore' && !db.app) {
-    db = null;
-  }
-
-  if (!db && getFirestore) {
-    try {
-      db = getFirestore();
-    } catch (e) {}
-  }
-} catch (e) {
-  console.warn('Firebase SDK running in offline mode.');
-}
-
-const isValidDb = () => {
-  if (!db) return false;
-  if (db.app) return true;
-  if (typeof db._databaseId !== 'undefined') return true;
-  if (db.type === 'firestore') return true;
-  return false;
-};
-
-const canUseCloud = () => typeof navigator !== 'undefined' && navigator.onLine && isValidDb() && collection && query;
-
+import { db, auth } from '@/lib/firebase';
+import {
+  collection,
+  doc,
+  getDocs,
+  getDoc,
+  setDoc,
+  updateDoc,
+  deleteDoc,
+  addDoc,
+  query,
+  where,
+  onSnapshot,
+  serverTimestamp,
+  increment,
+  Timestamp
+} from 'firebase/firestore';
+import { onAuthStateChanged } from 'firebase/auth';
+import { useRouter } from 'next/navigation';
 import { useUserAuth } from '@/context/UserContext';
-import { localDb } from '@/lib/localDb';
+import localDb, { ensureDbOpen } from '@/lib/localDb';
 import { normalizeDate } from '@/lib/utils';
 import InvoiceOutputManager from './InvoiceOutputManager';
 
@@ -100,7 +67,7 @@ const makePortalKey = (name) =>
 const T = {
   si: {
     title: 'පාරිභෝගිකයින්', addNew: 'නව පාරිභෝගිකයෙක්', refresh: '🔄 Refresh',
-    search: 'නම / දුරකථනය සොයන්න...', showCredit: 'ණය ඇති අය පමණක්',
+    search: 'නම / දුරකථනය / NIC සොයන්න...', showCredit: 'ණය ඇති අය පමණක්',
     showAllBtn: '👁️ සියල්ල එකවර පෙන්වන්න', showPaginatedBtn: '📄 පිටු අනුව පෙන්වන්න',
     name: 'නම', mobile: 'දුරකථන', address: 'ලිපිනය', balance: 'ශේෂය', action: 'ක්‍රියා',
     loading: 'පූරණය වෙමින්...', noData: 'පාරිභෝගිකයින් හමු නොවීය',
@@ -126,11 +93,31 @@ const T = {
     activeLoan: '💰 සක්‍රීය ණයක් ඇත',
     importContact: '📱 Contacts වලින් ගන්න',
     contactPickerError: '❌ Contacts ලබාගැනීමට නොහැකි විය.',
-    contactPickerNotSupported: '⚠️ ඔබගේ දුරකථනය මෙම පහසුකම සපයන්නේ නැත.',
+    contactPickerNotSupported: '⚠️ ඔබගේ උපකරණය මෙම පහසුකම සපයන්නේ නැත.',
+    editCustomer: 'තොරතුරු සංස්කරණය',
+    editSuccess: 'පාරිභෝගික තොරතුරු යාවත්කාලීන විය!',
+    quickBill: 'ක්ෂණික බිලක්',
+    issueBill: 'නව බිලක් නිකුත් කිරීම',
+    whatsapp: 'WhatsApp',
+    call: 'ඇමතුමක්',
+    delete: 'ඉවත් කරන්න',
+    confirmDelete: 'මෙම පාරිභෝගිකයා ඉවත් කිරීමට ඔබට සහතිකද?',
+    cannotDeleteWithBal: 'ණය හෝ අතිරේක ශේෂයක් ඇති පාරිභෝගිකයෙකු ඉවත් කළ නොහැක!',
+    deleteSuccess: 'පාරිභෝගිකයා සාර්ථකව ඉවත් කරන ලදී.',
+    itemSearch: 'භාණ්ඩ නම හෝ Barcode සොයන්න...',
+    cartEmpty: 'කරුණාකර අවම වශයෙන් එක් භාණ්ඩයක්වත් තෝරන්න.',
+    billSuccess: 'බිල්පත සාර්ථකව නිකුත් කරන ලදී!',
+    printBill: '🖨️ බිල සකසා Print කරන්න',
+    grossTotal: 'මුළු එකතුව',
+    discount: 'වට්ටම්',
+    netPayable: 'අවසන් එකතුව',
+    payAmount: 'ගෙවූ මුදල',
+    fullPaid: 'සම්පූර්ණ ගෙවීම',
+    fullCredit: 'සම්පූර්ණ ණයට',
   },
   en: {
     title: 'Customers', addNew: 'New Customer', refresh: 'Refresh',
-    search: 'Search Name / Mobile...', showCredit: 'Credit Only',
+    search: 'Search Name / Mobile / NIC...', showCredit: 'Credit Only',
     showAllBtn: '👁️ Show All Customers', showPaginatedBtn: '📄 Paginated View',
     name: 'Name', mobile: 'Mobile', address: 'Address', balance: 'Balance', action: 'Action',
     loading: 'Loading...', noData: 'No customers found',
@@ -157,21 +144,571 @@ const T = {
     importContact: '📱 From Phone Contacts',
     contactPickerError: '❌ Could not retrieve contacts.',
     contactPickerNotSupported: '⚠️ Contact picker is not supported on this device.',
+    editCustomer: 'Edit Customer',
+    editSuccess: 'Customer details updated successfully!',
+    quickBill: 'Quick Bill',
+    issueBill: 'Issue New Bill',
+    whatsapp: 'WhatsApp',
+    call: 'Call',
+    delete: 'Delete',
+    confirmDelete: 'Are you sure you want to delete this customer?',
+    cannotDeleteWithBal: 'Cannot delete customer with non-zero balance!',
+    deleteSuccess: 'Customer deleted successfully.',
+    itemSearch: 'Search Item Name or Barcode...',
+    cartEmpty: 'Please select at least one item.',
+    billSuccess: 'Bill issued successfully!',
+    printBill: '🖨️ Save & Instant Print',
+    grossTotal: 'Gross Total',
+    discount: 'Discount',
+    netPayable: 'Net Payable',
+    payAmount: 'Pay Amount',
+    fullPaid: 'Full Paid',
+    fullCredit: 'Full Credit',
   },
 };
 
 /* ════════════════════════════════════════
-   PAYMENT MODAL
+   IMAGE UPLOAD HELPER
 ════════════════════════════════════════ */
-function PaymentModal({ customer, onClose, onSuccess, t, user }) {
+const handleAddLogoUpload = (e, setTargetState, showToast) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  if (file.size > 5 * 1024 * 1024) { showToast('❌ Image එක විශාල වැඩියි. (Max: 5MB)'); return; }
+  const reader = new FileReader();
+  reader.onload = (event) => {
+    const img = new Image();
+    img.onload = () => {
+      const canvas = document.createElement('canvas');
+      const MAX_WIDTH = 150, MAX_HEIGHT = 150;
+      let width = img.width, height = img.height;
+      if (width > height) { if (width > MAX_WIDTH) { height *= MAX_WIDTH / width; width = MAX_WIDTH; } }
+      else { if (height > MAX_HEIGHT) { width *= MAX_HEIGHT / height; height = MAX_HEIGHT; } }
+      canvas.width = width; canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(img, 0, 0, width, height);
+      canvas.toBlob(async (blob) => {
+        if (!blob) return;
+        try {
+          const formData = new FormData();
+          formData.append('file', blob, 'customer_avatar.jpg');
+          const res = await fetch('https://telegra.ph/upload', { method: 'POST', body: formData });
+          if (!res.ok) throw new Error('Cloud storage failed');
+          const data = await res.json();
+          if (Array.isArray(data) && data[0]?.src) {
+            setTargetState(prev => ({ ...prev, profilePicture: `https://telegra.ph${data[0].src}` }));
+            showToast('✅ Profile Photo එක සාර්ථකව සකසා ගත්තා!');
+          }
+        } catch {
+          setTargetState(prev => ({ ...prev, profilePicture: canvas.toDataURL('image/jpeg', 0.8) }));
+          showToast('⚠️ Cloud upload අසාර්ථකයි. Base64 ලෙස එක් විය.');
+        }
+      }, 'image/jpeg', 0.8);
+    };
+    img.src = event.target.result;
+  };
+  reader.readAsDataURL(file);
+};
+
+/* ════════════════════════════════════════
+   1. EDIT CUSTOMER MODAL
+════════════════════════════════════════ */
+function EditCustomerModal({ customer, onClose, onSuccess, t, activeUid, showToast }) {
+  const [formData, setFormData] = useState({
+    name: customer.name || '',
+    phone: (customer.phone || '').replace(/^\+94/, ''),
+    address: customer.address || '',
+    email: customer.email || '',
+    nic: customer.nic || '',
+    notes: customer.notes || '',
+    profilePicture: customer.profilePicture || '',
+  });
+  const [saving, setSaving] = useState(false);
+
+  const handleUpdate = async (e) => {
+    if (e) e.preventDefault();
+    if (!formData.name.trim()) return alert('නම ඇතුළත් කිරීම අනිවාර්යයි.');
+    if (!formData.phone.trim()) return alert('දුරකථන අංකය ඇතුළත් කරන්න.');
+    setSaving(true);
+    try {
+      const fullPhone = formData.phone.startsWith('+94') ? formData.phone : `+94${formData.phone.replace(/\D/g, '')}`;
+      const updatedCustomer = {
+        ...customer,
+        name: formData.name.trim(),
+        phone: fullPhone,
+        address: formData.address || '',
+        email: formData.email || '',
+        nic: formData.nic || '',
+        notes: formData.notes || '',
+        profilePicture: formData.profilePicture || '',
+        uid: activeUid,
+        synced: 0,
+        updatedAt: new Date().toISOString()
+      };
+
+      await localDb.customers.put(updatedCustomer);
+
+      if (navigator.onLine && db) {
+        try {
+          await setDoc(doc(db, 'customers', customer.id), {
+            ...updatedCustomer,
+            synced: true,
+            updatedAt: serverTimestamp()
+          }, { merge: true });
+          await localDb.customers.update(customer.id, { synced: 1 });
+        } catch (cloudErr) {
+          console.warn('Deferred cloud customer edit:', cloudErr.message);
+        }
+      }
+
+      showToast(t.editSuccess);
+      onSuccess(updatedCustomer);
+      onClose();
+    } catch (err) {
+      alert('Error updating: ' + err.message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div style={S.overlay}>
+      <div style={S.modal}>
+        <div style={S.modalHead}>
+          <h3 style={{ margin: 0, fontSize: 18, color: '#2563eb' }}>✏️ {t.editCustomer}</h3>
+          <button onClick={onClose} style={S.closeBtn}>✕</button>
+        </div>
+        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10, marginBottom: 16 }}>
+          <div style={{ position: 'relative', width: 85, height: 85 }}>
+            {formData.profilePicture ? (
+              <img src={formData.profilePicture} style={{ width: 85, height: 85, borderRadius: '50%', objectFit: 'cover', border: '3px solid #3b82f6' }} alt="" />
+            ) : (
+              <div style={{ width: 85, height: 85, borderRadius: '50%', background: '#f1f5f9', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 28, color: '#94a3b8', border: '1px solid #cbd5e1' }}>👤</div>
+            )}
+            {formData.profilePicture && (
+              <button type="button" onClick={() => setFormData(p => ({ ...p, profilePicture: '' }))}
+                style={{ position: 'absolute', top: 0, right: 0, background: '#ef4444', color: 'white', border: 'none', borderRadius: '50%', width: 22, height: 22, cursor: 'pointer', fontSize: 11, fontWeight: 'bold' }}>✕</button>
+            )}
+          </div>
+          <input type="file" accept="image/*" id="edit-profile-pic-input" style={{ display: 'none' }}
+            onChange={(e) => handleAddLogoUpload(e, setFormData, showToast)} />
+          <button type="button" onClick={() => document.getElementById('edit-profile-pic-input').click()}
+            style={{ padding: '6px 12px', background: '#f1f5f9', border: '1px solid #cbd5e1', borderRadius: 8, fontSize: 12, fontWeight: 700, cursor: 'pointer', color: '#475569' }}>
+            📷 Photo මාරු කරන්න
+          </button>
+        </div>
+        <form onSubmit={handleUpdate} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div>
+            <label style={S.label}>{t.name} *</label>
+            <input style={S.input} value={formData.name} onChange={e => setFormData({ ...formData, name: e.target.value })} required />
+          </div>
+          <div>
+            <label style={S.label}>{t.mobile} *</label>
+            <div style={{ display: 'flex', alignItems: 'center', border: '2px solid #e2e8f0', borderRadius: 10, overflow: 'hidden', background: 'white' }}>
+              <span style={{ padding: '10px 12px', background: '#f1f5f9', fontWeight: 'bold', color: '#475569', fontSize: 14, borderRight: '2px solid #e2e8f0' }}>+94</span>
+              <input style={{ ...S.input, border: 'none', borderRadius: 0, paddingLeft: 8 }} type="tel"
+                value={formData.phone} onChange={e => setFormData({ ...formData, phone: e.target.value.replace(/\D/g, '') })} required />
+            </div>
+          </div>
+          <div>
+            <label style={S.label}>NIC (ජාතික හැඳුනුම්පත් අංකය)</label>
+            <input style={S.input} value={formData.nic} onChange={e => setFormData({ ...formData, nic: e.target.value })} placeholder="NIC Number" />
+          </div>
+          <div>
+            <label style={S.label}>{t.address}</label>
+            <textarea style={{ ...S.input, height: 50, resize: 'vertical' }} value={formData.address} onChange={e => setFormData({ ...formData, address: e.target.value })} />
+          </div>
+          <div style={{ display: 'flex', gap: 10, marginTop: 10 }}>
+            <button type="button" onClick={onClose} style={S.cancelBtn}>{t.cancel}</button>
+            <button type="submit" disabled={saving} style={S.saveBtn}>
+              {saving ? '⏳ සුරකිමින්...' : `💾 ${t.save}`}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+/* ════════════════════════════════════════
+   2. QUICK BILL MODAL (Instant POS Bill)
+════════════════════════════════════════ */
+function QuickBillModal({ customer, onClose, onSuccess, t, user, activeUid, showToast }) {
+  const [itemsList, setItemsList] = useState([]);
+  const [searchTerm, setSearchTerm] = useState('');
+  const [cart, setCart] = useState([]);
+  const [billDiscount, setBillDiscount] = useState('');
+  const [paymentMethod, setPaymentMethod] = useState('cash'); // 'cash' | 'credit' | 'card' | 'bank'
+  const [payAmount, setPayAmount] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    (async () => {
+      try {
+        await ensureDbOpen();
+        const allItems = await localDb.items.toArray();
+        const userItems = allItems.filter(it => it && String(it.uid || it.userId || '').trim() === activeUid);
+        setItemsList(userItems);
+      } catch (e) {
+        console.warn('Item load error:', e);
+      }
+    })();
+  }, [activeUid]);
+
+  const filteredItems = useMemo(() => {
+    if (!searchTerm.trim()) return itemsList.slice(0, 10);
+    const q = searchTerm.toLowerCase();
+    return itemsList.filter(it =>
+      (it.name || it.itemName || '').toLowerCase().includes(q) ||
+      (it.barcode || '').toLowerCase().includes(q)
+    ).slice(0, 15);
+  }, [itemsList, searchTerm]);
+
+  const addToCart = (it) => {
+    setCart(prev => {
+      const existing = prev.find(p => p.id === it.id);
+      if (existing) {
+        return prev.map(p => p.id === it.id ? { ...p, qty: p.qty + 1 } : p);
+      }
+      return [...prev, {
+        id: it.id,
+        name: it.name || it.itemName || 'Item',
+        nameSi: it.nameSi || it.name || '',
+        sellingPrice: nn(it.sellingPrice || it.price),
+        costPrice: nn(it.costPrice),
+        qty: 1,
+        barcode: it.barcode || '',
+        uom: it.uom || 'unit',
+      }];
+    });
+  };
+
+  const updateCartQty = (id, delta) => {
+    setCart(prev => prev.map(p => {
+      if (p.id === id) {
+        const nq = Math.max(1, p.qty + delta);
+        return { ...p, qty: nq };
+      }
+      return p;
+    }));
+  };
+
+  const removeCartItem = (id) => {
+    setCart(prev => prev.filter(p => p.id !== id));
+  };
+
+  const grossTotal = useMemo(() => {
+    return cart.reduce((s, it) => s + (it.sellingPrice * it.qty), 0);
+  }, [cart]);
+
+  const disc = nn(billDiscount);
+  const netPayable = Math.max(0, grossTotal - disc);
+
+  useEffect(() => {
+    if (paymentMethod === 'credit') {
+      setPayAmount('0');
+    } else {
+      setPayAmount((netPayable || 0).toFixed(2));
+    }
+  }, [paymentMethod, netPayable]);
+
+  const handleSaveBill = async () => {
+    if (cart.length === 0) return alert(t.cartEmpty);
+    if (!activeUid) return alert(t.loginRequired);
+    setSaving(true);
+    try {
+      const now = new Date();
+      const dateStr = localDateStr();
+      const timeStr = nowHHMM24();
+      const invoiceNo = `INV-${Date.now().toString(36).toUpperCase()}`;
+      const invId = `inv_${Date.now()}`;
+      const paid = nn(payAmount);
+      const prevBal = nn(customer.currentBalance);
+      const creditPart = Math.max(0, netPayable - paid);
+      const newBal = prevBal + creditPart;
+
+      const invoiceObj = {
+        id: invId,
+        invoiceNo,
+        invoiceCode: invoiceNo,
+        customerId: customer.id,
+        customerName: customer.name || 'Customer',
+        customerPhone: customer.phone || '',
+        customerAddress: customer.address || '',
+        customerBalance: newBal,
+        previousOutstanding: prevBal,
+        newOutstanding: newBal,
+        items: cart.map(it => ({
+          id: it.id,
+          name: it.name,
+          nameSi: it.nameSi,
+          barcode: it.barcode,
+          qty: it.qty,
+          sellingPrice: it.sellingPrice,
+          costPrice: it.costPrice,
+          lineTotal: it.sellingPrice * it.qty,
+          uom: it.uom,
+        })),
+        grossTotal,
+        totalDiscount: disc,
+        billDiscount: disc,
+        netAmount: netPayable,
+        payAmount: paid,
+        balance: creditPart,
+        paymentMethod,
+        paymentStatus: paid >= netPayable ? 'paid' : paid > 0 ? 'partial' : 'credit',
+        date: dateStr,
+        time: timeStr,
+        createdAt: now.toISOString(),
+        updatedAt: now.toISOString(),
+        uid: activeUid,
+        synced: 0,
+        type: 'sale',
+        status: 'completed',
+      };
+
+      // 1. Save local invoice
+      await localDb.invoices.put(invoiceObj);
+
+      // 2. Decrement local stock
+      for (const cit of cart) {
+        try {
+          const itemDoc = await localDb.items.get(cit.id);
+          if (itemDoc) {
+            const curStock = Number(itemDoc.stockQty ?? itemDoc.quantity ?? 0);
+            const nStock = Math.max(0, curStock - cit.qty);
+            await localDb.items.update(cit.id, { stockQty: nStock, quantity: nStock, synced: 0 });
+            if (navigator.onLine && db) {
+              updateDoc(doc(db, 'items', cit.id), { stockQty: nStock, quantity: nStock }).catch(() => {});
+            }
+          }
+        } catch (stkErr) {}
+      }
+
+      // 3. Update customer balance in Dexie
+      if (creditPart > 0) {
+        await localDb.customers.update(customer.id, {
+          currentBalance: newBal,
+          lastInvoiceAt: now.toISOString(),
+          uid: activeUid,
+          updatedAt: now.toISOString(),
+          synced: 0,
+        });
+
+        if (localDb.customerTransactions) {
+          await localDb.customerTransactions.put({
+            id: `txn_${Date.now()}`,
+            uid: activeUid,
+            customerId: customer.id,
+            customerName: customer.name,
+            customerPhone: customer.phone,
+            type: 'credit',
+            amount: creditPart,
+            refNo: invoiceNo,
+            note: `Invoice ${invoiceNo}`,
+            date: dateStr,
+            time: timeStr,
+            createdAt: now.toISOString(),
+            synced: 0,
+          });
+        }
+      }
+
+      // 4. Record cash transaction
+      if (paid > 0 && localDb.cashTransactions) {
+        await localDb.cashTransactions.put({
+          id: `cash_${Date.now()}`,
+          type: 'in',
+          source: 'saleInvoice',
+          category: 'sale',
+          description: `🛒 බිල්පත් අලෙවිය [${customer.name}] - ${invoiceNo}`,
+          amount: paid,
+          paymentMethod,
+          reference: invoiceNo,
+          customerId: customer.id,
+          customerName: customer.name,
+          customerPhone: customer.phone,
+          date: dateStr,
+          time: timeStr,
+          createdAt: now.toISOString(),
+          uid: activeUid,
+          synced: 0,
+        });
+      }
+
+      // 5. Cloud Async save
+      if (navigator.onLine && db) {
+        setTimeout(async () => {
+          try {
+            await setDoc(doc(db, 'invoices', invId), {
+              ...invoiceObj,
+              synced: true,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+            await localDb.invoices.update(invId, { synced: 1 });
+            if (creditPart > 0) {
+              await updateDoc(doc(db, 'customers', customer.id), {
+                currentBalance: increment(creditPart),
+                updatedAt: serverTimestamp(),
+              });
+              await localDb.customers.update(customer.id, { synced: 1 });
+            }
+          } catch (e) {
+            console.warn('Async cloud bill save error:', e.message);
+          }
+        }, 100);
+      }
+
+      showToast(t.billSuccess);
+      onSuccess(invoiceObj);
+      onClose();
+    } catch (err) {
+      alert('Bill Error: ' + err.message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div style={S.overlay}>
+      <div style={{ ...S.modal, maxWidth: 640 }}>
+        <div style={S.modalHead}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <span style={{ fontSize: 22 }}>🧾</span>
+            <div>
+              <h3 style={{ margin: 0, fontSize: 17, color: '#4f46e5' }}>{t.issueBill}</h3>
+              <div style={{ fontSize: 12, color: '#64748b' }}>{customer.name} ({customer.phone})</div>
+            </div>
+          </div>
+          <button onClick={onClose} style={S.closeBtn}>✕</button>
+        </div>
+
+        {/* Search items */}
+        <div style={{ marginBottom: 12 }}>
+          <input
+            type="text"
+            placeholder={t.itemSearch}
+            value={searchTerm}
+            onChange={e => setSearchTerm(e.target.value)}
+            style={{ ...S.input, padding: '10px 14px' }}
+            autoFocus
+          />
+          {searchTerm && (
+            <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 8, marginTop: 4, maxHeight: 150, overflowY: 'auto' }}>
+              {filteredItems.map(it => (
+                <div key={it.id} onClick={() => { addToCart(it); setSearchTerm(''); }}
+                  style={{ padding: '8px 12px', display: 'flex', justifyContent: 'space-between', borderBottom: '1px solid #f1f5f9', cursor: 'pointer', fontSize: 13 }}
+                  onMouseEnter={e => e.currentTarget.style.background = '#e0e7ff'}
+                  onMouseLeave={e => e.currentTarget.style.background = 'transparent'}>
+                  <span style={{ fontWeight: 600 }}>{it.name || it.itemName}</span>
+                  <span style={{ color: '#16a34a', fontWeight: 700 }}>Rs.{fmt(it.sellingPrice || it.price)}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Cart table */}
+        <div style={{ border: '1px solid #e2e8f0', borderRadius: 10, maxHeight: 200, overflowY: 'auto', marginBottom: 14 }}>
+          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
+            <thead>
+              <tr style={{ background: '#f1f5f9', textAlign: 'left' }}>
+                <th style={{ padding: '8px 10px' }}>භාණ්ඩය</th>
+                <th style={{ padding: '8px 10px', textAlign: 'center' }}>Qty</th>
+                <th style={{ padding: '8px 10px', textAlign: 'right' }}>මිල</th>
+                <th style={{ padding: '8px 10px', textAlign: 'right' }}>එකතුව</th>
+                <th style={{ padding: '8px 6px' }}></th>
+              </tr>
+            </thead>
+            <tbody>
+              {cart.length === 0 ? (
+                <tr><td colSpan="5" style={{ padding: 20, textAlign: 'center', color: '#94a3b8' }}>භාණ්ඩ කිසිවක් තෝරා නැත</td></tr>
+              ) : cart.map(c => (
+                <tr key={c.id} style={{ borderBottom: '1px solid #f1f5f9' }}>
+                  <td style={{ padding: '8px 10px', fontWeight: 600 }}>{c.name}</td>
+                  <td style={{ padding: '8px 10px', textAlign: 'center' }}>
+                    <button onClick={() => updateCartQty(c.id, -1)} style={{ padding: '2px 8px', border: '1px solid #cbd5e1', borderRadius: 4, cursor: 'pointer', background: 'white' }}>-</button>
+                    <span style={{ margin: '0 8px', fontWeight: 700 }}>{c.qty}</span>
+                    <button onClick={() => updateCartQty(c.id, 1)} style={{ padding: '2px 8px', border: '1px solid #cbd5e1', borderRadius: 4, cursor: 'pointer', background: 'white' }}>+</button>
+                  </td>
+                  <td style={{ padding: '8px 10px', textAlign: 'right' }}>Rs.{fmt(c.sellingPrice)}</td>
+                  <td style={{ padding: '8px 10px', textAlign: 'right', fontWeight: 700 }}>Rs.{fmt(c.sellingPrice * c.qty)}</td>
+                  <td style={{ padding: '8px 6px', textAlign: 'center' }}>
+                    <button onClick={() => removeCartItem(c.id)} style={{ background: 'none', border: 'none', color: '#ef4444', cursor: 'pointer', fontWeight: 800 }}>✕</button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+
+        {/* Calculation & Payment */}
+        <div style={{ background: '#f8fafc', padding: 14, borderRadius: 12, border: '1px solid #e2e8f0', marginBottom: 14 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6, fontSize: 13 }}>
+            <span>{t.grossTotal}:</span>
+            <b>Rs.{fmt(grossTotal)}</b>
+          </div>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6, fontSize: 13 }}>
+            <span>{t.discount}:</span>
+            <input type="number" placeholder="0.00" value={billDiscount} onChange={e => setBillDiscount(e.target.value)}
+              style={{ width: 100, padding: '4px 8px', borderRadius: 6, border: '1px solid #cbd5e1', textAlign: 'right' }} />
+          </div>
+          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 16, fontWeight: 900, color: '#1e293b', paddingTop: 6, borderTop: '1px dashed #cbd5e1' }}>
+            <span>{t.netPayable}:</span>
+            <span style={{ color: '#4f46e5' }}>Rs.{fmt(netPayable)}</span>
+          </div>
+        </div>
+
+        {/* Payment mode */}
+        <div style={{ display: 'flex', gap: 6, marginBottom: 10 }}>
+          {['cash', 'credit', 'card', 'bank'].map(m => (
+            <button key={m} onClick={() => setPaymentMethod(m)} style={{
+              flex: 1, padding: '8px 4px', borderRadius: 8, cursor: 'pointer', fontSize: 12, fontWeight: 700,
+              border: paymentMethod === m ? '2px solid #4f46e5' : '1px solid #cbd5e1',
+              background: paymentMethod === m ? '#eef2ff' : 'white',
+              color: paymentMethod === m ? '#4f46e5' : '#475569'
+            }}>
+              {m.toUpperCase()}
+            </button>
+          ))}
+        </div>
+
+        <div style={{ display: 'flex', gap: 8, marginBottom: 16, alignItems: 'center' }}>
+          <div style={{ flex: 1 }}>
+            <label style={{ fontSize: 12, fontWeight: 700, color: '#475569' }}>{t.payAmount}:</label>
+            <input type="number" value={payAmount} onChange={e => setPayAmount(e.target.value)}
+              style={{ ...S.input, fontWeight: 800, color: '#16a34a', padding: 10 }} />
+          </div>
+          <button onClick={() => setPayAmount((netPayable || 0).toFixed(2))} style={{ ...S.quickBtn, height: 42, marginTop: 18 }}>
+            ✅ {t.fullPaid}
+          </button>
+          <button onClick={() => { setPaymentMethod('credit'); setPayAmount('0'); }} style={{ ...S.quickBtn, height: 42, marginTop: 18, background: '#fef2f2', borderColor: '#fca5a5', color: '#dc2626' }}>
+            💳 {t.fullCredit}
+          </button>
+        </div>
+
+        <div style={{ display: 'flex', gap: 10 }}>
+          <button onClick={onClose} style={S.cancelBtn}>{t.cancel}</button>
+          <button onClick={handleSaveBill} disabled={saving || cart.length === 0}
+            style={{ ...S.saveBtn, background: 'linear-gradient(135deg,#4f46e5,#4338ca)', opacity: (saving || cart.length === 0) ? 0.6 : 1 }}>
+            {saving ? '⏳ බිල සකසමින්...' : t.printBill}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ════════════════════════════════════════
+   3. PAYMENT MODAL
+════════════════════════════════════════ */
+function PaymentModal({ customer, onClose, onSuccess, t, user, activeUid }) {
   const [amount,      setAmount     ] = useState('');
   const [method,      setMethod     ] = useState('cash');
   const [note,        setNote       ] = useState('');
   const [saving,      setSaving     ] = useState(false);
   const [freshBal,    setFreshBal   ] = useState(null);
   const [fetchingBal, setFetchingBal] = useState(true);
-
-  const activeUid = String(user?.uid || '').trim();
 
   useEffect(() => {
     let active = true;
@@ -184,14 +721,17 @@ function PaymentModal({ customer, onClose, onSuccess, t, user }) {
           setFreshBal(bal);
           if (bal > 0) setAmount((Number(bal) || 0).toFixed(2));
         }
-        if (canUseCloud() && getDoc && doc) {
+        if (navigator.onLine && db) {
           const snap = await getDoc(doc(db, 'customers', customer.id));
           if (!active) return;
           if (snap.exists()) {
-            const bal = nn(snap.data().currentBalance);
-            setFreshBal(bal);
-            if (bal > 0) setAmount((Number(bal) || 0).toFixed(2));
-            await localDb.customers.update(customer.id, { currentBalance: bal, uid: activeUid });
+            const data = snap.data();
+            if (String(data.uid || data.userId || '').trim() === activeUid) {
+              const bal = nn(data.currentBalance);
+              setFreshBal(bal);
+              if (bal > 0) setAmount((Number(bal) || 0).toFixed(2));
+              await localDb.customers.update(customer.id, { currentBalance: bal, uid: activeUid });
+            }
           }
         }
       } catch (e) {
@@ -210,11 +750,9 @@ function PaymentModal({ customer, onClose, onSuccess, t, user }) {
     if (payAmt <= 0) return alert(t.amountReceived);
     if (fetchingBal) return alert('Balance loading...');
     if (!activeUid) return alert(t.loginRequired);
-
     const prevBal = currentBal;
     const newBal  = prevBal - payAmt;
     setSaving(true);
-
     try {
       const refNo    = `PAY${Date.now().toString(36).toUpperCase().slice(-8)}`;
       const dateStr  = localDateStr();
@@ -223,7 +761,6 @@ function PaymentModal({ customer, onClose, onSuccess, t, user }) {
       const now      = new Date();
       let cusTxnId   = `txn_${Date.now()}`;
 
-      // Update Dexie local storage with strict UID and synced: 0
       await localDb.customers.update(customer.id, {
         currentBalance: newBal,
         uid: activeUid,
@@ -251,13 +788,7 @@ function PaymentModal({ customer, onClose, onSuccess, t, user }) {
         });
       }
 
-      if (window.electronAPI?.saveLocalData) {
-        const allLocal = await localDb.customers.toArray();
-        const userCus = allLocal.filter(c => String(c.uid || '').trim() === activeUid);
-        await window.electronAPI.saveLocalData(`customers_${activeUid}.json`, userCus);
-      }
-
-      if (canUseCloud() && addDoc && updateDoc && doc) {
+      if (navigator.onLine && db) {
         try {
           const cusTxnRef = await addDoc(collection(db, 'customerTransactions'), {
             uid: activeUid,
@@ -276,14 +807,12 @@ function PaymentModal({ customer, onClose, onSuccess, t, user }) {
             time: timeStr,
           });
           cusTxnId = cusTxnRef.id;
-
           await updateDoc(doc(db, 'customers', customer.id), {
             currentBalance: increment(-payAmt),
             uid: activeUid,
             lastPaymentAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
-
           await addDoc(collection(db, `users/${activeUid}/cashTransactions`), {
             type: 'in',
             source: 'invoicePayment',
@@ -308,7 +837,6 @@ function PaymentModal({ customer, onClose, onSuccess, t, user }) {
             uid: activeUid,
             isAutomatic: true,
           });
-
           await localDb.customers.update(customer.id, { synced: 1 });
         } catch (cloudErr) {
           console.warn("Deferred cloud payment registration:", cloudErr.message);
@@ -394,14 +922,6 @@ function PaymentModal({ customer, onClose, onSuccess, t, user }) {
                 </button>
               ))}
             </div>
-            {nn(amount) > 0 && (
-              <div style={{ marginTop: 8, padding: '8px 12px', background: '#f0fdf4', borderRadius: 8, border: '1px solid #bbf7d0', display: 'flex', justifyContent: 'space-between' }}>
-                <span style={{ fontSize: 12, color: '#64748b' }}>{t.newBalance}:</span>
-                <span style={{ fontWeight: 800, color: '#16a34a', fontSize: 16 }}>
-                  Rs.{fmt(currentBal - nn(amount))}
-                </span>
-              </div>
-            )}
           </div>
           <div style={{ marginBottom: 14 }}>
             <label style={S.label}>{t.paymentMethod}</label>
@@ -427,9 +947,6 @@ function PaymentModal({ customer, onClose, onSuccess, t, user }) {
             <input type="text" value={note} onChange={(e) => setNote(e.target.value)}
               style={S.input} placeholder="ගෙවීම් විස්තරය..." />
           </div>
-          <div style={{ marginBottom: 16, padding: '10px 14px', background: '#eff6ff', borderRadius: 10, border: '1px solid #bfdbfe', fontSize: 12, color: '#1e40af' }}>
-            ℹ️ {t.paymentInfoMsg}
-          </div>
           <div style={{ display: 'flex', gap: 10 }}>
             <button onClick={onClose} style={S.cancelBtn}>{t.cancel}</button>
             <button onClick={handleSave} disabled={saving || nn(amount) <= 0 || fetchingBal}
@@ -444,16 +961,14 @@ function PaymentModal({ customer, onClose, onSuccess, t, user }) {
 }
 
 /* ════════════════════════════════════════
-   CREDIT MODAL
+   4. CREDIT MODAL
 ════════════════════════════════════════ */
-function CreditModal({ customer, onClose, onSuccess, t, user }) {
+function CreditModal({ customer, onClose, onSuccess, t, user, activeUid }) {
   const [amount,      setAmount     ] = useState('');
   const [note,        setNote       ] = useState('');
   const [saving,      setSaving     ] = useState(false);
   const [freshBal,    setFreshBal   ] = useState(null);
   const [fetchingBal, setFetchingBal] = useState(true);
-
-  const activeUid = String(user?.uid || '').trim();
 
   useEffect(() => {
     let active = true;
@@ -464,12 +979,17 @@ function CreditModal({ customer, onClose, onSuccess, t, user }) {
         if (active && localRecord) {
           setFreshBal(nn(localRecord.currentBalance));
         }
-        if (canUseCloud() && getDoc && doc) {
+        if (navigator.onLine && db) {
           const snap = await getDoc(doc(db, 'customers', customer.id));
           if (!active) return;
-          const bal = snap.exists() ? nn(snap.data().currentBalance) : nn(customer.currentBalance);
-          setFreshBal(bal);
-          await localDb.customers.update(customer.id, { currentBalance: bal, uid: activeUid });
+          if (snap.exists()) {
+            const data = snap.data();
+            if (String(data.uid || data.userId || '').trim() === activeUid) {
+              const bal = nn(data.currentBalance);
+              setFreshBal(bal);
+              await localDb.customers.update(customer.id, { currentBalance: bal, uid: activeUid });
+            }
+          }
         }
       } catch {
         setFreshBal(nn(customer.currentBalance));
@@ -487,11 +1007,9 @@ function CreditModal({ customer, onClose, onSuccess, t, user }) {
     if (creditAmt <= 0) return alert('Enter valid amount');
     if (fetchingBal) return alert('Balance loading...');
     if (!activeUid) return alert(t.loginRequired);
-
     const prevBal = currentBal;
     const newBal  = prevBal + creditAmt;
     setSaving(true);
-
     try {
       const refNo   = `CRD${Date.now().toString(36).toUpperCase().slice(-8)}`;
       const dateStr = localDateStr();
@@ -500,7 +1018,6 @@ function CreditModal({ customer, onClose, onSuccess, t, user }) {
       const now     = new Date();
       let cusTxnId  = `txn_${Date.now()}`;
 
-      // Update Dexie with synced: 0 and strict UID
       await localDb.customers.update(customer.id, {
         currentBalance: newBal,
         uid: activeUid,
@@ -528,13 +1045,7 @@ function CreditModal({ customer, onClose, onSuccess, t, user }) {
         });
       }
 
-      if (window.electronAPI?.saveLocalData) {
-        const allLocal = await localDb.customers.toArray();
-        const userCus = allLocal.filter(c => String(c.uid || '').trim() === activeUid);
-        await window.electronAPI.saveLocalData(`customers_${activeUid}.json`, userCus);
-      }
-
-      if (canUseCloud() && addDoc && updateDoc && doc) {
+      if (navigator.onLine && db) {
         try {
           const cusTxnRef = await addDoc(collection(db, 'customerTransactions'), {
             uid: activeUid,
@@ -551,16 +1062,14 @@ function CreditModal({ customer, onClose, onSuccess, t, user }) {
             timestamp: nowTs,
             date: dateStr,
             time: timeStr,
-            createdBy: user.email || 'Unknown',
+            createdBy: user?.email || 'Unknown',
           });
           cusTxnId = cusTxnRef.id;
-
           await updateDoc(doc(db, 'customers', customer.id), {
             currentBalance: increment(creditAmt),
             uid: activeUid,
             updatedAt: serverTimestamp(),
           });
-
           await addDoc(collection(db, `users/${activeUid}/cashTransactions`), {
             type: 'out', source: 'customerCredit', category: 'customerCredit',
             description: `👤 ${customer.name || 'Customer'} — ණය ලබාදීම${note ? ' | ' + note : ''}`,
@@ -573,7 +1082,6 @@ function CreditModal({ customer, onClose, onSuccess, t, user }) {
             createdAt: serverTimestamp(), createdBy: user?.email || '',
             uid: activeUid, isAutomatic: true,
           });
-
           await localDb.customers.update(customer.id, { synced: 1 });
         } catch (cloudErr) {
           console.warn("Deferred cloud credit registration:", cloudErr.message);
@@ -648,22 +1156,11 @@ function CreditModal({ customer, onClose, onSuccess, t, user }) {
             <input type="number" autoFocus placeholder="0.00"
               value={amount} onChange={(e) => setAmount(e.target.value)}
               style={{ ...S.input, fontSize: 24, fontWeight: 'bold', color: '#dc2626', textAlign: 'center', padding: 16 }} />
-            {nn(amount) > 0 && (
-              <div style={{ marginTop: 8, padding: '8px 12px', background: '#fef2f2', borderRadius: 8, border: '1px solid #fecaca', display: 'flex', justifyContent: 'space-between' }}>
-                <span style={{ fontSize: 12, color: '#64748b' }}>{t.newBalance}:</span>
-                <span style={{ fontWeight: 800, color: '#dc2626', fontSize: 16 }}>
-                  Rs.{fmt(currentBal + nn(amount))}
-                </span>
-              </div>
-            )}
           </div>
           <div style={{ marginBottom: 16 }}>
             <label style={S.label}>{t.creditNote}</label>
             <input type="text" value={note} onChange={(e) => setNote(e.target.value)}
               style={S.input} placeholder="භාණ්ඩ / සේවා විස්තරය..." />
-          </div>
-          <div style={{ marginBottom: 16, padding: '10px 14px', background: '#fffbeb', borderRadius: 10, border: '1px solid #fde68a', fontSize: 12, color: '#92400e' }}>
-            ℹ️ {t.creditInfoMsg}
           </div>
           <div style={{ display: 'flex', gap: 10 }}>
             <button onClick={onClose} style={S.cancelBtn}>{t.cancel}</button>
@@ -679,56 +1176,22 @@ function CreditModal({ customer, onClose, onSuccess, t, user }) {
 }
 
 /* ════════════════════════════════════════
-   IMAGE UPLOAD HELPER
-════════════════════════════════════════ */
-const handleAddLogoUpload = (e, setNewCust, showToast) => {
-  const file = e.target.files?.[0];
-  if (!file) return;
-  if (file.size > 5 * 1024 * 1024) { showToast('❌ Image එක විශාල වැඩියි. (Max: 5MB)'); return; }
-  const reader = new FileReader();
-  reader.onload = (event) => {
-    const img = new Image();
-    img.onload = () => {
-      const canvas = document.createElement('canvas');
-      const MAX_WIDTH = 150, MAX_HEIGHT = 150;
-      let width = img.width, height = img.height;
-      if (width > height) { if (width > MAX_WIDTH) { height *= MAX_WIDTH / width; width = MAX_WIDTH; } }
-      else { if (height > MAX_HEIGHT) { width *= MAX_HEIGHT / height; height = MAX_HEIGHT; } }
-      canvas.width = width; canvas.height = height;
-      const ctx = canvas.getContext('2d');
-      ctx.drawImage(img, 0, 0, width, height);
-      canvas.toBlob(async (blob) => {
-        if (!blob) return;
-        try {
-          const formData = new FormData();
-          formData.append('file', blob, 'customer_avatar.jpg');
-          const res = await fetch('https://telegra.ph/upload', { method: 'POST', body: formData });
-          if (!res.ok) throw new Error('Cloud storage failed');
-          const data = await res.json();
-          if (Array.isArray(data) && data[0]?.src) {
-            setNewCust(prev => ({ ...prev, profilePicture: `https://telegra.ph${data[0].src}` }));
-            showToast('✅ Profile Photo එක සාර්ථකව සකසා ගත්තා!');
-          }
-        } catch {
-          setNewCust(prev => ({ ...prev, profilePicture: canvas.toDataURL('image/jpeg', 0.8) }));
-          showToast('⚠️ Cloud upload අසාර්ථකයි. Base64 ලෙස එක් විය.');
-        }
-      }, 'image/jpeg', 0.8);
-    };
-    img.src = event.target.result;
-  };
-  reader.readAsDataURL(file);
-};
-
-/* ════════════════════════════════════════
    MAIN COMPONENT
 ════════════════════════════════════════ */
 export default function Customers({ lang = 'si' }) {
   const t = T[lang] || T.si;
-  const { user, loading: authLoading } = useUserAuth();
-  const activeUid = String(user?.uid || '').trim();
+  const router = useRouter();
+  const { user: contextUser, loading: authLoading } = useUserAuth();
+  
+  const [fbUser, setFbUser] = useState(auth?.currentUser || null);
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (u) => setFbUser(u));
+    return () => unsub();
+  }, []);
+  const activeUser = fbUser || contextUser || auth?.currentUser || null;
+  const activeUid = String(activeUser?.uid || activeUser?.id || '').trim();
 
-  const [customers,      setCustomers    ] = useState([]);
+  const [rawCustomers,   setRawCustomers ] = useState([]);
   const [activeLoans,    setActiveLoans  ] = useState([]);
   const [loading,        setLoading      ] = useState(true);
   const [lastFetchTs,    setLastFetchTs  ] = useState(0);
@@ -738,124 +1201,96 @@ export default function Customers({ lang = 'si' }) {
   const [sortBy,         setSortBy       ] = useState('balHigh');
   const [viewMode,       setViewMode     ] = useState('table');
   
-  // 🚀 Unlimited & Flexible Pagination
+  // Unlimited & Flexible Pagination
   const [page,           setPage         ] = useState(1);
-  const [perPage,        setPerPage      ] = useState(50); // Default to 50
+  const [perPage,        setPerPage      ] = useState(50);
   const [showAllView,    setShowAllView  ] = useState(false);
 
-  const [showAddModal,  setShowAddModal ] = useState(false);
-  const [newCust,       setNewCust      ] = useState({ name: '', phone: '', address: '', email: '', nic: '', notes: '', profilePicture: '' });
-  const [phoneSuffix,   setPhoneSuffix  ] = useState('');
-  const [isSaving,      setIsSaving     ] = useState(false);
-  const [paymentCust,   setPaymentCust  ] = useState(null);
-  const [creditCust,    setCreditCust   ] = useState(null);
-  const [outputInvoice, setOutputInvoice] = useState(null);
-  const [toastMsg,      setToastMsg     ] = useState('');
+  // Modals
+  const [showAddModal,   setShowAddModal ] = useState(false);
+  const [editCust,       setEditCust     ] = useState(null);
+  const [quickBillCust,  setQuickBillCust] = useState(null);
+  const [paymentCust,    setPaymentCust  ] = useState(null);
+  const [creditCust,     setCreditCust   ] = useState(null);
+  const [outputInvoice,  setOutputInvoice] = useState(null);
+
+  const [newCust,        setNewCust      ] = useState({ name: '', phone: '', address: '', email: '', nic: '', notes: '', profilePicture: '' });
+  const [phoneSuffix,    setPhoneSuffix  ] = useState('');
+  const [isSaving,       setIsSaving     ] = useState(false);
+  const [toastMsg,       setToastMsg     ] = useState('');
 
   const showToast = useCallback((m) => { setToastMsg(m); setTimeout(() => setToastMsg(''), 3000); }, []);
 
-  /* ── 1. Fetch Customers (STRICT UID FILTERING - ZERO LEAKAGE) ── */
+  // 🛡️ User-only customer list filter
+  const customers = useMemo(() => {
+    if (!activeUid) return [];
+    return rawCustomers.filter((c) => {
+      if (!c) return false;
+      const recUid = String(c.uid || c.userId || '').trim();
+      return recUid === activeUid;
+    });
+  }, [rawCustomers, activeUid]);
+
+  /* ── 1. Fetch Customers ── */
   const fetchCustomers = useCallback(async (force = false) => {
-    if (!activeUid) { setCustomers([]); setLoading(false); return; }
+    if (!activeUid) { setRawCustomers([]); setLoading(false); return; }
     setFetchErrMsg('');
     setLoading(true);
-
     try {
-      // 🛡️ Filter strictly by activeUid from local Dexie database
+      await ensureDbOpen();
       let localData = [];
       try {
         const allLocal = await localDb.customers.toArray();
-        localData = allLocal.filter(c => c && String(c.uid || '').trim() === activeUid);
+        localData = allLocal.filter(c => c && String(c.uid || c.userId || '').trim() === activeUid);
       } catch (filterErr) {
         console.warn('Local filter error:', filterErr);
       }
 
-      // Safe hydrate from per-user JSON backup if empty
-      if (localData.length === 0 && window.electronAPI?.loadLocalData) {
-        try {
-          const backupData = await window.electronAPI.loadLocalData(`customers_${activeUid}.json`);
-          if (backupData && Array.isArray(backupData)) {
-            localData = backupData.filter(c => c && String(c.uid || '').trim() === activeUid);
-            for (const cust of localData) { 
-              await localDb.customers.put({ ...cust, uid: activeUid }); 
-            }
-          }
-        } catch (e) {
-          console.warn('Disk backup hydration skipped:', e.message);
-        }
-      }
-
       const sortedLocal = localData.map(c => ({
         ...c,
+        uid: activeUid,
         currentBalance: nn(c.currentBalance),
         createdAt: normalizeDate(c.createdAt),
         updatedAt: normalizeDate(c.updatedAt)
       })).sort((a, b) => b.createdAt - a.createdAt);
 
-      setCustomers(sortedLocal);
+      setRawCustomers(sortedLocal);
       setLastFetchTs(Date.now());
 
-      // Cloud Fetch (Strict Firestore filter)
-      if (canUseCloud() && where && getDocs) {
+      if (navigator.onLine && db) {
         try {
           const snap = await getDocs(query(collection(db, 'customers'), where('uid', '==', activeUid)));
-          const cloudList = snap.docs
-            .map(d => ({ id: d.id, ...d.data() }))
-            .filter(d => d && String(d.uid || '').trim() === activeUid)
-            .map(d => ({
-              ...d,
-              uid: activeUid,
-              currentBalance: nn(d.currentBalance),
-              synced: true
-            }));
+          const cloudMap = new Map();
+          snap.docs.forEach((d) => {
+            const data = d.data();
+            if (String(data.uid || data.userId || '').trim() === activeUid) {
+              cloudMap.set(d.id, { id: d.id, ...data });
+            }
+          });
+
+          const cloudList = Array.from(cloudMap.values()).map(d => ({
+            ...d,
+            uid: activeUid,
+            currentBalance: nn(d.currentBalance),
+            synced: 1,
+            _synced: true,
+          }));
 
           for (const cloudCust of cloudList) {
-            const existing = await localDb.customers.get(cloudCust.id);
-            if (!existing) {
-              await localDb.customers.put({ ...cloudCust, synced: 1, uid: activeUid });
-            } else {
-              const localBal = nn(existing.currentBalance);
-              const cloudBal = nn(cloudCust.currentBalance);
-              const localTime = new Date(existing.updatedAt || existing.createdAt || 0).getTime();
-              const cloudRaw = cloudCust.updatedAt;
-              const cloudTime = cloudRaw?.toDate
-                ? cloudRaw.toDate().getTime()
-                : new Date(cloudRaw || cloudCust.createdAt || 0).getTime();
-
-              if (Math.abs(localBal - cloudBal) > 0.01 && localTime > cloudTime) {
-                if (navigator.onLine && db && updateDoc && doc && serverTimestamp) {
-                  try {
-                    await updateDoc(doc(db, 'customers', cloudCust.id), {
-                      currentBalance: localBal,
-                      uid: activeUid,
-                      updatedAt: serverTimestamp(),
-                    });
-                    await localDb.customers.update(cloudCust.id, { synced: 1, uid: activeUid });
-                  } catch (pushErr) {}
-                }
-              } else if (cloudTime > localTime) {
-                await localDb.customers.put({ ...cloudCust, synced: 1, uid: activeUid });
-              }
-            }
+            await localDb.customers.put({ ...cloudCust, synced: 1, uid: activeUid });
           }
 
-          // Strict re-read from local Dexie
           const all = await localDb.customers.toArray();
-          const mergedList = all.filter(c => c && String(c.uid || '').trim() === activeUid);
+          const mergedList = all.filter(c => c && String(c.uid || c.userId || '').trim() === activeUid);
           const sortedMerged = mergedList.map(c => ({
             ...c,
+            uid: activeUid,
             currentBalance: nn(c.currentBalance),
             createdAt: normalizeDate(c.createdAt),
             updatedAt: normalizeDate(c.updatedAt)
           })).sort((a, b) => b.createdAt - a.createdAt);
-
-          setCustomers(sortedMerged);
-
-          if (window.electronAPI?.saveLocalData) {
-            await window.electronAPI.saveLocalData(`customers_${activeUid}.json`, sortedMerged);
-          }
+          setRawCustomers(sortedMerged);
         } catch (cloudErr) {
-          console.warn("Cloud synchronization deferred:", cloudErr);
           setFetchErrMsg(cloudErr.code === 'resource-exhausted' ? t.quotaMsg : t.offlineMsg);
         }
       } else {
@@ -868,72 +1303,42 @@ export default function Customers({ lang = 'si' }) {
     }
   }, [activeUid, t.quotaMsg, t.offlineMsg]);
 
-  /* ── 2. Sync pending local balances to cloud ── */
-  const syncBalancesToCloud = useCallback(async () => {
-    if (!navigator.onLine || !activeUid || !isValidDb() || !updateDoc || !doc || !serverTimestamp || !getDocs || !collection || !query || !where) return;
-    try {
-      const all = await localDb.customers.toArray();
-      const localCustomers = all.filter(c => c && String(c.uid || '').trim() === activeUid);
-      if (localCustomers.length === 0) return;
-
-      const cloudSnap = await getDocs(query(collection(db, 'customers'), where('uid', '==', activeUid)));
-      const cloudMap = new Map(cloudSnap.docs.map(d => [d.id, d.data()]));
-      let syncCount = 0;
-
-      for (const local of localCustomers) {
-        const cloud = cloudMap.get(local.id);
-        if (!cloud) {
-          if ((local.synced === 0 || local.synced === false) && navigator.onLine && db && setDoc && doc && serverTimestamp) {
-            try {
-              await setDoc(doc(db, 'customers', local.id), {
-                ...local,
-                uid: activeUid,
-                synced: true,
-                createdAt: serverTimestamp(),
-                updatedAt: serverTimestamp(),
-              });
-              await localDb.customers.update(local.id, { synced: 1 });
-              syncCount++;
-            } catch (e) {}
-          }
-          continue;
-        }
-
-        const localBal = nn(local.currentBalance);
-        const cloudBal = nn(cloud.currentBalance);
-
-        if (Math.abs(localBal - cloudBal) > 0.01) {
-          const localTime = new Date(local.updatedAt || local.createdAt || 0).getTime();
-          const cloudRaw = cloud.updatedAt;
-          const cloudTime = cloudRaw?.toDate
-            ? cloudRaw.toDate().getTime()
-            : new Date(cloudRaw || cloud.createdAt || 0).getTime();
-
-          if (localTime >= cloudTime) {
-            try {
-              await updateDoc(doc(db, 'customers', local.id), {
-                currentBalance: localBal,
-                uid: activeUid,
-                updatedAt: serverTimestamp(),
-              });
-              await localDb.customers.update(local.id, { synced: 1 });
-              syncCount++;
-            } catch (e) {}
-          }
-        }
-      }
-
-      if (syncCount > 0) {
-        showToast(`✅ ණය ශේෂ ${syncCount}ක් cloud වෙත sync විය`);
-      }
-    } catch (e) {
-      console.warn('[BalanceSync] Error:', e.message);
-    }
-  }, [activeUid, showToast]);
-
-  /* ── 3. Realtime Sync: Active Loans ── */
+  /* ── 2. Realtime Multi-Device Customer Synchronization ── */
   useEffect(() => {
-    if (!activeUid || !isValidDb() || !collection || !query || !where || !onSnapshot) return;
+    if (!activeUid || !navigator.onLine || !db) return;
+    try {
+      const q = query(collection(db, 'customers'), where('uid', '==', activeUid));
+      const unsub = onSnapshot(q, async (snap) => {
+        if (snap.metadata.hasPendingWrites) return; // avoid local echo
+        const cloudDocs = snap.docs.map(d => ({
+          id: d.id,
+          ...d.data(),
+          uid: activeUid,
+          currentBalance: nn(d.data().currentBalance),
+          synced: 1
+        }));
+        if (cloudDocs.length > 0) {
+          await localDb.customers.bulkPut(cloudDocs);
+          setRawCustomers(prev => {
+            const map = new Map(prev.map(c => [c.id, c]));
+            cloudDocs.forEach(c => map.set(c.id, {
+              ...c,
+              createdAt: normalizeDate(c.createdAt),
+              updatedAt: normalizeDate(c.updatedAt)
+            }));
+            return Array.from(map.values()).sort((a, b) => b.createdAt - a.createdAt);
+          });
+        }
+      }, err => console.warn('Customer live sync:', err.message));
+      return () => unsub();
+    } catch (e) {
+      console.warn('Live listener setup failed:', e);
+    }
+  }, [activeUid]);
+
+  /* ── 3. Active Loans Realtime Sync ── */
+  useEffect(() => {
+    if (!activeUid || !navigator.onLine || !db) return;
     try {
       const q = query(
         collection(db, `users/${activeUid}/customerLoans`),
@@ -945,37 +1350,28 @@ export default function Customers({ lang = 'si' }) {
       );
       return () => unsub();
     } catch (e) {
-      console.warn('Loans listener setup failed:', e.message);
+      console.warn('Loans listener failed:', e.message);
     }
   }, [activeUid]);
 
-  useEffect(() => { if (!authLoading) fetchCustomers(); }, [authLoading, fetchCustomers]);
-
   useEffect(() => {
-    const handleOnline = () => {
-      setTimeout(() => {
-        syncBalancesToCloud();
-        fetchCustomers(true);
-      }, 3000);
-    };
-    window.addEventListener('online', handleOnline);
-    return () => window.removeEventListener('online', handleOnline);
-  }, [syncBalancesToCloud, fetchCustomers]);
+    if (!authLoading && activeUid) {
+      fetchCustomers();
+    }
+  }, [authLoading, activeUid, fetchCustomers]);
 
-  /* ── 4. Add Customer (Strictly Scoped to Active UID) ── */
+  /* ── 4. Add Customer ── */
   const handleAdd = async (e) => {
     if (e) e.preventDefault();
     if (!newCust.name || !phoneSuffix) return alert('Name + Phone required');
     if (!activeUid) return alert(t.loginRequired);
-
     setIsSaving(true);
     const customerId = 'cust_' + Date.now();
     const timestamp = new Date().toISOString();
     const fullPhone = `+94${phoneSuffix}`;
-
     const newCustomerObj = {
       id: customerId,
-      uid: activeUid, // STRICT TENANT SCALABILITY
+      uid: activeUid,
       name: newCust.name.trim(),
       phone: fullPhone,
       address: newCust.address || '',
@@ -989,10 +1385,9 @@ export default function Customers({ lang = 'si' }) {
       createdAt: timestamp,
       updatedAt: timestamp
     };
-
     try {
       await localDb.customers.put(newCustomerObj);
-      setCustomers(prev => [
+      setRawCustomers(prev => [
         { ...newCustomerObj, createdAt: new Date(timestamp), updatedAt: new Date(timestamp) },
         ...prev
       ]);
@@ -1001,13 +1396,7 @@ export default function Customers({ lang = 'si' }) {
       setPhoneSuffix('');
       showToast(t.success);
 
-      if (window.electronAPI?.saveLocalData) {
-        const allLocal = await localDb.customers.toArray();
-        const userCus = allLocal.filter(c => String(c.uid || '').trim() === activeUid);
-        await window.electronAPI.saveLocalData(`customers_${activeUid}.json`, userCus);
-      }
-
-      if (canUseCloud() && setDoc && doc && serverTimestamp) {
+      if (navigator.onLine && db) {
         try {
           await setDoc(doc(db, 'customers', customerId), {
             ...newCustomerObj,
@@ -1016,16 +1405,63 @@ export default function Customers({ lang = 'si' }) {
             updatedAt: serverTimestamp()
           });
           await localDb.customers.update(customerId, { synced: 1 });
-          setCustomers(prev => prev.map(c => c.id === customerId ? { ...c, synced: 1 } : c));
         } catch (firebaseErr) {
           console.warn("Deferred cloud synchronization:", firebaseErr.message);
         }
       }
     } catch (err) {
-      console.error("Local save failed:", err);
       alert('Error: ' + err.message);
     } finally {
       setIsSaving(false);
+    }
+  };
+
+  /* ── 5. Safe Delete Customer ── */
+  const handleDeleteCustomer = async (cus) => {
+    if (Math.abs(nn(cus.currentBalance)) > 0.01) {
+      alert(t.cannotDeleteWithBal);
+      return;
+    }
+    if (!window.confirm(`${cus.name} - ${t.confirmDelete}`)) return;
+    try {
+      await localDb.customers.delete(cus.id);
+      setRawCustomers(prev => prev.filter(c => c.id !== cus.id));
+      if (navigator.onLine && db) {
+        try {
+          await deleteDoc(doc(db, 'customers', cus.id));
+        } catch (err) {
+          console.warn('Cloud delete error:', err.message);
+        }
+      }
+      showToast(t.deleteSuccess);
+    } catch (e) {
+      alert('Delete failed: ' + e.message);
+    }
+  };
+
+  /* ── 6. WhatsApp Reminder ── */
+  const handleSendWhatsApp = (cus) => {
+    if (!cus.phone) return alert('Phone number missing!');
+    let cleanPhone = cus.phone.replace(/\D/g, '');
+    if (cleanPhone.startsWith('0')) cleanPhone = '94' + cleanPhone.slice(1);
+    if (!cleanPhone.startsWith('94')) cleanPhone = '94' + cleanPhone;
+    
+    const bal = nn(cus.currentBalance);
+    let msg = '';
+    if (bal > 0) {
+      msg = `ආයුබෝවන් ${cus.name || 'පාරිභෝගිකයාණනි'}, ඔබගේ වත්මන් ණය ශේෂය රු. ${fmt(bal)} කි. කරුණාකර හැකි ඉක්මනින් පියවීමට කාරුණික වන්න. ස්තූතියි!`;
+    } else {
+      msg = `ආයුබෝවන් ${cus.name || 'පාරිභෝගිකයාණනි'}, ඔබගේ ගිණුම් ශේෂය සම්පූර්ණයෙන්ම පියවා ඇත. ස්තූතියි!`;
+    }
+    window.open(`https://wa.me/${cleanPhone}?text=${encodeURIComponent(msg)}`, '_blank');
+  };
+
+  /* ── 7. Detail View Navigation ── */
+  const handleNavigateDetail = (cusId) => {
+    if (router && router.push) {
+      router.push(`/customers/${cusId}`);
+    } else {
+      window.location.href = `/customers/${cusId}`;
     }
   };
 
@@ -1046,12 +1482,10 @@ export default function Customers({ lang = 'si' }) {
         showToast('✅ Contact එක සාර්ථකව ඇතුළත් කළා!');
       }
     } catch (err) {
-      console.error(err);
       showToast(t.contactPickerError);
     }
   };
 
-  /* ── Active Loan finder ── */
   const getCustomerActiveLoan = useCallback((phone) => {
     if (!phone) return null;
     const cleanPhone = phone.replace(/\s+/g, '');
@@ -1062,7 +1496,6 @@ export default function Customers({ lang = 'si' }) {
     });
   }, [activeLoans]);
 
-  /* ── Stats ── */
   const stats = useMemo(() => ({
     total:      customers.length,
     totalRec:   customers.reduce((s, c) => s + Math.max(0, nn(c.currentBalance)), 0),
@@ -1070,7 +1503,6 @@ export default function Customers({ lang = 'si' }) {
     settledCnt: customers.filter(c => Math.abs(nn(c.currentBalance)) <= 0.01).length,
   }), [customers]);
 
-  /* ── Filter + Sort ── */
   const filtered = useMemo(() => {
     const words = searchTerm.toLowerCase().trim().split(/\s+/).filter(Boolean);
     let res = customers.filter(c => {
@@ -1085,7 +1517,6 @@ export default function Customers({ lang = 'si' }) {
     return res;
   }, [customers, searchTerm, showCreditOnly, sortBy]);
 
-  // 🚀 Unlimited / Paginated Slice
   const isShowAll = showAllView || perPage === 'all';
   const effectivePerPage = isShowAll ? filtered.length || 1 : Number(perPage);
   const totalPages = isShowAll ? 1 : Math.max(1, Math.ceil(filtered.length / effectivePerPage));
@@ -1105,10 +1536,7 @@ export default function Customers({ lang = 'si' }) {
     return <div style={{ fontWeight: 600, color: '#16a34a', fontSize: 13, background: '#dcfce7', padding: '4px 12px', borderRadius: 20, display: 'inline-block' }}>✅ {t.settled}</div>;
   };
 
-  /* ══════════════════════════════════════
-     🔐 AUTH GUARDS
-  ══════════════════════════════════════ */
-  if (authLoading || loading) return (
+  if (authLoading || (loading && !customers.length)) return (
     <div style={{ padding: 40, textAlign: 'center', color: '#64748b', fontSize: 18, fontWeight: 600 }}>
       <style>{`@keyframes spin{to{transform:rotate(360deg)}}`}</style>
       <div style={{ width: 40, height: 40, border: '4px solid #e2e8f0', borderTopColor: '#3b82f6', borderRadius: '50%', animation: 'spin .8s linear infinite', margin: '0 auto 12px' }} />
@@ -1116,41 +1544,61 @@ export default function Customers({ lang = 'si' }) {
     </div>
   );
 
-  if (!activeUid) {
-    return (
-      <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: '#f8fafc', padding: 20 }}>
-        <div style={{ background: 'white', borderRadius: 20, padding: 40, maxWidth: 400, width: '100%', textAlign: 'center', boxShadow: '0 10px 40px rgba(0,0,0,0.08)' }}>
-          <div style={{ fontSize: 48, marginBottom: 16 }}>⚠️</div>
-          <h2 style={{ fontSize: 20, fontWeight: 800, color: '#1e293b', marginBottom: 8 }}>Login අවශ්‍යයි</h2>
-          <p style={{ fontSize: 14, color: '#64748b', marginBottom: 20 }}>
-            පාරිභෝගිකයින් බැලීමට පළමුව ඔබගේ ගිණුමට Login වන්න.
-          </p>
-          <a href="/" style={{ display: 'inline-block', padding: '12px 24px', background: '#3b82f6', color: 'white', borderRadius: 10, fontWeight: 700, textDecoration: 'none' }}>
-            Login පිටුවට යන්න
-          </a>
-        </div>
-      </div>
-    );
-  }
-
   return (
     <div style={S.container}>
       {toastMsg && (
         <div style={{ position:'fixed', top:16, left:'50%', transform:'translateX(-50%)', background:'#1e293b', color:'#fff', padding:'10px 20px', borderRadius:10, zIndex:10002, fontWeight:700, fontSize:14, boxShadow:'0 4px 20px rgba(0,0,0,0.4)', whiteSpace:'nowrap' }}>{toastMsg}</div>
       )}
 
+      {/* Output Manager for Invoices / Receipts */}
       {outputInvoice && (
-        <InvoiceOutputManager invoice={outputInvoice} initialMode="whatsapp" onClose={() => setOutputInvoice(null)} />
+        <InvoiceOutputManager
+          invoice={outputInvoice}
+          initialMode={outputInvoice._isReceipt ? "whatsapp" : "print"}
+          onClose={() => setOutputInvoice(null)}
+        />
       )}
 
+      {/* Edit Customer Modal */}
+      {editCust && (
+        <EditCustomerModal
+          customer={editCust}
+          t={t}
+          activeUid={activeUid}
+          showToast={showToast}
+          onClose={() => setEditCust(null)}
+          onSuccess={(upd) => {
+            setRawCustomers(prev => prev.map(c => c.id === upd.id ? upd : c));
+          }}
+        />
+      )}
+
+      {/* Quick Bill Modal */}
+      {quickBillCust && (
+        <QuickBillModal
+          customer={quickBillCust}
+          t={t}
+          user={activeUser}
+          activeUid={activeUid}
+          showToast={showToast}
+          onClose={() => setQuickBillCust(null)}
+          onSuccess={(inv) => {
+            setOutputInvoice(inv);
+            fetchCustomers(true);
+          }}
+        />
+      )}
+
+      {/* Payment Modal */}
       {paymentCust && (
-        <PaymentModal customer={paymentCust} t={t} user={user}
+        <PaymentModal customer={paymentCust} t={t} user={activeUser} activeUid={activeUid}
           onClose={() => setPaymentCust(null)}
           onSuccess={(synthetic) => { setPaymentCust(null); setOutputInvoice(synthetic); fetchCustomers(true); }} />
       )}
 
+      {/* Credit Modal */}
       {creditCust && (
-        <CreditModal customer={creditCust} t={t} user={user}
+        <CreditModal customer={creditCust} t={t} user={activeUser} activeUid={activeUid}
           onClose={() => setCreditCust(null)}
           onSuccess={(synthetic) => { setCreditCust(null); setOutputInvoice(synthetic); fetchCustomers(true); }} />
       )}
@@ -1164,7 +1612,7 @@ export default function Customers({ lang = 'si' }) {
             <p style={{ margin: 0, fontSize: 12, color: '#64748b' }}>
               {stats.total} {t.totalCustomers}
               <span style={{ marginLeft: 8, color: '#3b82f6', fontWeight: 700 }}>
-                👤 {user?.email?.split('@')[0] || activeUid.slice(0, 8)}
+                👤 {activeUser?.email?.split('@')[0] || activeUid.slice(0, 8)}
               </span>
             </p>
           </div>
@@ -1181,12 +1629,6 @@ export default function Customers({ lang = 'si' }) {
       {fetchErrMsg && (
         <div style={{ background: '#fef3c7', border: '1px solid #fde068', borderRadius: 10, padding: '10px 14px', marginBottom: 12, fontSize: 13, color: '#92400e', fontWeight: 600 }}>
           {fetchErrMsg}
-        </div>
-      )}
-
-      {lastFetchTs > 0 && (
-        <div style={{ fontSize: 11, color: '#94a3b8', textAlign: 'right', marginBottom: 8 }}>
-          ⏱️ {t.lastUpdated}: {new Date(lastFetchTs).toLocaleTimeString()}
         </div>
       )}
 
@@ -1221,22 +1663,15 @@ export default function Customers({ lang = 'si' }) {
           <input type="checkbox" checked={showCreditOnly} onChange={e => setShowCreditOnly(e.target.checked)} style={{ width: 16, height: 16, accentColor: '#dc2626' }} />
           <span style={{ color: showCreditOnly ? '#dc2626' : '#475569', fontWeight: showCreditOnly ? 700 : 500 }}>💳 {t.showCredit}</span>
         </label>
-
-        {/* 🚀 QUICK SHOW ALL VIEW TOGGLE */}
+        
         <button
           onClick={() => setShowAllView(prev => !prev)}
           style={{
-            padding: '9px 14px',
-            borderRadius: 10,
-            cursor: 'pointer',
-            fontWeight: 700,
-            fontSize: 13,
+            padding: '9px 14px', borderRadius: 10, cursor: 'pointer', fontWeight: 700, fontSize: 13,
             border: isShowAll ? '2px solid #4f46e5' : '2px solid #e2e8f0',
             background: isShowAll ? '#eef2ff' : 'white',
             color: isShowAll ? '#4f46e5' : '#475569',
-            display: 'flex',
-            alignItems: 'center',
-            gap: 6
+            display: 'flex', alignItems: 'center', gap: 6
           }}
         >
           {isShowAll ? t.showPaginatedBtn : `${t.showAllBtn} (${filtered.length})`}
@@ -1260,15 +1695,6 @@ export default function Customers({ lang = 'si' }) {
         </div>
       </div>
 
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 13, color: '#64748b', fontWeight: 600, marginBottom: 12 }}>
-        <span>{t.showing} {paged.length} {t.of} {filtered.length}</span>
-        {isShowAll && (
-          <span style={{ background: '#e0e7ff', color: '#4338ca', padding: '3px 10px', borderRadius: 20, fontSize: 12, fontWeight: 700 }}>
-            🌟 සම්පූර්ණ පාරිභෝගික ලැයිස්තුවම දිස්වේ (Show All Active)
-          </span>
-        )}
-      </div>
-
       {/* ── TABLE VIEW ── */}
       {viewMode === 'table' && (
         <div style={{ overflowX: 'auto', borderRadius: 12, border: '1px solid #e2e8f0', background: 'white' }}>
@@ -1289,7 +1715,6 @@ export default function Customers({ lang = 'si' }) {
                 const activeLoan = getCustomerActiveLoan(cus.phone);
                 const isUnsynced = cus.synced === 0 || cus.synced === false;
                 const rowNumber = isShowAll ? idx + 1 : (page - 1) * effectivePerPage + idx + 1;
-
                 return (
                   <tr key={cus.id} style={{ borderBottom: '1px solid #f1f5f9', transition: 'background 0.15s' }}
                     onMouseEnter={e => e.currentTarget.style.background = '#f8fafc'}
@@ -1304,11 +1729,11 @@ export default function Customers({ lang = 'si' }) {
                         </div>
                       )}
                     </td>
-                    <td style={{ ...S.td, cursor: 'pointer' }} onClick={() => window.location.href = `/customers/${cus.id}`}>
+                    <td style={{ ...S.td, cursor: 'pointer' }} onClick={() => handleNavigateDetail(cus.id)}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                         <span style={{ fontWeight: 700, color: '#1e293b', fontSize: 15 }}>{cus.name}</span>
                         {activeLoan && (
-                          <span onClick={(e) => { e.stopPropagation(); window.location.href = '/loans'; }}
+                          <span onClick={(e) => { e.stopPropagation(); router.push('/loans'); }}
                             style={{ background: '#f0fdf4', color: '#16a34a', border: '1px solid #86efac', padding: '2px 6px', borderRadius: 6, fontSize: 10, fontWeight: 800, cursor: 'pointer' }}
                             title={`Remaining: Rs.${fmt(activeLoan.remainingBalance)}`}>{t.activeLoan}</span>
                         )}
@@ -1316,20 +1741,45 @@ export default function Customers({ lang = 'si' }) {
                           <span style={{ background: '#fffbeb', color: '#b45309', border: '1px solid #fde68a', padding: '2px 6px', borderRadius: 6, fontSize: 10, fontWeight: 800 }}>Offline Only</span>
                         )}
                       </div>
-                      {cus.email && <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 2 }}>📧 {cus.email}</div>}
+                      {cus.nic && <div style={{ fontSize: 11, color: '#64748b' }}>🆔 {cus.nic}</div>}
                     </td>
-                    <td style={S.td}>{cus.phone || '-'}</td>
+                    <td style={S.td}>
+                      <div>{cus.phone || '-'}</div>
+                      <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
+                        <button onClick={() => handleSendWhatsApp(cus)} title="WhatsApp"
+                          style={{ padding: '2px 6px', borderRadius: 6, border: '1px solid #86efac', background: '#f0fdf4', color: '#16a34a', cursor: 'pointer', fontSize: 11, fontWeight: 700 }}>
+                          💬 WA
+                        </button>
+                        {cus.phone && (
+                          <a href={`tel:${cus.phone}`} style={{ textDecoration: 'none', padding: '2px 6px', borderRadius: 6, border: '1px solid #cbd5e1', background: '#f8fafc', color: '#475569', fontSize: 11, fontWeight: 700 }}>
+                            📞 Call
+                          </a>
+                        )}
+                      </div>
+                    </td>
                     <td style={S.td}>{cus.address || '-'}</td>
                     <td style={{ ...S.td, textAlign: 'right' }}><BalBadge bal={cus.currentBalance} /></td>
                     <td style={{ ...S.td, textAlign: 'center' }}>
-                      <div style={{ display: 'flex', justifyContent: 'center', gap: 6 }}>
+                      <div style={{ display: 'flex', justifyContent: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <button onClick={e => { e.stopPropagation(); setQuickBillCust(cus); }}
+                          style={{ padding: '6px 10px', borderRadius: 8, cursor: 'pointer', fontSize: 12, fontWeight: 700, background: 'linear-gradient(135deg,#4f46e5,#4338ca)', color: 'white', border: 'none', whiteSpace: 'nowrap' }}>
+                          🧾 {t.quickBill}
+                        </button>
                         <button onClick={e => { e.stopPropagation(); setCreditCust(cus); }}
-                          style={{ display: 'flex', alignItems: 'center', gap: 4, padding: '7px 12px', borderRadius: 8, cursor: 'pointer', fontSize: 12, fontWeight: 700, background: '#fef2f2', color: '#dc2626', border: '1px solid #fca5a5', whiteSpace: 'nowrap' }}>
+                          style={{ padding: '6px 10px', borderRadius: 8, cursor: 'pointer', fontSize: 12, fontWeight: 700, background: '#fef2f2', color: '#dc2626', border: '1px solid #fca5a5', whiteSpace: 'nowrap' }}>
                           ➕ {t.addCreditTitle}
                         </button>
                         <button onClick={e => { e.stopPropagation(); setPaymentCust(cus); }}
-                          style={{ display: 'flex', alignItems: 'center', gap: 4, padding: '7px 12px', borderRadius: 8, cursor: 'pointer', fontSize: 12, fontWeight: 700, background: '#dcfce7', color: '#16a34a', border: '1px solid #86efac', whiteSpace: 'nowrap' }}>
+                          style={{ padding: '6px 10px', borderRadius: 8, cursor: 'pointer', fontSize: 12, fontWeight: 700, background: '#dcfce7', color: '#16a34a', border: '1px solid #86efac', whiteSpace: 'nowrap' }}>
                           💰 {t.receivePayment}
+                        </button>
+                        <button onClick={e => { e.stopPropagation(); setEditCust(cus); }}
+                          style={{ padding: '6px 8px', borderRadius: 8, cursor: 'pointer', fontSize: 13, background: '#f1f5f9', color: '#475569', border: '1px solid #cbd5e1' }} title={t.editCustomer}>
+                          ✏️
+                        </button>
+                        <button onClick={e => { e.stopPropagation(); handleDeleteCustomer(cus); }}
+                          style={{ padding: '6px 8px', borderRadius: 8, cursor: 'pointer', fontSize: 13, background: '#fff1f2', color: '#e11d48', border: '1px solid #fecdd3' }} title={t.delete}>
+                          🗑️
                         </button>
                       </div>
                     </td>
@@ -1354,7 +1804,7 @@ export default function Customers({ lang = 'si' }) {
             return (
               <div key={cus.id} style={{ background: 'white', borderRadius: 14, padding: 16, border: '1px solid #e2e8f0', borderLeft: `5px solid ${nn(cus.currentBalance) > 0.01 ? '#dc2626' : nn(cus.currentBalance) < -0.01 ? '#2563eb' : '#16a34a'}` }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 10, cursor: 'pointer' }}
-                  onClick={() => window.location.href = `/customers/${cus.id}`}>
+                  onClick={() => handleNavigateDetail(cus.id)}>
                   {cus.profilePicture ? (
                     <img src={cus.profilePicture} style={{ width: 48, height: 48, borderRadius: '50%', objectFit: 'cover' }} alt="" />
                   ) : (
@@ -1373,25 +1823,36 @@ export default function Customers({ lang = 'si' }) {
                   </div>
                   <BalBadge bal={cus.currentBalance} />
                 </div>
+
                 {activeLoan && (
                   <div 
-                    onClick={() => window.location.href = '/loans'}
+                    onClick={() => router.push('/loans')}
                     style={{ marginBottom: 10, padding: '8px 12px', background: '#f0fdf4', border: '1px solid #86efac', borderRadius: 10, fontSize: 11, fontWeight: 700, color: '#16a34a', display: 'flex', justifyContent: 'space-between', alignItems: 'center', cursor: 'pointer' }}
                   >
                     <span>💸 {t.activeLoan} ({activeLoan.collectionMethod?.toUpperCase() || '-'})</span>
                     <span>Rs.{fmt(activeLoan.remainingBalance)} ➡️</span>
                   </div>
                 )}
-                {cus.address && <div style={{ fontSize: 12, color: '#94a3b8', marginBottom: 10 }}>📍 {cus.address}</div>}
-                <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
-                  <button onClick={e => { e.stopPropagation(); setCreditCust(cus); }}
-                    style={{ padding: '8px 14px', borderRadius: 8, border: '1px solid #fca5a5', background: '#fef2f2', color: '#dc2626', fontSize: 13, cursor: 'pointer', fontWeight: 700 }}>
-                    ➕ {t.addCreditTitle}
-                  </button>
-                  <button onClick={e => { e.stopPropagation(); setPaymentCust(cus); }}
-                    style={{ padding: '8px 14px', borderRadius: 8, border: '1px solid #86efac', background: '#dcfce7', color: '#16a34a', fontSize: 13, cursor: 'pointer', fontWeight: 700 }}>
-                    💰 {t.receivePayment}
-                  </button>
+
+                <div style={{ display: 'flex', gap: 8, justifyContent: 'space-between', alignItems: 'center', marginTop: 8 }}>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <button onClick={() => handleSendWhatsApp(cus)} style={{ padding: '6px 8px', borderRadius: 6, border: '1px solid #86efac', background: '#f0fdf4', color: '#16a34a', cursor: 'pointer', fontSize: 12 }}>💬</button>
+                    <button onClick={() => setEditCust(cus)} style={{ padding: '6px 8px', borderRadius: 6, border: '1px solid #cbd5e1', background: '#f8fafc', color: '#475569', cursor: 'pointer', fontSize: 12 }}>✏️</button>
+                  </div>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <button onClick={e => { e.stopPropagation(); setQuickBillCust(cus); }}
+                      style={{ padding: '7px 10px', borderRadius: 8, background: '#4f46e5', color: 'white', border: 'none', fontSize: 12, cursor: 'pointer', fontWeight: 700 }}>
+                      🧾 {t.quickBill}
+                    </button>
+                    <button onClick={e => { e.stopPropagation(); setCreditCust(cus); }}
+                      style={{ padding: '7px 10px', borderRadius: 8, border: '1px solid #fca5a5', background: '#fef2f2', color: '#dc2626', fontSize: 12, cursor: 'pointer', fontWeight: 700 }}>
+                      ➕
+                    </button>
+                    <button onClick={e => { e.stopPropagation(); setPaymentCust(cus); }}
+                      style={{ padding: '7px 10px', borderRadius: 8, border: '1px solid #86efac', background: '#dcfce7', color: '#16a34a', fontSize: 12, cursor: 'pointer', fontWeight: 700 }}>
+                      💰
+                    </button>
+                  </div>
                 </div>
               </div>
             );
@@ -1399,7 +1860,7 @@ export default function Customers({ lang = 'si' }) {
         </div>
       )}
 
-      {/* ── PAGINATION CONTROLS (UNLIMITED & ALL VIEW) ── */}
+      {/* ── PAGINATION CONTROLS ── */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12, padding: '14px 16px', background: 'white', borderRadius: 12, border: '1px solid #e2e8f0', marginTop: 14 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <span style={{ fontSize: 12, color: '#64748b' }}>{t.perPage}:</span>
@@ -1413,13 +1874,12 @@ export default function Customers({ lang = 'si' }) {
             }}
             style={{ padding: '6px 10px', borderRadius: 8, border: '1px solid #cbd5e1', fontSize: 12, background: 'white', fontWeight: 700, color: '#334155' }}
           >
-            {[25, 50, 100, 250, 500, 1000].map(v => (
+            {[25, 50, 100, 250, 500].map(v => (
               <option key={v} value={v}>{v}</option>
             ))}
             <option value="all">සියල්ල (All {filtered.length})</option>
           </select>
         </div>
-
         {!isShowAll && totalPages > 1 ? (
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <button onClick={() => setPage(p => Math.max(1, p - 1))} disabled={page === 1}
@@ -1463,7 +1923,7 @@ export default function Customers({ lang = 'si' }) {
                 onChange={(e) => handleAddLogoUpload(e, setNewCust, showToast)} />
               <button type="button" onClick={() => document.getElementById('add-profile-pic-input').click()}
                 style={{ padding: '6px 12px', background: '#f1f5f9', border: '1px solid #cbd5e1', borderRadius: 8, fontSize: 12, fontWeight: 700, cursor: 'pointer', color: '#475569' }}>
-                📷 Photo එකක් තෝරන්න (Select Image)
+                📷 Photo එකක් තෝරන්න
               </button>
             </div>
             <form onSubmit={handleAdd} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
@@ -1487,8 +1947,12 @@ export default function Customers({ lang = 'si' }) {
                 </div>
               </div>
               <div>
+                <label style={S.label}>NIC (ජාතික හැඳුනුම්පත)</label>
+                <input style={S.input} value={newCust.nic} onChange={e => setNewCust({ ...newCust, nic: e.target.value })} placeholder="NIC Number" />
+              </div>
+              <div>
                 <label style={S.label}>{t.address}</label>
-                <textarea style={{ ...S.input, height: 60, resize: 'vertical' }}
+                <textarea style={{ ...S.input, height: 50, resize: 'vertical' }}
                   value={newCust.address} onChange={e => setNewCust({ ...newCust, address: e.target.value })}
                   placeholder={t.address} />
               </div>
@@ -1515,13 +1979,13 @@ const S = {
   title:     { margin: 0, color: '#1e293b', fontSize: 24, fontWeight: 800 },
   addBtn:    { padding: '10px 20px', background: 'linear-gradient(135deg,#3b82f6,#2563eb)', color: 'white', border: 'none', borderRadius: 10, cursor: 'pointer', fontWeight: 700, fontSize: 14, boxShadow: '0 4px 12px rgba(59,130,246,0.3)', whiteSpace: 'nowrap' },
   td:        { padding: '12px 12px', color: '#334155', verticalAlign: 'middle' },
-  overlay:   { position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.55)', backdropFilter: 'blur(4px)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000, padding: 16 },
-  modal:     { background: 'white', padding: 28, borderRadius: 20, width: '100%', maxWidth: 480, maxHeight: '92vh', overflowY: 'auto', boxShadow: '0 20px 60px rgba(0,0,0,0.15)' },
-  modalHead: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 20, paddingBottom: 14, borderBottom: '2px solid #f1f5f9' },
+  overlay:   { position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.6)', backdropFilter: 'blur(4px)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000, padding: 16 },
+  modal:     { background: 'white', padding: 24, borderRadius: 20, width: '100%', maxWidth: 480, maxHeight: '92vh', overflowY: 'auto', boxShadow: '0 20px 60px rgba(0,0,0,0.2)' },
+  modalHead: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 18, paddingBottom: 12, borderBottom: '2px solid #f1f5f9' },
   closeBtn:  { background: '#f1f5f9', border: 'none', width: 34, height: 34, borderRadius: '50%', fontSize: 16, cursor: 'pointer', color: '#64748b', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 'bold' },
   input:     { width: '100%', padding: 12, borderRadius: 10, border: '2px solid #e2e8f0', fontSize: 14, boxSizing: 'border-box', outline: 'none' },
   label:     { display: 'block', marginBottom: 5, fontWeight: 700, fontSize: 13, color: '#475569' },
   cancelBtn: { flex: 1, padding: 13, background: '#f1f5f9', color: '#64748b', border: 'none', borderRadius: 10, cursor: 'pointer', fontWeight: 700, fontSize: 14 },
   saveBtn:   { flex: 1, padding: 13, background: 'linear-gradient(135deg,#10b981,#059669)', color: 'white', border: 'none', borderRadius: 10, cursor: 'pointer', fontWeight: 700, fontSize: 14 },
-  quickBtn:  { flex: 1, padding: '6px 4px', borderRadius: 8, border: '1px solid #86efac', background: '#f0fdf4', color: '#16a34a', fontSize: 11, fontWeight: 700, cursor: 'pointer', whiteSpace: 'nowrap' },
+  quickBtn:  { flex: 1, padding: '6px 6px', borderRadius: 8, border: '1px solid #86efac', background: '#f0fdf4', color: '#16a34a', fontSize: 11, fontWeight: 700, cursor: 'pointer', whiteSpace: 'nowrap' },
 };
