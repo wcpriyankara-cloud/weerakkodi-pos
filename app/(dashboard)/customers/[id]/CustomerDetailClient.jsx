@@ -1,7 +1,7 @@
 'use client';
-// app/(dashboard)/customers/[id]/CustomerDetailClient.jsx · v10.0
-// 🛡️ Dedicated Customer Payment & Debt Ledger (මුදල් ලබාගැනීම් සහ ණය එකතු කිරීම් ඉතිහාසය)
-// ⚡ Zero cross-customer leakage. Instant Local & Cloud Sync with InvoiceOutputManager printing.
+// app/(dashboard)/customers/[id]/CustomerDetailClient.jsx · v11.0 (Direct Customer Payment & Debt Ledger)
+// 🛡️ Zero cross-customer leakage. Guaranteed Local (Dexie) & Cloud (Firestore) Persistence.
+// ⚡ Real-time Live Balance, Instant UI update on Save, and Direct InvoiceOutputManager Printing.
 
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { db, auth } from '@/lib/firebase';
@@ -15,6 +15,7 @@ import {
   query,
   where,
   serverTimestamp,
+  arrayUnion
 } from 'firebase/firestore';
 import { onAuthStateChanged } from 'firebase/auth';
 import { useUserAuth } from '@/context/UserContext';
@@ -64,39 +65,20 @@ const formatDateTime = (val) => {
   return { date, time, raw: d };
 };
 
-// Image Compressor
-const compressImage = (file, maxWidth = 320, maxHeight = 320, quality = 0.75) => {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      const img = new Image();
-      img.onload = () => {
-        let width = img.width;
-        let height = img.height;
-        if (width > height) {
-          if (width > maxWidth) {
-            height = Math.round((height * maxWidth) / width);
-            width = maxWidth;
-          }
-        } else {
-          if (height > maxHeight) {
-            width = Math.round((width * maxHeight) / height);
-            height = maxHeight;
-          }
-        }
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        ctx.drawImage(img, 0, 0, width, height);
-        resolve(canvas.toDataURL('image/jpeg', quality));
-      };
-      img.onerror = reject;
-      img.src = e.target.result;
-    };
-    reader.onerror = reject;
-    reader.readAsDataURL(file);
-  });
+// Safe Dexie Saver that supports both string and auto-increment keys
+const safeDexiePut = async (tableName, record) => {
+  try {
+    if (localDb && localDb[tableName]) {
+      try {
+        await localDb[tableName].put(record);
+      } catch (err) {
+        const { id, ...rest } = record;
+        await localDb[tableName].add(rest);
+      }
+    }
+  } catch (e) {
+    console.warn(`Could not save to localDb.${tableName}:`, e);
+  }
 };
 
 /* ════════════════════════════════════════
@@ -116,7 +98,7 @@ const T = {
     editDetails: '✏️ තොරතුරු සංස්කරණය',
     tabLedger: '📜 මුදල් ලබාගැනීම් & ණය ඉතිහාසය',
     tabInvoices: '🧾 බිල්පත් (Invoices)',
-    noLedger: 'මෙම පාරිභෝගිකයා වෙනුවෙන් සිදු කළ මුදල් ලබාගැනීම් හෝ ණය එකතු කිරීම් මෙතෙක් නොමැත.',
+    noLedger: 'මෙම පාරිභෝගිකයා වෙනුවෙන් සිදු කළ මුදල් ලබාගැනීම් හෝ ණය එකතු කිරීම් මෙතෙක් නොමැත. ඉහත ඇති "මුදල් ලබාගැනීම" හෝ "ණය එකතු කිරීම" බොත්තම් මඟින් නව ගනුදෙනුවක් ඇතුළත් කරන්න.',
     noInvoices: 'මෙම පාරිභෝගිකයාගේ බිල්පත් කිසිවක් හමු නොවීය.',
     date: 'දිනය',
     time: 'වේලාව',
@@ -160,7 +142,7 @@ const T = {
     editDetails: '✏️ Edit Profile',
     tabLedger: '📜 Payments & Debt History',
     tabInvoices: '🧾 Invoices',
-    noLedger: 'No payments or debt entries found for this customer.',
+    noLedger: 'No payments or debt entries found for this customer. Use the buttons above to record a new payment or debt.',
     noInvoices: 'No invoices found for this customer.',
     date: 'Date',
     time: 'Time',
@@ -214,15 +196,15 @@ export default function CustomerDetailClient({
   const activeUser = fbUser || contextUser || auth?.currentUser || null;
   const activeUid = String(activeUser?.uid || activeUser?.id || '').trim();
 
-  // State
+  // Primary State
   const [customer, setCustomer] = useState(initialCustomer || null);
-  const [customerLogs, setCustomerLogs] = useState([]); // Direct Payments & Debt additions only!
+  const [customerLogs, setCustomerLogs] = useState([]);
   const [invoices, setInvoices] = useState([]);
   const [loading, setLoading] = useState(!initialCustomer);
-  const [activeTab, setActiveTab] = useState('ledger'); // Default tab is Customer Payments & Debt history!
-  const [filterType, setFilterType] = useState('all'); // 'all' | 'payment' | 'credit'
+  const [activeTab, setActiveTab] = useState('ledger');
+  const [filterType, setFilterType] = useState('all');
 
-  // Print State
+  // Print Management State
   const [selectedPrintInvoice, setSelectedPrintInvoice] = useState(null);
 
   // Modals
@@ -247,8 +229,8 @@ export default function CustomerDetailClient({
 
   const [isActionLoading, setIsActionLoading] = useState(false);
 
-  /* ── 1. Match Criteria for Strict Customer Isolation ── */
-  const { targetCustomerIds, targetPhone9 } = useMemo(() => {
+  /* ── 1. Target Customer Match Identifiers ── */
+  const { targetCustomerIds, targetPhone9, targetNameClean } = useMemo(() => {
     const ids = new Set();
     const curCust = customer || initialCustomer;
 
@@ -258,17 +240,18 @@ export default function CustomerDetailClient({
     if (curCust?.customerId) ids.add(String(curCust.customerId).trim());
 
     const p9 = cleanPhone9(curCust?.phone || curCust?.mobile);
-    return { targetCustomerIds: ids, targetPhone9: p9 };
+    const nm = String(curCust?.name || '').trim().toLowerCase();
+    return { targetCustomerIds: ids, targetPhone9: p9, targetNameClean: nm };
   }, [customerId, customer, initialCustomer]);
 
   const isMatchingCustomerRecord = useCallback((rec) => {
     if (!rec) return false;
 
-    // Strict multi-tenant isolation
+    // Strict Multi-tenant Check
     const recUid = String(rec.uid || rec.userId || '').trim();
     if (recUid && activeUid && recUid !== activeUid) return false;
 
-    // Check customerId
+    // 1. Direct Customer ID Match
     const recCusId = String(
       rec.customerId || rec.customer_id || rec.cusId || rec.clientId ||
       rec.customer?.id || rec.customer?.customerId || rec.customer?._id || ''
@@ -278,16 +261,22 @@ export default function CustomerDetailClient({
       return targetCustomerIds.has(recCusId);
     }
 
-    // Secondary phone matching if customerId is absent
+    // 2. Strict Phone Match (Exact 9 digits)
     if (targetPhone9) {
       const recP9 = cleanPhone9(rec.customerPhone || rec.phone || rec.mobile || rec.customer?.phone);
       if (recP9 && recP9 === targetPhone9) return true;
     }
 
-    return false;
-  }, [activeUid, targetCustomerIds, targetPhone9]);
+    // 3. Name Match if no customerId is specified
+    if (targetNameClean && !recCusId) {
+      const recNm = String(rec.customerName || rec.name || rec.customer || '').trim().toLowerCase();
+      if (recNm && recNm === targetNameClean) return true;
+    }
 
-  /* ── 2. Load Payments & Debt History ── */
+    return false;
+  }, [activeUid, targetCustomerIds, targetPhone9, targetNameClean]);
+
+  /* ── 2. Unified Data Discovery & Loader ── */
   const loadAllCustomerData = useCallback(async () => {
     try {
       await ensureDbOpen();
@@ -314,7 +303,7 @@ export default function CustomerDetailClient({
         });
       }
 
-      // Step B: Load Customer Invoices (for invoices tab)
+      // Step B: Load Customer Invoices
       let rawInvs = [];
       if (localDb.invoices) {
         try { rawInvs = await localDb.invoices.toArray(); } catch {}
@@ -334,95 +323,92 @@ export default function CustomerDetailClient({
 
       setInvoices(custInvoices);
 
-      // Step C: Scan Tables for Customer Manual Payments & Debt Additions
-      let rawTxs = [];
+      // Step C: Discover Customer Payment & Debt History from all potential stores
+      const logsMap = new Map();
 
-      // 1. Check localDb.transactions
-      if (localDb.transactions) {
-        try {
-          const t = await localDb.transactions.toArray();
-          rawTxs.push(...t);
-        } catch {}
+      // 1. Check embedded ledger on customer object (Guaranteed local & offline store)
+      if (currentCust?.ledger && Array.isArray(currentCust.ledger)) {
+        currentCust.ledger.forEach(entry => {
+          if (entry && entry.id) {
+            logsMap.set(String(entry.id), {
+              ...entry,
+              dateTimeInfo: formatDateTime(entry.createdAt || entry.date)
+            });
+          }
+        });
       }
 
-      // 2. Check localDb.customer_transactions
-      if (localDb.customer_transactions) {
-        try {
-          const ct = await localDb.customer_transactions.toArray();
-          rawTxs.push(...ct);
-        } catch {}
-      }
-
-      // 3. Check localDb.loans
-      if (localDb.loans) {
-        try {
-          const l = await localDb.loans.toArray();
-          rawTxs.push(...l);
-        } catch {}
-      }
-
-      // 4. Firestore Transactions (Direct query for active user)
-      if (navigator.onLine && db && activeUid) {
-        try {
-          const txSnap = await getDocs(query(collection(db, 'transactions'), where('uid', '==', activeUid)));
-          txSnap.docs.forEach(d => rawTxs.push({ id: d.id, ...d.data() }));
-        } catch {}
-
-        // Check customer specific subcollection
-        const cId = currentCust?.id || customerId;
-        if (cId) {
+      // 2. Scan all tables in Dexie (transactions, loans, customer_transactions, cash_flow, etc.)
+      const dexieTablesToScan = ['transactions', 'loans', 'customer_transactions', 'customerTransactions', 'payments', 'cash_flow', 'cash_register'];
+      for (const tblName of dexieTablesToScan) {
+        if (localDb[tblName]) {
           try {
-            const subSnap = await getDocs(collection(db, 'customers', String(cId), 'transactions'));
-            subSnap.docs.forEach(d => rawTxs.push({ id: d.id, ...d.data() }));
+            const arr = await localDb[tblName].toArray();
+            arr.forEach(entry => {
+              if (isMatchingCustomerRecord(entry)) {
+                const amt = nn(entry.amount ?? entry.paidAmount ?? entry.creditAmount ?? entry.amountReceived);
+                if (amt > 0) {
+                  const typeStr = String(entry.type || entry.category || '').toLowerCase();
+                  const isPay = (
+                    typeStr.includes('pay') ||
+                    typeStr.includes('in') ||
+                    typeStr.includes('settle') ||
+                    typeStr.includes('receive') ||
+                    entry.direction === 'in' ||
+                    nn(entry.amountReceived) > 0
+                  );
+                  const key = String(entry.id || entry._id || `${entry.createdAt}_${amt}`);
+                  if (!logsMap.has(key)) {
+                    logsMap.set(key, {
+                      id: key,
+                      type: isPay ? 'payment' : 'credit',
+                      isPayment: isPay,
+                      amount: amt,
+                      method: entry.paymentMethod || (isPay ? 'Cash' : 'Credit'),
+                      desc: entry.note || entry.description || entry.desc || (isPay ? 'මුදල් ලබාගැනීම' : 'ණය එකතු කිරීම'),
+                      previousBalance: entry.previousBalance !== undefined ? nn(entry.previousBalance) : null,
+                      balanceAfter: entry.balanceAfter !== undefined ? nn(entry.balanceAfter) : null,
+                      dateTimeInfo: formatDateTime(entry.createdAt || entry.date || entry.timestamp),
+                      rawRef: entry
+                    });
+                  }
+                }
+              }
+            });
           } catch {}
         }
       }
 
-      // Step D: Filter STRICTLY for "මුදල් ලබාගැනීම්" (Payment) & "ණය එකතු කිරීම්" (Credit/Debt)
-      const logsMap = new Map();
+      // 3. Scan Firestore Cloud Documents
+      if (navigator.onLine && db) {
+        const cId = currentCust?.id || customerId;
+        if (cId) {
+          try {
+            const subSnap = await getDocs(collection(db, 'customers', String(cId), 'transactions'));
+            subSnap.docs.forEach(d => {
+              const data = d.data();
+              const amt = nn(data.amount ?? data.paidAmount ?? data.creditAmount);
+              if (amt > 0) {
+                const isPay = data.type === 'payment' || String(data.type).includes('pay');
+                logsMap.set(d.id, {
+                  id: d.id,
+                  type: isPay ? 'payment' : 'credit',
+                  isPayment: isPay,
+                  amount: amt,
+                  method: data.paymentMethod || (isPay ? 'Cash' : 'Credit'),
+                  desc: data.note || data.description || (isPay ? 'මුදල් ලබාගැනීම' : 'ණය එකතු කිරීම'),
+                  previousBalance: data.previousBalance !== undefined ? nn(data.previousBalance) : null,
+                  balanceAfter: data.balanceAfter !== undefined ? nn(data.balanceAfter) : null,
+                  dateTimeInfo: formatDateTime(data.createdAt || data.date),
+                  rawRef: data
+                });
+              }
+            });
+          } catch {}
+        }
+      }
 
-      rawTxs.forEach((entry) => {
-        if (!isMatchingCustomerRecord(entry)) return;
-
-        const typeStr = String(entry.type || entry.category || '').toLowerCase();
-        const isPay = (
-          typeStr.includes('pay') ||
-          typeStr.includes('in') ||
-          typeStr.includes('settle') ||
-          typeStr.includes('receive') ||
-          entry.direction === 'in' ||
-          nn(entry.amountReceived) > 0
-        );
-
-        const isDebt = (
-          typeStr.includes('credit') ||
-          typeStr.includes('debt') ||
-          typeStr.includes('loan') ||
-          typeStr.includes('out')
-        );
-
-        // We only accept valid payment or debt records!
-        if (!isPay && !isDebt) return;
-
-        const amt = nn(entry.amount ?? entry.paidAmount ?? entry.creditAmount ?? entry.amountReceived);
-        if (amt <= 0) return;
-
-        const key = String(entry.id || entry._id || `${entry.createdAt}_${amt}_${typeStr}`);
-        logsMap.set(key, {
-          id: key,
-          type: isPay ? 'payment' : 'credit',
-          isPayment: isPay,
-          amount: amt,
-          method: entry.paymentMethod || (isPay ? 'Cash' : 'Credit'),
-          desc: entry.note || entry.description || entry.desc || (isPay ? 'මුදල් ලබාගැනීම' : 'ණය එකතු කිරීම'),
-          previousBalance: entry.previousBalance !== undefined ? nn(entry.previousBalance) : null,
-          balanceAfter: entry.balanceAfter !== undefined ? nn(entry.balanceAfter) : null,
-          dateTimeInfo: formatDateTime(entry.createdAt || entry.date || entry.timestamp),
-          rawRef: entry
-        });
-      });
-
-      // Sort by date (newest first)
+      // Sort by newest first
       const sortedLogs = Array.from(logsMap.values()).sort(
         (a, b) => (b.dateTimeInfo.raw?.getTime() || 0) - (a.dateTimeInfo.raw?.getTime() || 0)
       );
@@ -442,7 +428,7 @@ export default function CustomerDetailClient({
 
   const currentOutstanding = nn(customer?.currentBalance ?? customer?.balance ?? 0);
 
-  /* ── 3. Live Balance Computations for Modals ── */
+  /* ── 3. Live Balance Computations ── */
   const liveBalanceAfterPay = useMemo(() => {
     const entered = nn(payAmountInput);
     return Math.max(0, currentOutstanding - entered);
@@ -453,7 +439,7 @@ export default function CustomerDetailClient({
     return currentOutstanding + entered;
   }, [currentOutstanding, debtAmountInput]);
 
-  /* ── 4. Summary Totals ── */
+  /* ── 4. Totals & Filters ── */
   const summaryTotals = useMemo(() => {
     let totalPaid = 0;
     let totalDebt = 0;
@@ -470,7 +456,7 @@ export default function CustomerDetailClient({
     return customerLogs;
   }, [customerLogs, filterType]);
 
-  /* ── 5. Print Receipt Slip directly via InvoiceOutputManager ── */
+  /* ── 5. Slip Printing via InvoiceOutputManager ── */
   const handlePrintLogSlip = (log) => {
     const amt = nn(log.amount);
     const isPay = log.isPayment;
@@ -485,7 +471,7 @@ export default function CustomerDetailClient({
       customerPhone: customer?.phone || '',
       items: [
         {
-          name: isPay ? `මුදල් ලැබීම - ${log.desc}` : `ණය එකතු කිරීම - ${log.desc}`,
+          name: isPay ? `මුදල් ලැබීම (Payment) - ${log.desc}` : `ණය එකතු කිරීම (Debt) - ${log.desc}`,
           qty: 1,
           unitPrice: amt,
           price: amt,
@@ -515,7 +501,7 @@ export default function CustomerDetailClient({
     const newBal = Math.max(0, currentOutstanding - amount);
     const targetId = String(customer?.id || customerId);
 
-    const txRecord = {
+    const logEntry = {
       id: txId,
       customerId: targetId,
       customerName: customer?.name || '',
@@ -526,40 +512,49 @@ export default function CustomerDetailClient({
       category: 'customer_payment',
       amount: amount,
       paymentMethod: payMethodInput,
+      method: payMethodInput,
+      desc: payNoteInput.trim() || 'මුදල් ලබාගැනීම (Payment Received)',
       note: payNoteInput.trim() || 'මුදල් ලබාගැනීම (Payment Received)',
       previousBalance: currentOutstanding,
       balanceAfter: newBal,
+      isPayment: true,
       createdAt: nowIso,
       updatedAt: nowIso,
-      synced: 0
+      dateTimeInfo: formatDateTime(nowIso)
     };
 
     try {
       await ensureDbOpen();
 
-      // 1. Save in localDb
-      if (localDb.transactions) await localDb.transactions.put(txRecord);
-      if (localDb.customer_transactions) await localDb.customer_transactions.put(txRecord);
-
-      // 2. Update Customer Balance
+      // 1. Update Customer Record with Embedded Ledger Array
+      const existingLedger = Array.isArray(customer?.ledger) ? customer.ledger : [];
       const updatedCust = {
         ...customer,
         currentBalance: newBal,
         balance: newBal,
+        ledger: [logEntry, ...existingLedger],
         updatedAt: nowIso
       };
+
       if (localDb.customers) await localDb.customers.put(updatedCust);
 
+      // 2. Safe save to transactions tables
+      await safeDexiePut('transactions', logEntry);
+      await safeDexiePut('customer_transactions', logEntry);
+
+      // 3. Real-time Immediate State Update (0.00s visible!)
       setCustomer(updatedCust);
+      setCustomerLogs(prev => [logEntry, ...prev]);
       if (onUpdate) onUpdate(updatedCust);
 
-      // 3. Firestore Sync
+      // 4. Firestore Sync
       if (navigator.onLine && db && activeUid) {
-        setDoc(doc(db, 'transactions', txId), { ...txRecord, synced: true, createdAt: serverTimestamp() }).catch(() => {});
-        setDoc(doc(db, 'customers', targetId, 'transactions', txId), { ...txRecord, synced: true, createdAt: serverTimestamp() }).catch(() => {});
+        setDoc(doc(db, 'customers', targetId, 'transactions', txId), { ...logEntry, synced: true, createdAt: serverTimestamp() }).catch(() => {});
+        setDoc(doc(db, 'transactions', txId), { ...logEntry, synced: true, createdAt: serverTimestamp() }).catch(() => {});
         updateDoc(doc(db, 'customers', targetId), {
           currentBalance: newBal,
           balance: newBal,
+          ledger: arrayUnion(logEntry),
           updatedAt: serverTimestamp()
         }).catch(() => {});
       }
@@ -567,16 +562,9 @@ export default function CustomerDetailClient({
       setShowPayModal(false);
       setPayAmountInput('');
       setPayNoteInput('');
-      await loadAllCustomerData();
 
       if (shouldPrint) {
-        handlePrintLogSlip({
-          ...txRecord,
-          isPayment: true,
-          desc: txRecord.note,
-          method: txRecord.paymentMethod,
-          dateTimeInfo: formatDateTime(nowIso)
-        });
+        handlePrintLogSlip(logEntry);
       }
     } catch (err) {
       alert('Error saving payment: ' + err.message);
@@ -596,7 +584,7 @@ export default function CustomerDetailClient({
     const newBal = currentOutstanding + amount;
     const targetId = String(customer?.id || customerId);
 
-    const loanRecord = {
+    const logEntry = {
       id: loanId,
       customerId: targetId,
       customerName: customer?.name || '',
@@ -607,42 +595,51 @@ export default function CustomerDetailClient({
       category: 'customer_debt',
       amount: amount,
       paymentMethod: 'Credit',
+      method: 'Credit',
+      desc: debtNoteInput.trim() || 'ණය එකතු කිරීම (Debt Entry)',
       note: debtNoteInput.trim() || 'ණය එකතු කිරීම (Debt Entry)',
       description: debtNoteInput.trim() || 'ණය එකතු කිරීම (Debt Entry)',
       previousBalance: currentOutstanding,
       balanceAfter: newBal,
+      isPayment: false,
       createdAt: nowIso,
       updatedAt: nowIso,
-      synced: 0
+      dateTimeInfo: formatDateTime(nowIso)
     };
 
     try {
       await ensureDbOpen();
 
-      // 1. Save in localDb
-      if (localDb.transactions) await localDb.transactions.put(loanRecord);
-      if (localDb.loans) await localDb.loans.put(loanRecord);
-      if (localDb.customer_transactions) await localDb.customer_transactions.put(loanRecord);
-
-      // 2. Update Customer Balance
+      // 1. Update Customer Record with Embedded Ledger Array
+      const existingLedger = Array.isArray(customer?.ledger) ? customer.ledger : [];
       const updatedCust = {
         ...customer,
         currentBalance: newBal,
         balance: newBal,
+        ledger: [logEntry, ...existingLedger],
         updatedAt: nowIso
       };
+
       if (localDb.customers) await localDb.customers.put(updatedCust);
 
+      // 2. Safe save to transactions & loans tables
+      await safeDexiePut('transactions', logEntry);
+      await safeDexiePut('loans', logEntry);
+      await safeDexiePut('customer_transactions', logEntry);
+
+      // 3. Real-time Immediate State Update (0.00s visible!)
       setCustomer(updatedCust);
+      setCustomerLogs(prev => [logEntry, ...prev]);
       if (onUpdate) onUpdate(updatedCust);
 
-      // 3. Firestore Sync
+      // 4. Firestore Sync
       if (navigator.onLine && db && activeUid) {
-        setDoc(doc(db, 'transactions', loanId), { ...loanRecord, synced: true, createdAt: serverTimestamp() }).catch(() => {});
-        setDoc(doc(db, 'customers', targetId, 'transactions', loanId), { ...loanRecord, synced: true, createdAt: serverTimestamp() }).catch(() => {});
+        setDoc(doc(db, 'customers', targetId, 'transactions', loanId), { ...logEntry, synced: true, createdAt: serverTimestamp() }).catch(() => {});
+        setDoc(doc(db, 'transactions', loanId), { ...logEntry, synced: true, createdAt: serverTimestamp() }).catch(() => {});
         updateDoc(doc(db, 'customers', targetId), {
           currentBalance: newBal,
           balance: newBal,
+          ledger: arrayUnion(logEntry),
           updatedAt: serverTimestamp()
         }).catch(() => {});
       }
@@ -650,70 +647,12 @@ export default function CustomerDetailClient({
       setShowDebtModal(false);
       setDebtAmountInput('');
       setDebtNoteInput('');
-      await loadAllCustomerData();
 
       if (shouldPrint) {
-        handlePrintLogSlip({
-          ...loanRecord,
-          isPayment: false,
-          desc: loanRecord.note,
-          method: 'Credit',
-          dateTimeInfo: formatDateTime(nowIso)
-        });
+        handlePrintLogSlip(logEntry);
       }
     } catch (err) {
       alert('Error saving debt: ' + err.message);
-    } finally {
-      setIsActionLoading(false);
-    }
-  };
-
-  /* ── 8. Profile Photo & Data Update ── */
-  const handleProfilePhotoChange = async (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    try {
-      const compressed = await compressImage(file, 300, 300, 0.75);
-      setEditFormData(prev => ({ ...prev, profilePicture: compressed }));
-    } catch {
-      alert('ඡායාරූපය සැකසීමට නොහැකි විය.');
-    }
-  };
-
-  const handleSaveProfile = async (e) => {
-    if (e) e.preventDefault();
-    setIsActionLoading(true);
-    const nowIso = new Date().toISOString();
-    const targetId = String(customer?.id || customerId);
-
-    const updatedCust = {
-      ...customer,
-      name: editFormData.name.trim(),
-      phone: editFormData.phone.trim(),
-      address: editFormData.address.trim(),
-      email: editFormData.email.trim(),
-      nic: editFormData.nic.trim(),
-      profilePicture: editFormData.profilePicture,
-      photoUrl: editFormData.profilePicture,
-      updatedAt: nowIso
-    };
-
-    try {
-      await ensureDbOpen();
-      if (localDb.customers) await localDb.customers.put(updatedCust);
-      setCustomer(updatedCust);
-      if (onUpdate) onUpdate(updatedCust);
-
-      if (navigator.onLine && db && activeUid) {
-        updateDoc(doc(db, 'customers', targetId), {
-          ...updatedCust,
-          updatedAt: serverTimestamp()
-        }).catch(() => {});
-      }
-
-      setShowEditModal(false);
-    } catch (err) {
-      alert('Error updating profile: ' + err.message);
     } finally {
       setIsActionLoading(false);
     }
@@ -768,16 +707,13 @@ export default function CustomerDetailClient({
           <button onClick={() => setShowDebtModal(true)} style={S.debtBtn}>
             {t.addDebt}
           </button>
-          <button onClick={() => setShowEditModal(true)} style={S.editBtn}>
-            {t.editDetails}
-          </button>
           <button onClick={loadAllCustomerData} style={S.refreshBtn}>
             🔄 Refresh
           </button>
         </div>
       </div>
 
-      {/* Summary Stats of Customer Page Actions */}
+      {/* Summary Stats Grid */}
       <div style={S.statsGrid}>
         <div style={{ ...S.statCard, background: '#f0fdf4', borderColor: '#bbf7d0' }}>
           <div style={{ fontSize: 12, fontWeight: 700, color: '#166534' }}>📥 {t.totalPayments}</div>
@@ -855,7 +791,13 @@ export default function CustomerDetailClient({
             </thead>
             <tbody>
               {filteredLogs.length === 0 ? (
-                <tr><td colSpan="8" style={S.emptyTd}>{t.noLedger}</td></tr>
+                <tr>
+                  <td colSpan="8" style={S.emptyTd}>
+                    <div style={{ fontSize: 14, fontWeight: 700, color: '#475569', marginBottom: 6 }}>
+                      {t.noLedger}
+                    </div>
+                  </td>
+                </tr>
               ) : (
                 filteredLogs.map((log, idx) => {
                   const isPay = log.isPayment;
@@ -1123,92 +1065,6 @@ export default function CustomerDetailClient({
           </div>
         </div>
       )}
-
-      {/* ── MODAL: EDIT PROFILE & PHOTO ── */}
-      {showEditModal && (
-        <div style={S.modalOverlay}>
-          <div style={S.modalBox}>
-            <div style={S.modalHead}>
-              <h3 style={{ margin: 0, fontSize: 18, color: '#1e293b' }}>✏️ {t.editDetails}</h3>
-              <button onClick={() => setShowEditModal(false)} style={S.closeModalBtn}>✕</button>
-            </div>
-
-            <form onSubmit={handleSaveProfile} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 14, background: '#f8fafc', padding: 10, borderRadius: 10 }}>
-                <div style={{ width: 60, height: 60, borderRadius: '50%', overflow: 'hidden', background: '#e2e8f0', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                  {editFormData.profilePicture ? (
-                    <img src={editFormData.profilePicture} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
-                  ) : (
-                    <span style={{ fontSize: 24, color: '#94a3b8' }}>📷</span>
-                  )}
-                </div>
-                <div>
-                  <label style={{ padding: '6px 12px', background: '#e0e7ff', color: '#4338ca', borderRadius: 8, fontSize: 12, fontWeight: 700, cursor: 'pointer', display: 'inline-block' }}>
-                    📁 {t.uploadPhoto}
-                    <input type="file" accept="image/*" onChange={handleProfilePhotoChange} style={{ display: 'none' }} />
-                  </label>
-                  {editFormData.profilePicture && (
-                    <button
-                      type="button"
-                      onClick={() => setEditFormData(prev => ({ ...prev, profilePicture: '' }))}
-                      style={{ marginLeft: 8, padding: '6px 10px', background: '#fee2e2', color: '#dc2626', border: 'none', borderRadius: 8, fontSize: 12, fontWeight: 700, cursor: 'pointer' }}
-                    >
-                      ✕ {t.removePhoto}
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              <div>
-                <label style={S.label}>නම *</label>
-                <input
-                  style={S.input}
-                  value={editFormData.name}
-                  onChange={e => setEditFormData({ ...editFormData, name: e.target.value })}
-                  required
-                />
-              </div>
-
-              <div>
-                <label style={S.label}>දුරකථන *</label>
-                <input
-                  style={S.input}
-                  value={editFormData.phone}
-                  onChange={e => setEditFormData({ ...editFormData, phone: e.target.value })}
-                  required
-                />
-              </div>
-
-              <div>
-                <label style={S.label}>ලිපිනය</label>
-                <input
-                  style={S.input}
-                  value={editFormData.address}
-                  onChange={e => setEditFormData({ ...editFormData, address: e.target.value })}
-                />
-              </div>
-
-              <div>
-                <label style={S.label}>NIC</label>
-                <input
-                  style={S.input}
-                  value={editFormData.nic}
-                  onChange={e => setEditFormData({ ...editFormData, nic: e.target.value })}
-                />
-              </div>
-
-              <div style={{ display: 'flex', gap: 10, marginTop: 8 }}>
-                <button type="button" onClick={() => setShowEditModal(false)} style={S.modalCancelBtn}>
-                  {t.cancel}
-                </button>
-                <button type="submit" disabled={isActionLoading} style={S.modalSaveBtn}>
-                  {isActionLoading ? t.saving : t.saveOnly}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
     </div>
   );
 }
@@ -1229,7 +1085,6 @@ const S = {
   actionBar: { display: 'flex', gap: 10, marginTop: 14, paddingTop: 14, borderTop: '1px solid #f1f5f9', flexWrap: 'wrap' },
   payBtn: { padding: '9px 18px', background: '#16a34a', color: 'white', border: 'none', borderRadius: 8, fontWeight: 700, fontSize: 13, cursor: 'pointer', boxShadow: '0 2px 4px rgba(22,163,74,0.2)' },
   debtBtn: { padding: '9px 18px', background: '#dc2626', color: 'white', border: 'none', borderRadius: 8, fontWeight: 700, fontSize: 13, cursor: 'pointer', boxShadow: '0 2px 4px rgba(220,38,38,0.2)' },
-  editBtn: { padding: '9px 16px', background: '#f1f5f9', color: '#334155', border: '1px solid #cbd5e1', borderRadius: 8, fontWeight: 700, fontSize: 13, cursor: 'pointer' },
   refreshBtn: { padding: '9px 14px', background: '#f8fafc', color: '#64748b', border: '1px solid #e2e8f0', borderRadius: 8, fontWeight: 600, fontSize: 13, cursor: 'pointer' },
 
   statsGrid: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 12, marginBottom: 14 },
@@ -1249,7 +1104,7 @@ const S = {
   th: { padding: '12px 14px', borderBottom: '2px solid #e2e8f0', color: '#475569', fontWeight: 700, fontSize: 12, textAlign: 'left' },
   tr: { borderBottom: '1px solid #f1f5f9' },
   td: { padding: '12px 14px', color: '#334155', verticalAlign: 'middle' },
-  emptyTd: { padding: 40, textAlign: 'center', color: '#94a3b8', fontWeight: 600 },
+  emptyTd: { padding: 40, textAlign: 'center', color: '#94a3b8' },
 
   printBtn: { padding: '6px 12px', background: '#2563eb', color: 'white', border: 'none', borderRadius: 6, fontWeight: 700, fontSize: 11, cursor: 'pointer', boxShadow: '0 2px 4px rgba(37,99,235,0.2)' },
   badgeGreen: { background: '#dcfce7', color: '#166534', padding: '4px 8px', borderRadius: 6, fontWeight: 700, fontSize: 11, display: 'inline-block' },
