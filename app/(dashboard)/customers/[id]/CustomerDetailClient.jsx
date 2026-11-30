@@ -1,7 +1,7 @@
 'use client';
-// app/(dashboard)/customers/[id]/CustomerDetailClient.jsx · v9.5 (Strict Customer Isolation Edition)
-// 🛡️ Zero cross-customer data leakage. Strict ID & 9-digit Phone matching.
-// ⚡ High-Speed Unified Customer Ledger, Real-time Running Balance & Direct InvoiceOutputManager Printing.
+// app/(dashboard)/customers/[id]/CustomerDetailClient.jsx · v10.0
+// 🛡️ Dedicated Customer Payment & Debt Ledger (මුදල් ලබාගැනීම් සහ ණය එකතු කිරීම් ඉතිහාසය)
+// ⚡ Zero cross-customer leakage. Instant Local & Cloud Sync with InvoiceOutputManager printing.
 
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { db, auth } from '@/lib/firebase';
@@ -19,7 +19,6 @@ import {
 import { onAuthStateChanged } from 'firebase/auth';
 import { useUserAuth } from '@/context/UserContext';
 import localDb, { ensureDbOpen } from '@/lib/localDb';
-import { normalizeDate } from '@/lib/utils';
 import InvoiceOutputManager from '@/components/InvoiceOutputManager';
 
 /* ════════════════════════════════════════
@@ -38,14 +37,13 @@ const fmt = (v) =>
 
 const pad2 = (n) => String(n).padStart(2, '0');
 
-// Extract clean 9-digit mobile suffix (e.g., 771234567)
 const cleanPhone9 = (val) => {
   if (!val) return '';
   const digits = String(val).replace(/\D/g, '');
   return digits.length >= 9 ? digits.slice(-9) : '';
 };
 
-// Comprehensive Date & Time Formatter
+// Date & Time Formatter
 const formatDateTime = (val) => {
   if (!val) return { date: '-', time: '-', raw: new Date(0) };
   let d = null;
@@ -116,29 +114,23 @@ const T = {
     receivePayment: '💵 මුදල් ලබාගැනීම',
     addDebt: '➕ ණය එකතු කිරීම',
     editDetails: '✏️ තොරතුරු සංස්කරණය',
+    tabLedger: '📜 මුදල් ලබාගැනීම් & ණය ඉතිහාසය',
     tabInvoices: '🧾 බිල්පත් (Invoices)',
-    tabLedger: '📜 ගනුදෙනු ඉතිහාසය (Ledger)',
-    tabLoans: '💰 ණය වාර්තා (Credit / Loans)',
+    noLedger: 'මෙම පාරිභෝගිකයා වෙනුවෙන් සිදු කළ මුදල් ලබාගැනීම් හෝ ණය එකතු කිරීම් මෙතෙක් නොමැත.',
     noInvoices: 'මෙම පාරිභෝගිකයාගේ බිල්පත් කිසිවක් හමු නොවීය.',
-    noLedger: 'මෙම පාරිභෝගිකයාගේ ගනුදෙනු ඉතිහාසයක් හමු නොවීය.',
-    noLoans: 'මෙම පාරිභෝගිකයාගේ ණය වාර්තා කිසිවක් හමු නොවීය.',
     date: 'දිනය',
     time: 'වේලාව',
-    invNo: 'බිල්පත් අංකය',
-    amount: 'මුදල',
-    paid: 'ගෙවූ මුදල',
-    creditDue: 'හිඟ මුදල',
-    status: 'තත්ත්වය',
-    action: 'ක්‍රියා',
-    print: '🖨️ Print',
-    printReceipt: '🖨️ රිසිට්පත Print',
     type: 'වර්ගය',
-    desc: 'විස්තරය',
-    balAfter: 'ශේෂය (Balance)',
-    paymentIn: 'මුදල් ලැබීම (IN)',
-    debtOut: 'ණය / බිල්පත් (OUT)',
+    desc: 'විස්තරය / සටහන',
+    method: 'ක්‍රමය',
+    amount: 'මුදල',
+    balAfter: 'නව ශේෂය',
+    action: 'ක්‍රියා',
+    print: '🖨️ Print Slip',
+    paymentIn: 'මුදල් ලැබීම (Payment IN)',
+    debtOut: 'ණය එකතු කිරීම (Debt OUT)',
     payModalTitle: 'මුදල් ලබාගැනීම (Receive Payment)',
-    debtModalTitle: 'නව ණය ඇතුළත් කිරීම (Add Credit Entry)',
+    debtModalTitle: 'ණය එකතු කිරීම (Add Customer Debt)',
     amountLabel: 'ලැබුණු මුදල (Rs.)',
     debtAmountLabel: 'ණය මුදල (Rs.)',
     payMethod: 'ගෙවීම් ක්‍රමය',
@@ -149,7 +141,11 @@ const T = {
     saving: 'සුරකිමින්...',
     uploadPhoto: 'ඡායාරූපයක් එක් කරන්න',
     removePhoto: 'ඉවත් කරන්න',
-    settled: 'පියවා ඇත',
+    filterAll: 'සියල්ල',
+    filterPayments: '🟢 මුදල් ලැබීම් පමණක්',
+    filterDebts: '🔴 ණය එකතු කිරීම් පමණක්',
+    totalPayments: 'ලැබුණු මුළු මුදල',
+    totalDebts: 'එකතු කළ මුළු ණය',
   },
   en: {
     back: '← Back',
@@ -162,27 +158,21 @@ const T = {
     receivePayment: '💵 Receive Payment',
     addDebt: '➕ Add Debt',
     editDetails: '✏️ Edit Profile',
+    tabLedger: '📜 Payments & Debt History',
     tabInvoices: '🧾 Invoices',
-    tabLedger: '📜 Transaction History (Ledger)',
-    tabLoans: '💰 Loan / Credit Records',
+    noLedger: 'No payments or debt entries found for this customer.',
     noInvoices: 'No invoices found for this customer.',
-    noLedger: 'No transaction history found for this customer.',
-    noLoans: 'No loan records found for this customer.',
     date: 'Date',
     time: 'Time',
-    invNo: 'Invoice No',
-    amount: 'Amount',
-    paid: 'Paid',
-    creditDue: 'Credit Due',
-    status: 'Status',
-    action: 'Action',
-    print: '🖨️ Print',
-    printReceipt: '🖨️ Print Slip',
     type: 'Type',
-    desc: 'Description',
+    desc: 'Description / Note',
+    method: 'Method',
+    amount: 'Amount',
     balAfter: 'Balance After',
-    paymentIn: 'Payment Received (IN)',
-    debtOut: 'Debt / Invoice (OUT)',
+    action: 'Action',
+    print: '🖨️ Print Slip',
+    paymentIn: 'Payment IN',
+    debtOut: 'Debt OUT',
     payModalTitle: 'Receive Customer Payment',
     debtModalTitle: 'Add Customer Debt Entry',
     amountLabel: 'Received Amount (Rs.)',
@@ -195,7 +185,11 @@ const T = {
     saving: 'Saving...',
     uploadPhoto: 'Upload Photo',
     removePhoto: 'Remove',
-    settled: 'Settled',
+    filterAll: 'All',
+    filterPayments: '🟢 Payments Only',
+    filterDebts: '🔴 Debts Only',
+    totalPayments: 'Total Payments Received',
+    totalDebts: 'Total Debt Added',
   }
 };
 
@@ -220,13 +214,13 @@ export default function CustomerDetailClient({
   const activeUser = fbUser || contextUser || auth?.currentUser || null;
   const activeUid = String(activeUser?.uid || activeUser?.id || '').trim();
 
-  // Primary States
+  // State
   const [customer, setCustomer] = useState(initialCustomer || null);
+  const [customerLogs, setCustomerLogs] = useState([]); // Direct Payments & Debt additions only!
   const [invoices, setInvoices] = useState([]);
-  const [ledgerEntries, setLedgerEntries] = useState([]);
-  const [loans, setLoans] = useState([]);
   const [loading, setLoading] = useState(!initialCustomer);
-  const [activeTab, setActiveTab] = useState('ledger');
+  const [activeTab, setActiveTab] = useState('ledger'); // Default tab is Customer Payments & Debt history!
+  const [filterType, setFilterType] = useState('all'); // 'all' | 'payment' | 'credit'
 
   // Print State
   const [selectedPrintInvoice, setSelectedPrintInvoice] = useState(null);
@@ -253,104 +247,47 @@ export default function CustomerDetailClient({
 
   const [isActionLoading, setIsActionLoading] = useState(false);
 
-  /* ── 1. Strict Target Customer Identifier Registry ── */
-  const { targetCustomerIds, targetPhones9, targetCleanName } = useMemo(() => {
-    const targetCustomerIds = new Set();
-    const targetPhones9 = new Set();
-    let targetCleanName = '';
+  /* ── 1. Match Criteria for Strict Customer Isolation ── */
+  const { targetCustomerIds, targetPhone9 } = useMemo(() => {
+    const ids = new Set();
+    const curCust = customer || initialCustomer;
 
-    const registerTarget = (cust) => {
-      if (!cust) return;
-      if (cust.id) targetCustomerIds.add(String(cust.id).trim());
-      if (cust._id) targetCustomerIds.add(String(cust._id).trim());
-      if (cust.customerId) targetCustomerIds.add(String(cust.customerId).trim());
+    if (customerId) ids.add(String(customerId).trim());
+    if (curCust?.id) ids.add(String(curCust.id).trim());
+    if (curCust?._id) ids.add(String(curCust._id).trim());
+    if (curCust?.customerId) ids.add(String(curCust.customerId).trim());
 
-      const p9 = cleanPhone9(cust.phone || cust.mobile);
-      if (p9) targetPhones9.add(p9);
-
-      if (cust.name) {
-        const nm = String(cust.name).trim().toLowerCase();
-        // Ignore generic placeholder names to avoid matching unrelated cash customers
-        if (nm && !['cash', 'walk-in', 'walk in', 'customer', 'පාරිභෝගිකයා', 'guest'].includes(nm)) {
-          targetCleanName = nm;
-        }
-      }
-    };
-
-    if (customerId) targetCustomerIds.add(String(customerId).trim());
-    if (customer) registerTarget(customer);
-    if (initialCustomer) registerTarget(initialCustomer);
-
-    return { targetCustomerIds, targetPhones9, targetCleanName };
+    const p9 = cleanPhone9(curCust?.phone || curCust?.mobile);
+    return { targetCustomerIds: ids, targetPhone9: p9 };
   }, [customerId, customer, initialCustomer]);
 
-  /* ── 2. Bulletproof 100% Strict Customer Match Filter ── */
-  const recordBelongsToThisCustomer = useCallback((rec) => {
+  const isMatchingCustomerRecord = useCallback((rec) => {
     if (!rec) return false;
 
-    // A. Strict Tenant / Multi-user check
+    // Strict multi-tenant isolation
     const recUid = String(rec.uid || rec.userId || '').trim();
-    if (recUid && activeUid && recUid !== activeUid) {
-      return false; // Reject records belonging to another store/tenant
-    }
+    if (recUid && activeUid && recUid !== activeUid) return false;
 
-    // B. Check Explicit Customer ID fields (NEVER compare rec.id which is the invoice/tx id!)
-    const recCustomerId = String(
-      rec.customerId ||
-      rec.customer_id ||
-      rec.cusId ||
-      rec.clientId ||
-      rec.customer?.id ||
-      rec.customer?.customerId ||
-      rec.customer?._id ||
-      (typeof rec.customer === 'string' && rec.customer.startsWith('cust_') ? rec.customer : '') ||
-      ''
+    // Check customerId
+    const recCusId = String(
+      rec.customerId || rec.customer_id || rec.cusId || rec.clientId ||
+      rec.customer?.id || rec.customer?.customerId || rec.customer?._id || ''
     ).trim();
 
-    // If record has a customer ID, check if it matches our customer
-    if (recCustomerId) {
-      if (targetCustomerIds.has(recCustomerId)) return true;
-      // If it has a non-empty customerId that does NOT match our customer, REJECT IMMEDIATELY!
-      return false;
+    if (recCusId) {
+      return targetCustomerIds.has(recCusId);
     }
 
-    // C. Strict Phone Matching (Exact 9 digits mobile match)
-    const recPhone9 = cleanPhone9(
-      rec.customerPhone ||
-      rec.phone ||
-      rec.mobile ||
-      rec.custPhone ||
-      rec.customer?.phone ||
-      rec.customer?.mobile
-    );
-
-    if (recPhone9 && targetPhones9.size > 0) {
-      if (targetPhones9.has(recPhone9)) return true;
-      // If it has a phone number but doesn't match this customer, REJECT!
-      return false;
+    // Secondary phone matching if customerId is absent
+    if (targetPhone9) {
+      const recP9 = cleanPhone9(rec.customerPhone || rec.phone || rec.mobile || rec.customer?.phone);
+      if (recP9 && recP9 === targetPhone9) return true;
     }
 
-    // D. Strict Exact Name Matching (Only used if record has NO customerId and NO phone)
-    if (targetCleanName) {
-      const recName = String(
-        rec.customerName ||
-        rec.custName ||
-        rec.clientName ||
-        rec.customer?.name ||
-        (typeof rec.customer === 'string' && !rec.customer.startsWith('cust_') ? rec.customer : '') ||
-        ''
-      ).trim().toLowerCase();
-
-      if (recName && recName === targetCleanName) {
-        return true;
-      }
-    }
-
-    // If none matched, reject the record!
     return false;
-  }, [activeUid, targetCustomerIds, targetPhones9, targetCleanName]);
+  }, [activeUid, targetCustomerIds, targetPhone9]);
 
-  /* ── 3. Unified Data Fetcher & Isolated Ledger Synthesizer ── */
+  /* ── 2. Load Payments & Debt History ── */
   const loadAllCustomerData = useCallback(async () => {
     try {
       await ensureDbOpen();
@@ -361,7 +298,7 @@ export default function CustomerDetailClient({
         const allCusts = await localDb.customers.toArray();
         currentCust = allCusts.find(c => {
           const cId = String(c.id || c._id || c.customerId || '');
-          return cId === String(customerId);
+          return targetCustomerIds.has(cId);
         });
       }
 
@@ -377,177 +314,127 @@ export default function CustomerDetailClient({
         });
       }
 
-      // Step B: Load Invoices
+      // Step B: Load Customer Invoices (for invoices tab)
       let rawInvs = [];
       if (localDb.invoices) {
-        const localInvs = await localDb.invoices.toArray();
-        rawInvs = rawInvs.concat(localInvs);
+        try { rawInvs = await localDb.invoices.toArray(); } catch {}
       }
-      if (localDb.sales) {
-        const localSales = await localDb.sales.toArray();
-        rawInvs = rawInvs.concat(localSales);
-      }
+      const custInvoices = rawInvs
+        .filter(inv => isMatchingCustomerRecord(inv))
+        .map(inv => ({
+          ...inv,
+          id: String(inv.id || inv.invoiceNumber),
+          invoiceNumber: inv.invoiceNumber || inv.id,
+          netAmount: nn(inv.netAmount ?? inv.total),
+          payAmount: nn(inv.payAmount ?? inv.paidAmount),
+          balance: nn(inv.balance ?? (nn(inv.netAmount ?? inv.total) - nn(inv.payAmount ?? inv.paidAmount))),
+          dateTimeInfo: formatDateTime(inv.createdAt || inv.date)
+        }))
+        .sort((a, b) => (b.dateTimeInfo.raw?.getTime() || 0) - (a.dateTimeInfo.raw?.getTime() || 0));
 
-      if (navigator.onLine && db && activeUid) {
+      setInvoices(custInvoices);
+
+      // Step C: Scan Tables for Customer Manual Payments & Debt Additions
+      let rawTxs = [];
+
+      // 1. Check localDb.transactions
+      if (localDb.transactions) {
         try {
-          const invSnap = await getDocs(query(collection(db, 'invoices'), where('uid', '==', activeUid)));
-          const cloudInvs = invSnap.docs.map(d => ({ id: d.id, ...d.data() }));
-          if (cloudInvs.length > 0) {
-            rawInvs = rawInvs.concat(cloudInvs);
-            if (localDb.invoices) await localDb.invoices.bulkPut(cloudInvs).catch(() => {});
-          }
+          const t = await localDb.transactions.toArray();
+          rawTxs.push(...t);
         } catch {}
       }
 
-      // Filter Invoices STRICTLY for this customer
-      const invMap = new Map();
-      rawInvs.forEach(inv => {
-        if (recordBelongsToThisCustomer(inv)) {
-          const key = String(inv.id || inv.invoiceNumber || inv._id);
-          invMap.set(key, {
-            ...inv,
-            id: key,
-            invoiceNumber: inv.invoiceNumber || inv.invoiceNo || key,
-            netAmount: nn(inv.netAmount ?? inv.total ?? inv.finalTotal ?? inv.netPayable),
-            payAmount: nn(inv.payAmount ?? inv.paidAmount ?? inv.paid),
-            balance: nn(inv.balance ?? inv.dueAmount ?? inv.creditBalance ?? (nn(inv.netAmount ?? inv.total) - nn(inv.payAmount ?? inv.paidAmount))),
-            dateTimeInfo: formatDateTime(inv.createdAt || inv.date || inv.timestamp)
-          });
-        }
-      });
-      const sortedInvoices = Array.from(invMap.values()).sort(
-        (a, b) => (b.dateTimeInfo.raw?.getTime() || 0) - (a.dateTimeInfo.raw?.getTime() || 0)
-      );
-      setInvoices(sortedInvoices);
-
-      // Step C: Scan Tables for Transactions
-      let rawTxs = [];
-      if (localDb.transactions) {
-        try { rawTxs.push(...(await localDb.transactions.toArray())); } catch {}
-      }
+      // 2. Check localDb.customer_transactions
       if (localDb.customer_transactions) {
-        try { rawTxs.push(...(await localDb.customer_transactions.toArray())); } catch {}
-      }
-      if (localDb.loans) {
-        try { rawTxs.push(...(await localDb.loans.toArray())); } catch {}
+        try {
+          const ct = await localDb.customer_transactions.toArray();
+          rawTxs.push(...ct);
+        } catch {}
       }
 
-      // Firestore Transactions
-      if (navigator.onLine && db) {
-        if (activeUid) {
+      // 3. Check localDb.loans
+      if (localDb.loans) {
+        try {
+          const l = await localDb.loans.toArray();
+          rawTxs.push(...l);
+        } catch {}
+      }
+
+      // 4. Firestore Transactions (Direct query for active user)
+      if (navigator.onLine && db && activeUid) {
+        try {
+          const txSnap = await getDocs(query(collection(db, 'transactions'), where('uid', '==', activeUid)));
+          txSnap.docs.forEach(d => rawTxs.push({ id: d.id, ...d.data() }));
+        } catch {}
+
+        // Check customer specific subcollection
+        const cId = currentCust?.id || customerId;
+        if (cId) {
           try {
-            const txSnap = await getDocs(query(collection(db, 'transactions'), where('uid', '==', activeUid)));
-            txSnap.docs.forEach(d => rawTxs.push({ id: d.id, ...d.data() }));
-          } catch {}
-        }
-        if (customerId) {
-          try {
-            const subSnap = await getDocs(collection(db, 'customers', String(customerId), 'transactions'));
+            const subSnap = await getDocs(collection(db, 'customers', String(cId), 'transactions'));
             subSnap.docs.forEach(d => rawTxs.push({ id: d.id, ...d.data() }));
           } catch {}
         }
       }
 
-      // Step D: Synthesize Isolated Ledger ONLY for THIS Customer
-      const unifiedLedgerMap = new Map();
+      // Step D: Filter STRICTLY for "මුදල් ලබාගැනීම්" (Payment) & "ණය එකතු කිරීම්" (Credit/Debt)
+      const logsMap = new Map();
 
-      // 1. Add direct transactions that STRICTLY belong to this customer
-      rawTxs.forEach((tx) => {
-        if (recordBelongsToThisCustomer(tx)) {
-          const key = String(tx.id || tx._id || `${tx.createdAt}_${tx.amount}`);
-          const typeStr = String(tx.type || tx.category || tx.transactionType || '').toLowerCase();
-          const isPayment = (
-            typeStr.includes('pay') ||
-            typeStr.includes('in') ||
-            typeStr.includes('settle') ||
-            typeStr.includes('receive') ||
-            nn(tx.amountReceived) > 0 ||
-            tx.direction === 'in'
-          );
-          const amt = nn(tx.amount ?? tx.paidAmount ?? tx.paymentAmount ?? tx.creditAmount ?? tx.amountReceived);
-          if (amt > 0) {
-            unifiedLedgerMap.set(key, {
-              id: key,
-              type: isPayment ? 'payment' : 'credit',
-              isPayment,
-              amount: amt,
-              desc: tx.note || tx.description || tx.desc || tx.reason || (isPayment ? 'මුදල් ලැබීම (Payment Received)' : 'ණය ඇතුළත් කිරීම (Credit Entry)'),
-              dateTimeInfo: formatDateTime(tx.createdAt || tx.date || tx.timestamp),
-              rawRef: tx
-            });
-          }
-        }
+      rawTxs.forEach((entry) => {
+        if (!isMatchingCustomerRecord(entry)) return;
+
+        const typeStr = String(entry.type || entry.category || '').toLowerCase();
+        const isPay = (
+          typeStr.includes('pay') ||
+          typeStr.includes('in') ||
+          typeStr.includes('settle') ||
+          typeStr.includes('receive') ||
+          entry.direction === 'in' ||
+          nn(entry.amountReceived) > 0
+        );
+
+        const isDebt = (
+          typeStr.includes('credit') ||
+          typeStr.includes('debt') ||
+          typeStr.includes('loan') ||
+          typeStr.includes('out')
+        );
+
+        // We only accept valid payment or debt records!
+        if (!isPay && !isDebt) return;
+
+        const amt = nn(entry.amount ?? entry.paidAmount ?? entry.creditAmount ?? entry.amountReceived);
+        if (amt <= 0) return;
+
+        const key = String(entry.id || entry._id || `${entry.createdAt}_${amt}_${typeStr}`);
+        logsMap.set(key, {
+          id: key,
+          type: isPay ? 'payment' : 'credit',
+          isPayment: isPay,
+          amount: amt,
+          method: entry.paymentMethod || (isPay ? 'Cash' : 'Credit'),
+          desc: entry.note || entry.description || entry.desc || (isPay ? 'මුදල් ලබාගැනීම' : 'ණය එකතු කිරීම'),
+          previousBalance: entry.previousBalance !== undefined ? nn(entry.previousBalance) : null,
+          balanceAfter: entry.balanceAfter !== undefined ? nn(entry.balanceAfter) : null,
+          dateTimeInfo: formatDateTime(entry.createdAt || entry.date || entry.timestamp),
+          rawRef: entry
+        });
       });
 
-      // 2. Add THIS Customer's Invoice Purchases & Cash Payments to Ledger
-      sortedInvoices.forEach((inv) => {
-        const invKey = String(inv.id || inv.invoiceNumber);
+      // Sort by date (newest first)
+      const sortedLogs = Array.from(logsMap.values()).sort(
+        (a, b) => (b.dateTimeInfo.raw?.getTime() || 0) - (a.dateTimeInfo.raw?.getTime() || 0)
+      );
 
-        // Bill Purchase Entry
-        const billKey = `inv_bill_${invKey}`;
-        if (!unifiedLedgerMap.has(billKey) && inv.netAmount > 0) {
-          unifiedLedgerMap.set(billKey, {
-            id: billKey,
-            type: 'credit',
-            isPayment: false,
-            amount: inv.netAmount,
-            desc: `බිල්පත #${inv.invoiceNumber} (භාණ්ඩ මිලදී ගැනීම)`,
-            dateTimeInfo: inv.dateTimeInfo,
-            invoice: inv,
-            rawRef: inv
-          });
-        }
-
-        // Bill Checkout Cash Paid Entry
-        if (inv.payAmount > 0) {
-          const payKey = `inv_pay_${invKey}`;
-          if (!unifiedLedgerMap.has(payKey)) {
-            const rawTime = inv.dateTimeInfo.raw ? new Date(inv.dateTimeInfo.raw.getTime() + 500) : new Date();
-            unifiedLedgerMap.set(payKey, {
-              id: payKey,
-              type: 'payment',
-              isPayment: true,
-              amount: inv.payAmount,
-              desc: `බිල්පත #${inv.invoiceNumber} සඳහා මුදල් ගෙවීම (${inv.paymentMethod || 'Cash'})`,
-              dateTimeInfo: formatDateTime(rawTime),
-              invoice: inv,
-              rawRef: inv
-            });
-          }
-        }
-      });
-
-      // 3. Sort Chronologically (oldest to newest) to calculate Running Balance correctly
-      const chronologicalLedger = Array.from(unifiedLedgerMap.values()).sort((a, b) => {
-        const tA = a.dateTimeInfo.raw?.getTime() || 0;
-        const tB = b.dateTimeInfo.raw?.getTime() || 0;
-        return tA - tB;
-      });
-
-      let running = 0;
-      chronologicalLedger.forEach((entry) => {
-        if (entry.isPayment) {
-          running = Math.max(0, running - entry.amount);
-        } else {
-          running = running + entry.amount;
-        }
-        entry.balanceAfter = running;
-      });
-
-      // Reverse to show latest transactions at the top
-      const finalLedger = [...chronologicalLedger].reverse();
-      setLedgerEntries(finalLedger);
-
-      // Separate loans for loans tab
-      const loanList = finalLedger.filter(item => !item.isPayment);
-      setLoans(loanList);
+      setCustomerLogs(sortedLogs);
 
     } catch (err) {
-      console.error('Error loading customer details:', err);
+      console.error('Error loading customer ledger history:', err);
     } finally {
       setLoading(false);
     }
-  }, [customerId, customer, initialCustomer, activeUid, recordBelongsToThisCustomer]);
+  }, [customerId, customer, initialCustomer, activeUid, isMatchingCustomerRecord, targetCustomerIds]);
 
   useEffect(() => {
     loadAllCustomerData();
@@ -555,7 +442,7 @@ export default function CustomerDetailClient({
 
   const currentOutstanding = nn(customer?.currentBalance ?? customer?.balance ?? 0);
 
-  /* ── 4. Live Balance Computations ── */
+  /* ── 3. Live Balance Computations for Modals ── */
   const liveBalanceAfterPay = useMemo(() => {
     const entered = nn(payAmountInput);
     return Math.max(0, currentOutstanding - entered);
@@ -566,47 +453,39 @@ export default function CustomerDetailClient({
     return currentOutstanding + entered;
   }, [currentOutstanding, debtAmountInput]);
 
-  /* ── 5. Print Launchers (Directly invokes InvoiceOutputManager) ── */
-  const handlePrintInvoice = (inv) => {
-    const payload = {
-      invoiceNumber: inv.invoiceNumber || inv.id,
-      date: inv.dateTimeInfo.date,
-      time: inv.dateTimeInfo.time,
-      createdAt: inv.createdAt || inv.dateTimeInfo.date,
-      customerName: customer?.name || inv.customerName || 'Customer',
-      customerPhone: customer?.phone || inv.customerPhone || '',
-      items: inv.items && inv.items.length > 0 ? inv.items : [
-        { name: 'General Purchase / බිල්පත් භාණ්ඩ', qty: 1, unitPrice: inv.netAmount, price: inv.netAmount, total: inv.netAmount }
-      ],
-      grossTotal: inv.grossTotal || inv.netAmount,
-      subtotal: inv.subtotal || inv.netAmount,
-      discount: inv.discount || 0,
-      netAmount: inv.netAmount,
-      payAmount: inv.payAmount,
-      balance: inv.balance,
-      paymentMethod: inv.paymentMethod || 'Cash',
-      _isReceipt: false
-    };
-    setSelectedPrintInvoice(payload);
-  };
+  /* ── 4. Summary Totals ── */
+  const summaryTotals = useMemo(() => {
+    let totalPaid = 0;
+    let totalDebt = 0;
+    customerLogs.forEach(log => {
+      if (log.isPayment) totalPaid += log.amount;
+      else totalDebt += log.amount;
+    });
+    return { totalPaid, totalDebt };
+  }, [customerLogs]);
 
-  const handlePrintLedgerReceipt = (entry) => {
-    if (entry.invoice) {
-      return handlePrintInvoice(entry.invoice);
-    }
+  const filteredLogs = useMemo(() => {
+    if (filterType === 'payment') return customerLogs.filter(l => l.isPayment);
+    if (filterType === 'credit') return customerLogs.filter(l => !l.isPayment);
+    return customerLogs;
+  }, [customerLogs, filterType]);
 
-    const amt = nn(entry.amount);
-    const isPay = entry.isPayment;
+  /* ── 5. Print Receipt Slip directly via InvoiceOutputManager ── */
+  const handlePrintLogSlip = (log) => {
+    const amt = nn(log.amount);
+    const isPay = log.isPayment;
+    const nowIso = new Date().toISOString();
+
     const payload = {
-      invoiceNumber: isPay ? `REC-${String(entry.id || Date.now()).slice(-6)}` : `CRD-${String(entry.id || Date.now()).slice(-6)}`,
-      date: entry.dateTimeInfo?.date || formatDateTime(new Date()).date,
-      time: entry.dateTimeInfo?.time || formatDateTime(new Date()).time,
-      createdAt: new Date().toISOString(),
+      invoiceNumber: isPay ? `REC-${String(log.id).slice(-6)}` : `CRD-${String(log.id).slice(-6)}`,
+      date: log.dateTimeInfo.date,
+      time: log.dateTimeInfo.time,
+      createdAt: nowIso,
       customerName: customer?.name || 'Customer',
       customerPhone: customer?.phone || '',
       items: [
         {
-          name: entry.desc || (isPay ? 'මුදල් ලැබීම (Payment)' : 'ණය ඇතුළත් කිරීම (Credit)'),
+          name: isPay ? `මුදල් ලැබීම - ${log.desc}` : `ණය එකතු කිරීම - ${log.desc}`,
           qty: 1,
           unitPrice: amt,
           price: amt,
@@ -616,34 +495,38 @@ export default function CustomerDetailClient({
       grossTotal: amt,
       netAmount: amt,
       payAmount: isPay ? amt : 0,
-      balance: entry.balanceAfter !== undefined ? nn(entry.balanceAfter) : (isPay ? 0 : amt),
-      paymentMethod: isPay ? 'Cash' : 'Credit',
+      balance: log.balanceAfter !== null ? nn(log.balanceAfter) : (isPay ? 0 : amt),
+      paymentMethod: log.method || (isPay ? 'Cash' : 'Credit'),
       _isReceipt: true,
       _receiptType: isPay ? 'payment' : 'credit'
     };
+
     setSelectedPrintInvoice(payload);
   };
 
-  /* ── 6. Action: Receive Payment ── */
+  /* ── 6. Save Payment (මුදල් ලබාගැනීම) ── */
   const handleSavePayment = async (shouldPrint = false) => {
     const amount = nn(payAmountInput);
     if (amount <= 0) return alert('කරුණාකර වලංගු මුදලක් ඇතුළත් කරන්න.');
     setIsActionLoading(true);
 
-    const txId = 'tx_' + Date.now();
+    const txId = 'tx_pay_' + Date.now();
     const nowIso = new Date().toISOString();
     const newBal = Math.max(0, currentOutstanding - amount);
+    const targetId = String(customer?.id || customerId);
 
     const txRecord = {
       id: txId,
-      customerId: customer?.id || customerId,
+      customerId: targetId,
       customerName: customer?.name || '',
       customerPhone: customer?.phone || '',
       uid: activeUid,
+      userId: activeUid,
       type: 'payment',
+      category: 'customer_payment',
       amount: amount,
       paymentMethod: payMethodInput,
-      note: payNoteInput.trim() || 'Payment Received',
+      note: payNoteInput.trim() || 'මුදල් ලබාගැනීම (Payment Received)',
       previousBalance: currentOutstanding,
       balanceAfter: newBal,
       createdAt: nowIso,
@@ -653,8 +536,12 @@ export default function CustomerDetailClient({
 
     try {
       await ensureDbOpen();
-      if (localDb.transactions) await localDb.transactions.put(txRecord);
 
+      // 1. Save in localDb
+      if (localDb.transactions) await localDb.transactions.put(txRecord);
+      if (localDb.customer_transactions) await localDb.customer_transactions.put(txRecord);
+
+      // 2. Update Customer Balance
       const updatedCust = {
         ...customer,
         currentBalance: newBal,
@@ -666,9 +553,11 @@ export default function CustomerDetailClient({
       setCustomer(updatedCust);
       if (onUpdate) onUpdate(updatedCust);
 
+      // 3. Firestore Sync
       if (navigator.onLine && db && activeUid) {
         setDoc(doc(db, 'transactions', txId), { ...txRecord, synced: true, createdAt: serverTimestamp() }).catch(() => {});
-        updateDoc(doc(db, 'customers', customer?.id || customerId), {
+        setDoc(doc(db, 'customers', targetId, 'transactions', txId), { ...txRecord, synced: true, createdAt: serverTimestamp() }).catch(() => {});
+        updateDoc(doc(db, 'customers', targetId), {
           currentBalance: newBal,
           balance: newBal,
           updatedAt: serverTimestamp()
@@ -681,10 +570,11 @@ export default function CustomerDetailClient({
       await loadAllCustomerData();
 
       if (shouldPrint) {
-        handlePrintLedgerReceipt({
+        handlePrintLogSlip({
           ...txRecord,
           isPayment: true,
           desc: txRecord.note,
+          method: txRecord.paymentMethod,
           dateTimeInfo: formatDateTime(nowIso)
         });
       }
@@ -695,26 +585,30 @@ export default function CustomerDetailClient({
     }
   };
 
-  /* ── 7. Action: Add Debt / Credit ── */
+  /* ── 7. Save Debt (ණය එකතු කිරීම) ── */
   const handleSaveDebt = async (shouldPrint = false) => {
     const amount = nn(debtAmountInput);
     if (amount <= 0) return alert('කරුණාකර වලංගු මුදලක් ඇතුළත් කරන්න.');
     setIsActionLoading(true);
 
-    const loanId = 'loan_' + Date.now();
+    const loanId = 'tx_debt_' + Date.now();
     const nowIso = new Date().toISOString();
     const newBal = currentOutstanding + amount;
+    const targetId = String(customer?.id || customerId);
 
     const loanRecord = {
       id: loanId,
-      customerId: customer?.id || customerId,
+      customerId: targetId,
       customerName: customer?.name || '',
       customerPhone: customer?.phone || '',
       uid: activeUid,
+      userId: activeUid,
       type: 'credit',
+      category: 'customer_debt',
       amount: amount,
-      note: debtNoteInput.trim() || 'Credit Entry',
-      description: debtNoteInput.trim() || 'Credit Entry',
+      paymentMethod: 'Credit',
+      note: debtNoteInput.trim() || 'ණය එකතු කිරීම (Debt Entry)',
+      description: debtNoteInput.trim() || 'ණය එකතු කිරීම (Debt Entry)',
       previousBalance: currentOutstanding,
       balanceAfter: newBal,
       createdAt: nowIso,
@@ -724,9 +618,13 @@ export default function CustomerDetailClient({
 
     try {
       await ensureDbOpen();
+
+      // 1. Save in localDb
       if (localDb.transactions) await localDb.transactions.put(loanRecord);
       if (localDb.loans) await localDb.loans.put(loanRecord);
+      if (localDb.customer_transactions) await localDb.customer_transactions.put(loanRecord);
 
+      // 2. Update Customer Balance
       const updatedCust = {
         ...customer,
         currentBalance: newBal,
@@ -738,9 +636,11 @@ export default function CustomerDetailClient({
       setCustomer(updatedCust);
       if (onUpdate) onUpdate(updatedCust);
 
+      // 3. Firestore Sync
       if (navigator.onLine && db && activeUid) {
         setDoc(doc(db, 'transactions', loanId), { ...loanRecord, synced: true, createdAt: serverTimestamp() }).catch(() => {});
-        updateDoc(doc(db, 'customers', customer?.id || customerId), {
+        setDoc(doc(db, 'customers', targetId, 'transactions', loanId), { ...loanRecord, synced: true, createdAt: serverTimestamp() }).catch(() => {});
+        updateDoc(doc(db, 'customers', targetId), {
           currentBalance: newBal,
           balance: newBal,
           updatedAt: serverTimestamp()
@@ -753,10 +653,11 @@ export default function CustomerDetailClient({
       await loadAllCustomerData();
 
       if (shouldPrint) {
-        handlePrintLedgerReceipt({
+        handlePrintLogSlip({
           ...loanRecord,
           isPayment: false,
           desc: loanRecord.note,
+          method: 'Credit',
           dateTimeInfo: formatDateTime(nowIso)
         });
       }
@@ -767,7 +668,7 @@ export default function CustomerDetailClient({
     }
   };
 
-  /* ── 8. Action: Update Profile & Photo ── */
+  /* ── 8. Profile Photo & Data Update ── */
   const handleProfilePhotoChange = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -783,6 +684,7 @@ export default function CustomerDetailClient({
     if (e) e.preventDefault();
     setIsActionLoading(true);
     const nowIso = new Date().toISOString();
+    const targetId = String(customer?.id || customerId);
 
     const updatedCust = {
       ...customer,
@@ -803,7 +705,7 @@ export default function CustomerDetailClient({
       if (onUpdate) onUpdate(updatedCust);
 
       if (navigator.onLine && db && activeUid) {
-        updateDoc(doc(db, 'customers', customer?.id || customerId), {
+        updateDoc(doc(db, 'customers', targetId), {
           ...updatedCust,
           updatedAt: serverTimestamp()
         }).catch(() => {});
@@ -819,7 +721,7 @@ export default function CustomerDetailClient({
 
   return (
     <div style={S.wrapper}>
-      {/* ── Direct InvoiceOutputManager Rendering ── */}
+      {/* ── Direct InvoiceOutputManager Printing ── */}
       {selectedPrintInvoice && (
         <InvoiceOutputManager
           invoice={selectedPrintInvoice}
@@ -828,7 +730,7 @@ export default function CustomerDetailClient({
         />
       )}
 
-      {/* Profile Header Card */}
+      {/* Header Profile Card */}
       <div style={S.profileCard}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap' }}>
           <div style={S.avatarWrapper}>
@@ -840,7 +742,7 @@ export default function CustomerDetailClient({
               </div>
             )}
           </div>
-          <div style={{ flex: 1, minWidth: 200 }}>
+          <div style={{ flex: 1, minWidth: 220 }}>
             <h2 style={S.customerName}>{customer?.name || 'Customer Details'}</h2>
             <div style={S.infoGrid}>
               <span>📞 <strong>{t.phone}:</strong> {customer?.phone || '-'}</span>
@@ -875,13 +777,35 @@ export default function CustomerDetailClient({
         </div>
       </div>
 
-      {/* Tabs Bar */}
+      {/* Summary Stats of Customer Page Actions */}
+      <div style={S.statsGrid}>
+        <div style={{ ...S.statCard, background: '#f0fdf4', borderColor: '#bbf7d0' }}>
+          <div style={{ fontSize: 12, fontWeight: 700, color: '#166534' }}>📥 {t.totalPayments}</div>
+          <div style={{ fontSize: 20, fontWeight: 900, color: '#15803d', marginTop: 4 }}>
+            Rs. {fmt(summaryTotals.totalPaid)}
+          </div>
+        </div>
+        <div style={{ ...S.statCard, background: '#fef2f2', borderColor: '#fecaca' }}>
+          <div style={{ fontSize: 12, fontWeight: 700, color: '#991b1b' }}>📤 {t.totalDebts}</div>
+          <div style={{ fontSize: 20, fontWeight: 900, color: '#dc2626', marginTop: 4 }}>
+            Rs. {fmt(summaryTotals.totalDebt)}
+          </div>
+        </div>
+        <div style={{ ...S.statCard, background: '#eff6ff', borderColor: '#bfdbfe' }}>
+          <div style={{ fontSize: 12, fontWeight: 700, color: '#1e40af' }}>⚖️ {t.balance}</div>
+          <div style={{ fontSize: 20, fontWeight: 900, color: '#2563eb', marginTop: 4 }}>
+            Rs. {fmt(currentOutstanding)}
+          </div>
+        </div>
+      </div>
+
+      {/* Navigation Tabs */}
       <div style={S.tabBar}>
         <button
           onClick={() => setActiveTab('ledger')}
           style={{ ...S.tabBtn, ...(activeTab === 'ledger' ? S.tabBtnActive : {}) }}
         >
-          {t.tabLedger} ({ledgerEntries.length})
+          {t.tabLedger} ({customerLogs.length})
         </button>
         <button
           onClick={() => setActiveTab('invoices')}
@@ -889,17 +813,33 @@ export default function CustomerDetailClient({
         >
           {t.tabInvoices} ({invoices.length})
         </button>
-        <button
-          onClick={() => setActiveTab('loans')}
-          style={{ ...S.tabBtn, ...(activeTab === 'loans' ? S.tabBtnActive : {}) }}
-        >
-          {t.tabLoans} ({loans.length})
-        </button>
       </div>
 
-      {/* ── TAB 1: TRANSACTIONS / LEDGER (ගනුදෙනු ඉතිහාසය) ── */}
+      {/* ── TAB 1: 📜 මුදල් ලබාගැනීම් & ණය ඉතිහාසය (DEDICATED LEDGER) ── */}
       {activeTab === 'ledger' && (
         <div style={S.tableCard}>
+          {/* Sub Filters */}
+          <div style={S.filterBar}>
+            <button
+              onClick={() => setFilterType('all')}
+              style={{ ...S.filterPill, ...(filterType === 'all' ? S.filterPillActive : {}) }}
+            >
+              {t.filterAll} ({customerLogs.length})
+            </button>
+            <button
+              onClick={() => setFilterType('payment')}
+              style={{ ...S.filterPill, ...(filterType === 'payment' ? S.filterPillActive : {}) }}
+            >
+              {t.filterPayments}
+            </button>
+            <button
+              onClick={() => setFilterType('credit')}
+              style={{ ...S.filterPill, ...(filterType === 'credit' ? S.filterPillActive : {}) }}
+            >
+              {t.filterDebts}
+            </button>
+          </div>
+
           <table style={S.table}>
             <thead>
               <tr style={S.thRow}>
@@ -907,23 +847,24 @@ export default function CustomerDetailClient({
                 <th style={S.th}>{t.date} & {t.time}</th>
                 <th style={S.th}>{t.type}</th>
                 <th style={S.th}>{t.desc}</th>
+                <th style={S.th}>{t.method}</th>
                 <th style={{ ...S.th, textAlign: 'right' }}>{t.amount}</th>
                 <th style={{ ...S.th, textAlign: 'right' }}>{t.balAfter}</th>
                 <th style={{ ...S.th, textAlign: 'center' }}>{t.action}</th>
               </tr>
             </thead>
             <tbody>
-              {ledgerEntries.length === 0 ? (
-                <tr><td colSpan="7" style={S.emptyTd}>{t.noLedger}</td></tr>
+              {filteredLogs.length === 0 ? (
+                <tr><td colSpan="8" style={S.emptyTd}>{t.noLedger}</td></tr>
               ) : (
-                ledgerEntries.map((entry, idx) => {
-                  const isPay = entry.isPayment;
+                filteredLogs.map((log, idx) => {
+                  const isPay = log.isPayment;
                   return (
-                    <tr key={entry.id || idx} style={S.tr}>
+                    <tr key={log.id || idx} style={S.tr}>
                       <td style={S.td}>{idx + 1}</td>
                       <td style={S.td}>
-                        <div style={{ fontWeight: 700, color: '#1e293b' }}>{entry.dateTimeInfo.date}</div>
-                        <div style={{ fontSize: 11, color: '#64748b' }}>{entry.dateTimeInfo.time}</div>
+                        <div style={{ fontWeight: 700, color: '#1e293b' }}>{log.dateTimeInfo.date}</div>
+                        <div style={{ fontSize: 11, color: '#64748b' }}>{log.dateTimeInfo.time}</div>
                       </td>
                       <td style={S.td}>
                         {isPay ? (
@@ -932,18 +873,21 @@ export default function CustomerDetailClient({
                           <span style={S.badgeRed}>🔴 {t.debtOut}</span>
                         )}
                       </td>
-                      <td style={{ ...S.td, color: '#334155', fontWeight: 600, fontSize: 13 }}>
-                        {entry.desc}
+                      <td style={{ ...S.td, color: '#334155', fontWeight: 600 }}>
+                        {log.desc}
+                      </td>
+                      <td style={{ ...S.td, color: '#64748b', fontSize: 12 }}>
+                        {log.method}
                       </td>
                       <td style={{ ...S.td, textAlign: 'right', fontWeight: 900, color: isPay ? '#16a34a' : '#dc2626', fontSize: 15 }}>
-                        {isPay ? '-' : '+'}Rs.{fmt(entry.amount)}
+                        {isPay ? '-' : '+'}Rs.{fmt(log.amount)}
                       </td>
-                      <td style={{ ...S.td, textAlign: 'right', fontWeight: 800, color: entry.balanceAfter > 0 ? '#dc2626' : '#16a34a' }}>
-                        Rs.{fmt(entry.balanceAfter)}
+                      <td style={{ ...S.td, textAlign: 'right', fontWeight: 800, color: '#1e293b' }}>
+                        {log.balanceAfter !== null ? `Rs.${fmt(log.balanceAfter)}` : '-'}
                       </td>
                       <td style={{ ...S.td, textAlign: 'center' }}>
                         <button
-                          onClick={() => handlePrintLedgerReceipt(entry)}
+                          onClick={() => handlePrintLogSlip(log)}
                           style={S.printBtn}
                         >
                           {t.print}
@@ -966,17 +910,16 @@ export default function CustomerDetailClient({
               <tr style={S.thRow}>
                 <th style={S.th}>#</th>
                 <th style={S.th}>{t.date} & {t.time}</th>
-                <th style={S.th}>{t.invNo}</th>
-                <th style={{ ...S.th, textAlign: 'right' }}>{t.amount}</th>
-                <th style={{ ...S.th, textAlign: 'right' }}>{t.paid}</th>
-                <th style={{ ...S.th, textAlign: 'right' }}>{t.creditDue}</th>
-                <th style={{ ...S.th, textAlign: 'center' }}>{t.status}</th>
+                <th style={S.th}>බිල්පත් අංකය</th>
+                <th style={{ ...S.th, textAlign: 'right' }}>මුදල</th>
+                <th style={{ ...S.th, textAlign: 'right' }}>ගෙවූ මුදල</th>
+                <th style={{ ...S.th, textAlign: 'right' }}>හිඟ මුදල</th>
                 <th style={{ ...S.th, textAlign: 'center' }}>{t.action}</th>
               </tr>
             </thead>
             <tbody>
               {invoices.length === 0 ? (
-                <tr><td colSpan="8" style={S.emptyTd}>{t.noInvoices}</td></tr>
+                <tr><td colSpan="7" style={S.emptyTd}>{t.noInvoices}</td></tr>
               ) : (
                 invoices.map((inv, idx) => (
                   <tr key={inv.id || idx} style={S.tr}>
@@ -998,64 +941,11 @@ export default function CustomerDetailClient({
                       Rs.{fmt(inv.balance)}
                     </td>
                     <td style={{ ...S.td, textAlign: 'center' }}>
-                      {inv.balance <= 0 ? (
-                        <span style={S.settledBadge}>✅ {t.settled}</span>
-                      ) : (
-                        <span style={S.dueBadge}>⚠️ Credit</span>
-                      )}
-                    </td>
-                    <td style={{ ...S.td, textAlign: 'center' }}>
                       <button
-                        onClick={() => handlePrintInvoice(inv)}
+                        onClick={() => setSelectedPrintInvoice(inv)}
                         style={S.printBtn}
                       >
-                        {t.print}
-                      </button>
-                    </td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
-      )}
-
-      {/* ── TAB 3: LOANS (ණය වාර්තා) ── */}
-      {activeTab === 'loans' && (
-        <div style={S.tableCard}>
-          <table style={S.table}>
-            <thead>
-              <tr style={S.thRow}>
-                <th style={S.th}>#</th>
-                <th style={S.th}>{t.date} & {t.time}</th>
-                <th style={S.th}>{t.desc}</th>
-                <th style={{ ...S.th, textAlign: 'right' }}>{t.amount}</th>
-                <th style={{ ...S.th, textAlign: 'center' }}>{t.action}</th>
-              </tr>
-            </thead>
-            <tbody>
-              {loans.length === 0 ? (
-                <tr><td colSpan="5" style={S.emptyTd}>{t.noLoans}</td></tr>
-              ) : (
-                loans.map((loan, idx) => (
-                  <tr key={loan.id || idx} style={S.tr}>
-                    <td style={S.td}>{idx + 1}</td>
-                    <td style={S.td}>
-                      <div style={{ fontWeight: 700, color: '#1e293b' }}>{loan.dateTimeInfo.date}</div>
-                      <div style={{ fontSize: 11, color: '#64748b' }}>{loan.dateTimeInfo.time}</div>
-                    </td>
-                    <td style={{ ...S.td, color: '#334155' }}>
-                      {loan.desc}
-                    </td>
-                    <td style={{ ...S.td, textAlign: 'right', fontWeight: 900, color: '#dc2626', fontSize: 15 }}>
-                      Rs.{fmt(loan.amount)}
-                    </td>
-                    <td style={{ ...S.td, textAlign: 'center' }}>
-                      <button
-                        onClick={() => handlePrintLedgerReceipt(loan)}
-                        style={S.printBtn}
-                      >
-                        {t.print}
+                        🖨️ Print
                       </button>
                     </td>
                   </tr>
@@ -1071,7 +961,7 @@ export default function CustomerDetailClient({
         <div style={S.modalOverlay}>
           <div style={S.modalBox}>
             <div style={S.modalHead}>
-              <h3 style={{ margin: 0, fontSize: 18 }}>💵 {t.payModalTitle}</h3>
+              <h3 style={{ margin: 0, fontSize: 18, color: '#1e293b' }}>💵 {t.payModalTitle}</h3>
               <button onClick={() => setShowPayModal(false)} style={S.closeModalBtn}>✕</button>
             </div>
 
@@ -1162,7 +1052,7 @@ export default function CustomerDetailClient({
         <div style={S.modalOverlay}>
           <div style={S.modalBox}>
             <div style={S.modalHead}>
-              <h3 style={{ margin: 0, fontSize: 18 }}>➕ {t.debtModalTitle}</h3>
+              <h3 style={{ margin: 0, fontSize: 18, color: '#1e293b' }}>➕ {t.debtModalTitle}</h3>
               <button onClick={() => setShowDebtModal(false)} style={S.closeModalBtn}>✕</button>
             </div>
 
@@ -1239,7 +1129,7 @@ export default function CustomerDetailClient({
         <div style={S.modalOverlay}>
           <div style={S.modalBox}>
             <div style={S.modalHead}>
-              <h3 style={{ margin: 0, fontSize: 18 }}>✏️ {t.editDetails}</h3>
+              <h3 style={{ margin: 0, fontSize: 18, color: '#1e293b' }}>✏️ {t.editDetails}</h3>
               <button onClick={() => setShowEditModal(false)} style={S.closeModalBtn}>✕</button>
             </div>
 
@@ -1328,7 +1218,7 @@ export default function CustomerDetailClient({
 ════════════════════════════════════════ */
 const S = {
   wrapper: { padding: 16, fontFamily: 'sans-serif', background: '#f8fafc', minHeight: '100%' },
-  profileCard: { background: '#ffffff', borderRadius: 14, padding: 18, border: '1px solid #e2e8f0', boxShadow: '0 4px 6px -1px rgba(0,0,0,0.05)', marginBottom: 16 },
+  profileCard: { background: '#ffffff', borderRadius: 14, padding: 18, border: '1px solid #e2e8f0', boxShadow: '0 4px 6px -1px rgba(0,0,0,0.05)', marginBottom: 14 },
   avatarWrapper: { width: 70, height: 70, borderRadius: '50%', overflow: 'hidden', border: '2px solid #e2e8f0', flexShrink: 0 },
   avatarImg: { width: '100%', height: '100%', objectFit: 'cover' },
   avatarPlaceholder: { width: '100%', height: '100%', background: 'linear-gradient(135deg,#3b82f6,#2563eb)', color: 'white', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 26, fontWeight: 800 },
@@ -1342,9 +1232,16 @@ const S = {
   editBtn: { padding: '9px 16px', background: '#f1f5f9', color: '#334155', border: '1px solid #cbd5e1', borderRadius: 8, fontWeight: 700, fontSize: 13, cursor: 'pointer' },
   refreshBtn: { padding: '9px 14px', background: '#f8fafc', color: '#64748b', border: '1px solid #e2e8f0', borderRadius: 8, fontWeight: 600, fontSize: 13, cursor: 'pointer' },
 
+  statsGrid: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 12, marginBottom: 14 },
+  statCard: { padding: '12px 14px', borderRadius: 12, border: '1px solid' },
+
   tabBar: { display: 'flex', gap: 8, marginBottom: 12, borderBottom: '2px solid #e2e8f0', paddingBottom: 4 },
   tabBtn: { padding: '8px 16px', background: 'transparent', border: 'none', borderBottom: '3px solid transparent', fontWeight: 700, fontSize: 14, color: '#64748b', cursor: 'pointer' },
   tabBtnActive: { color: '#2563eb', borderBottom: '3px solid #2563eb' },
+
+  filterBar: { display: 'flex', gap: 8, padding: '10px 14px', background: '#f8fafc', borderBottom: '1px solid #e2e8f0' },
+  filterPill: { padding: '5px 12px', borderRadius: 20, border: '1px solid #cbd5e1', background: 'white', color: '#475569', fontSize: 12, fontWeight: 700, cursor: 'pointer' },
+  filterPillActive: { background: '#2563eb', color: 'white', borderColor: '#2563eb' },
 
   tableCard: { background: 'white', borderRadius: 12, border: '1px solid #e2e8f0', overflowX: 'auto', boxShadow: '0 2px 4px rgba(0,0,0,0.02)' },
   table: { width: '100%', borderCollapse: 'collapse', fontSize: 13 },
@@ -1355,8 +1252,6 @@ const S = {
   emptyTd: { padding: 40, textAlign: 'center', color: '#94a3b8', fontWeight: 600 },
 
   printBtn: { padding: '6px 12px', background: '#2563eb', color: 'white', border: 'none', borderRadius: 6, fontWeight: 700, fontSize: 11, cursor: 'pointer', boxShadow: '0 2px 4px rgba(37,99,235,0.2)' },
-  settledBadge: { background: '#dcfce7', color: '#166534', padding: '4px 8px', borderRadius: 6, fontWeight: 700, fontSize: 11 },
-  dueBadge: { background: '#fee2e2', color: '#991b1b', padding: '4px 8px', borderRadius: 6, fontWeight: 700, fontSize: 11 },
   badgeGreen: { background: '#dcfce7', color: '#166534', padding: '4px 8px', borderRadius: 6, fontWeight: 700, fontSize: 11, display: 'inline-block' },
   badgeRed: { background: '#fee2e2', color: '#991b1b', padding: '4px 8px', borderRadius: 6, fontWeight: 700, fontSize: 11, display: 'inline-block' },
 
