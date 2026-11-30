@@ -4,7 +4,7 @@ import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import { useRouter } from 'next/navigation';
 import { useUserAuth } from '@/context/UserContext';
 import { localDb, ensureDbOpen } from '@/lib/localDb';
-import { db, storage } from '@/lib/firebase';
+import { db } from '@/lib/firebase';
 import {
   collection,
   doc,
@@ -23,8 +23,6 @@ import {
   Phone,
   Mail,
   MapPin,
-  Calendar,
-  CreditCard,
   PlusCircle,
   MinusCircle,
   FileText,
@@ -33,20 +31,18 @@ import {
   Clock,
   Printer,
   Search,
-  Filter,
   CheckCircle2,
   RefreshCw,
   Camera,
-  User,
-  ExternalLink,
   Receipt,
   TrendingDown,
-  TrendingUp,
-  Tag
+  CloudDownload,
+  HardDrive,
+  Database
 } from 'lucide-react';
 import InvoiceOutputManager from '@/components/InvoiceOutputManager';
 
-// Helpers for multi-tenant and safe conversions
+// Multi-tenant safe UID extractor
 const getCleanUid = (user) => {
   return String(
     user?.activeUid ||
@@ -70,7 +66,26 @@ const formatLKR = (amount) => {
   })}`;
 };
 
-// Robust Date-Time extractor handling Firestore Timestamp, ISO, and standard dates
+// Convert Firestore Timestamps and complex dates to clean local serializable objects
+const sanitizeForLocalDb = (data) => {
+  if (!data || typeof data !== 'object') return data;
+  const clean = { ...data };
+
+  // Convert Firestore Timestamp objects to string/number
+  for (const key of Object.keys(clean)) {
+    const val = clean[key];
+    if (val && typeof val === 'object') {
+      if (typeof val.toDate === 'function') {
+        clean[key] = val.toDate().toISOString();
+      } else if (val.seconds !== undefined) {
+        clean[key] = new Date(val.seconds * 1000).toISOString();
+      }
+    }
+  }
+  return clean;
+};
+
+// Date-Time parser
 const parseRecordDateTime = (rec) => {
   try {
     let jsDate = null;
@@ -106,7 +121,7 @@ const parseRecordDateTime = (rec) => {
     const minutes = String(jsDate.getMinutes()).padStart(2, '0');
     const ampm = hours >= 12 ? 'PM' : 'AM';
     hours = hours % 12;
-    hours = hours ? hours : 12; // 0 becomes 12
+    hours = hours ? hours : 12;
     const timeFormatted = `${String(hours).padStart(2, '0')}:${minutes} ${ampm}`;
 
     return {
@@ -133,29 +148,59 @@ export default function CustomerDetailClient({ customerId: propId, initialCustom
   const [targetId, setTargetId] = useState(propId || initialCustomer?.id || initialCustomer?.customerId || '');
   const [customer, setCustomer] = useState(initialCustomer || null);
   const [loading, setLoading] = useState(true);
-  const [activeTab, setActiveTab] = useState('ledger'); // 'ledger' | 'invoices'
+  const [syncingCloud, setSyncingCloud] = useState(false);
+  const [syncStatusMsg, setSyncStatusMsg] = useState('');
+  const [activeTab, setActiveTab] = useState('ledger');
 
   // Transactions / Ledger State
   const [customerLogs, setCustomerLogs] = useState([]);
   const [customerInvoices, setCustomerInvoices] = useState([]);
-  const [logFilter, setLogFilter] = useState('ALL'); // 'ALL' | 'PAYMENT' | 'DEBT'
+  const [logFilter, setLogFilter] = useState('ALL');
   const [searchQuery, setSearchQuery] = useState('');
 
-  // Modals
-  const [actionModal, setActionModal] = useState(null); // 'RECEIVE_PAYMENT' | 'ADD_DEBT'
+  // Modals & Action
+  const [actionModal, setActionModal] = useState(null);
   const [actionAmount, setActionAmount] = useState('');
   const [actionNote, setActionNote] = useState('');
   const [actionMethod, setActionMethod] = useState('Cash');
   const [actionSubmitting, setActionSubmitting] = useState(false);
 
-  // Print Slip State
+  // Print Slip
   const [selectedPrintInvoice, setSelectedPrintInvoice] = useState(null);
 
-  // Photo Upload
+  // Photo
   const fileInputRef = useRef(null);
   const [photoUploading, setPhotoUploading] = useState(false);
 
-  // Current Balance Calculation
+  // Request Persistent Local Storage on PC Hard Drive
+  useEffect(() => {
+    if (typeof window !== 'undefined' && navigator.storage && navigator.storage.persist) {
+      navigator.storage.persist().then((isPersisted) => {
+        if (isPersisted) {
+          console.log('✅ Local IndexedDB storage is persistently saved to PC Hard Disk.');
+        }
+      }).catch(err => console.warn('Storage persist check:', err));
+    }
+  }, []);
+
+  // Safe Local Dexie Put Helper
+  const safeDexiePut = useCallback(async (tableName, record) => {
+    try {
+      if (localDb && localDb[tableName]) {
+        const sanitized = sanitizeForLocalDb(record);
+        try {
+          await localDb[tableName].put(sanitized);
+        } catch (err) {
+          const { id, ...rest } = sanitized;
+          await localDb[tableName].add(rest);
+        }
+      }
+    } catch (e) {
+      console.warn(`Could not save to localDb.${tableName}:`, e);
+    }
+  }, []);
+
+  // Current Balance
   const currentBalance = useMemo(() => {
     return safeNum(
       customer?.currentBalance ??
@@ -166,145 +211,149 @@ export default function CustomerDetailClient({ customerId: propId, initialCustom
     );
   }, [customer]);
 
-  // Load Customer & History across Dexie & Firestore
-  const loadCustomerData = useCallback(async () => {
+  // =========================================================================
+  // CORE ENGINE: DOWNLOAD CLOUD (FIRESTORE) DATA TO PC HARD DISK (DEXIE)
+  // =========================================================================
+  const downloadFromCloudToHardDisk = useCallback(async (showFeedback = true) => {
     const activeCusId = String(targetId || propId || customer?.id || '').trim();
-    if (!activeCusId) {
-      setLoading(false);
-      return;
-    }
+    if (!activeCusId) return;
 
     try {
+      setSyncingCloud(true);
+      if (showFeedback) setSyncStatusMsg('Cloud එකෙන් PC එකට දත්ත බාගත වෙමින් පවතී...');
+
       await ensureDbOpen();
-      let matchedCust = customer;
 
-      // 1. Fetch Customer from Dexie
-      if (localDb && localDb.customers) {
-        try {
-          const fromDexie = await localDb.customers.get(activeCusId);
-          if (fromDexie) {
-            matchedCust = { ...matchedCust, ...fromDexie };
-          }
-        } catch (e) {
-          console.warn('Dexie customer fetch error:', e);
-        }
-      }
+      const targetIds = new Set([
+        activeCusId,
+        String(customer?.id || ''),
+        String(customer?.customerId || ''),
+        String(customer?.firestoreId || '')
+      ].filter(Boolean));
 
-      // 2. Fetch Customer from Firestore
+      let downloadedCount = 0;
+      const downloadedMap = new Map();
+
+      // 1. Download Customer Profile Document from Firestore
       if (db) {
         try {
           const custDocRef = doc(db, 'customers', activeCusId);
           const custSnap = await getDoc(custDocRef);
           if (custSnap.exists()) {
-            matchedCust = { ...matchedCust, id: custSnap.id, ...custSnap.data() };
-          }
-        } catch (e) {
-          console.warn('Firestore customer fetch error:', e);
-        }
-      }
+            const cloudCustData = { id: custSnap.id, ...custSnap.data() };
+            const sanitizedCust = sanitizeForLocalDb(cloudCustData);
+            
+            // Save Customer to PC Hard Disk (Dexie)
+            await safeDexiePut('customers', sanitizedCust);
+            setCustomer(sanitizedCust);
 
-      if (matchedCust) {
-        setCustomer(matchedCust);
-      }
-
-      // Set of target IDs for flexible matching
-      const targetIds = new Set([
-        activeCusId,
-        String(matchedCust?.id || ''),
-        String(matchedCust?.customerId || ''),
-        String(matchedCust?.firestoreId || ''),
-        String(matchedCust?._id || '')
-      ].filter(Boolean));
-
-      // 3. Collect Ledger Entries from ALL possible tables/collections
-      const collectedLogs = new Map();
-
-      // a) Embedded ledger in customer record
-      if (Array.isArray(matchedCust?.ledger)) {
-        matchedCust.ledger.forEach(item => {
-          if (item && item.id) {
-            collectedLogs.set(String(item.id), item);
-          }
-        });
-      }
-
-      // b) Scan Dexie: customer_transactions, transactions, loans, payments
-      if (localDb) {
-        const dexieTables = ['customer_transactions', 'transactions', 'loans', 'payments', 'customer_ledger'];
-        for (const tbl of dexieTables) {
-          if (localDb[tbl]) {
-            try {
-              const records = await localDb[tbl].toArray();
-              records.forEach(rec => {
-                const recCustId = String(rec.customerId || rec.customer_id || rec.cusId || rec.customer?.id || '');
-                if (targetIds.has(recCustId)) {
-                  const key = String(rec.id || `local_${tbl}_${rec.timestamp || Date.now()}`);
-                  if (!collectedLogs.has(key)) {
-                    collectedLogs.set(key, rec);
-                  }
+            // Extract embedded ledger
+            if (Array.isArray(sanitizedCust.ledger)) {
+              sanitizedCust.ledger.forEach(item => {
+                if (item && item.id) {
+                  downloadedMap.set(String(item.id), sanitizeForLocalDb(item));
+                  downloadedCount++;
                 }
               });
-            } catch (err) {
-              console.warn(`Dexie scan error in ${tbl}:`, err);
             }
           }
+        } catch (e) {
+          console.warn('Firestore customer fetch warning:', e);
         }
-      }
 
-      // c) Query Firestore collections (Single field query to prevent Firestore missing composite index error)
-      if (db) {
-        const firestoreCollections = ['customer_transactions', 'transactions', 'loans', 'customer_ledger'];
-        for (const colName of firestoreCollections) {
+        // 2. Query Collections in Firestore for this Customer
+        const collectionsToScan = ['customer_transactions', 'transactions', 'loans', 'customer_ledger'];
+        
+        for (const colName of collectionsToScan) {
           for (const cId of Array.from(targetIds)) {
             try {
               const q = query(collection(db, colName), where('customerId', '==', cId));
               const snap = await getDocs(q);
-              snap.forEach(docSnap => {
-                const data = docSnap.data();
-                const key = String(data.id || docSnap.id);
-                if (!collectedLogs.has(key)) {
-                  collectedLogs.set(key, { ...data, id: key });
-                }
-              });
+              
+              for (const docSnap of snap.docs) {
+                const rawData = docSnap.data();
+                const sanitized = sanitizeForLocalDb({ ...rawData, id: String(rawData.id || docSnap.id) });
+                
+                // Write to Local PC Hard Disk (Dexie Tables)
+                await safeDexiePut(colName, sanitized);
+                await safeDexiePut('customer_transactions', sanitized);
+                await safeDexiePut('transactions', sanitized);
+
+                downloadedMap.set(String(sanitized.id), sanitized);
+                downloadedCount++;
+              }
             } catch (err) {
-              // Ignore single collection error, continue next
+              // Ignore individual collection index errors
             }
           }
         }
 
-        // Also check subcollection: customers/{id}/transactions
+        // 3. Scan Subcollection: customers/{id}/transactions
         for (const cId of Array.from(targetIds)) {
           try {
             const subQ = collection(db, 'customers', cId, 'transactions');
             const subSnap = await getDocs(subQ);
-            subSnap.forEach(docSnap => {
-              const data = docSnap.data();
-              const key = String(data.id || docSnap.id);
-              if (!collectedLogs.has(key)) {
-                collectedLogs.set(key, { ...data, id: key });
-              }
-            });
-          } catch (e) {
-            // subcollection might not exist
+            
+            for (const docSnap of subSnap.docs) {
+              const rawData = docSnap.data();
+              const sanitized = sanitizeForLocalDb({ ...rawData, id: String(rawData.id || docSnap.id) });
+              
+              await safeDexiePut('customer_transactions', sanitized);
+              await safeDexiePut('transactions', sanitized);
+
+              downloadedMap.set(String(sanitized.id), sanitized);
+              downloadedCount++;
+            }
+          } catch (e) {}
+        }
+      }
+
+      // 4. Also scan Local PC (Dexie) to merge any offline data
+      if (localDb) {
+        const dexieTables = ['customer_transactions', 'transactions', 'loans'];
+        for (const tbl of dexieTables) {
+          if (localDb[tbl]) {
+            try {
+              const localRecords = await localDb[tbl].toArray();
+              localRecords.forEach(rec => {
+                const recCustId = String(rec.customerId || rec.customer_id || rec.cusId || rec.customer?.id || '');
+                if (targetIds.has(recCustId)) {
+                  const key = String(rec.id || `loc_${rec.timestamp || Date.now()}`);
+                  if (!downloadedMap.has(key)) {
+                    downloadedMap.set(key, rec);
+                  }
+                }
+              });
+            } catch (err) {}
           }
         }
       }
 
-      // Parse and normalize all collected logs
-      const normalizedLogs = Array.from(collectedLogs.values()).map(rec => {
-        const typeStr = String(rec.type || rec.transactionType || rec.txnType || '').toLowerCase();
+      // 5. Update local customer embedded ledger with all combined data
+      const allDownloadedArray = Array.from(downloadedMap.values());
+      if (customer && allDownloadedArray.length > 0) {
+        const mergedCust = {
+          ...customer,
+          ledger: allDownloadedArray,
+          updatedAt: new Date().toISOString()
+        };
+        await safeDexiePut('customers', mergedCust);
+      }
+
+      // 6. Normalize and Render to UI
+      const normalized = allDownloadedArray.map(rec => {
+        const typeStr = String(rec.type || rec.transactionType || '').toLowerCase();
         const isPay = typeStr.includes('pay') || typeStr.includes('receive') || typeStr.includes('settle') || typeStr === 'in';
         const isDebt = typeStr.includes('debt') || typeStr.includes('credit') || typeStr.includes('loan') || typeStr.includes('add') || typeStr === 'out';
 
         const dt = parseRecordDateTime(rec);
-        const amount = safeNum(rec.amount || rec.total || rec.paid || rec.value || 0);
+        const amount = safeNum(rec.amount || rec.total || rec.paid || 0);
         const balanceAfter = safeNum(
           rec.newCustomerBalance ??
           rec.balanceAfter ??
           rec.resultingBalance ??
           rec.newBalance ??
           rec.currentBalance ??
-          rec.balance ??
           0
         );
 
@@ -319,55 +368,53 @@ export default function CustomerDetailClient({ customerId: propId, initialCustom
           date: dt.date,
           time: dt.time,
           sortVal: dt.sortVal,
-          note: rec.note || rec.description || rec.remarks || rec.reason || (isPay ? 'මුදල් ලබාගැනීම' : 'ණය එකතු කිරීම'),
-          method: rec.method || rec.paymentMethod || 'Cash',
-          createdBy: rec.createdBy || rec.userName || rec.cashier || 'Admin',
+          note: rec.note || rec.description || (isPay ? 'මුදල් ලබාගැනීම' : 'ණය එකතු කිරීම'),
+          method: rec.method || 'Cash',
+          createdBy: rec.createdBy || 'Admin',
           source: rec.source || 'manual',
           raw: rec
         };
       });
 
-      // Sort descending by time
-      normalizedLogs.sort((a, b) => b.sortVal - a.sortVal);
-      setCustomerLogs(normalizedLogs);
+      normalized.sort((a, b) => b.sortVal - a.sortVal);
+      setCustomerLogs(normalized);
 
-      // 4. Fetch Customer Invoices / Bills
-      const collectedInvoices = new Map();
+      // 7. Load Invoices from Local PC
       if (localDb && localDb.invoices) {
         try {
           const allInvs = await localDb.invoices.toArray();
-          allInvs.forEach(inv => {
-            const invCusId = String(inv.customerId || inv.customer_id || inv.cusId || inv.customer?.id || '');
-            if (targetIds.has(invCusId)) {
-              collectedInvoices.set(String(inv.id || inv.invoiceNumber), inv);
-            }
+          const matchedInvs = allInvs.filter(inv => {
+            const cId = String(inv.customerId || inv.customer_id || inv.cusId || inv.customer?.id || '');
+            return targetIds.has(cId);
+          }).map(inv => {
+            const dt = parseRecordDateTime(inv);
+            return { ...inv, sortVal: dt.sortVal, displayDate: dt.date, displayTime: dt.time };
           });
-        } catch (e) {
-          console.warn('Dexie invoices fetch error:', e);
-        }
+          matchedInvs.sort((a, b) => b.sortVal - a.sortVal);
+          setCustomerInvoices(matchedInvs);
+        } catch (e) {}
       }
 
-      const invList = Array.from(collectedInvoices.values()).map(inv => {
-        const dt = parseRecordDateTime(inv);
-        return {
-          ...inv,
-          sortVal: dt.sortVal,
-          displayDate: dt.date,
-          displayTime: dt.time
-        };
-      });
-      invList.sort((a, b) => b.sortVal - a.sortVal);
-      setCustomerInvoices(invList);
+      if (showFeedback) {
+        setSyncStatusMsg(`✅ සාර්ථකයි: Records ${normalized.length} ක් PC Hard Disk එකට බාගත කර සුරකින ලදී!`);
+        setTimeout(() => setSyncStatusMsg(''), 4000);
+      }
 
-    } catch (error) {
-      console.error('Error loading customer details:', error);
+    } catch (err) {
+      console.error('Cloud Download to PC Error:', err);
+      if (showFeedback) {
+        setSyncStatusMsg('⚠️ Download කිරීමේදී ගැටලුවක්: ' + err.message);
+        setTimeout(() => setSyncStatusMsg(''), 5000);
+      }
     } finally {
+      setSyncingCloud(false);
       setLoading(false);
     }
-  }, [targetId, propId, customer]);
+  }, [targetId, propId, customer, safeDexiePut]);
 
+  // Initial Load: Auto download and render
   useEffect(() => {
-    loadCustomerData();
+    downloadFromCloudToHardDisk(false);
   }, [targetId]);
 
   // Handle Photo Upload
@@ -399,13 +446,10 @@ export default function CustomerDetailClient({ customerId: propId, initialCustom
           ctx.drawImage(img, 0, 0, w, h);
           const base64Photo = canvas.toDataURL('image/jpeg', 0.8);
 
-          // Update Customer State & Database
           const updated = { ...customer, photoURL: base64Photo, avatar: base64Photo, updatedAt: new Date().toISOString() };
           setCustomer(updated);
 
-          if (localDb && localDb.customers) {
-            await localDb.customers.put(updated);
-          }
+          await safeDexiePut('customers', updated);
           if (db && customer?.id) {
             await updateDoc(doc(db, 'customers', customer.id), { photoURL: base64Photo });
           }
@@ -419,27 +463,11 @@ export default function CustomerDetailClient({ customerId: propId, initialCustom
     }
   };
 
-  // Safe Dexie Saver helper
-  const safeDexiePut = async (tableName, record) => {
-    try {
-      if (localDb && localDb[tableName]) {
-        try {
-          await localDb[tableName].put(record);
-        } catch (err) {
-          const { id, ...rest } = record;
-          await localDb[tableName].add(rest);
-        }
-      }
-    } catch (e) {
-      console.warn(`Could not save to localDb.${tableName}:`, e);
-    }
-  };
-
   // Handle Action Submit (Receive Payment / Add Debt)
   const handleActionSubmit = async (autoPrint = false) => {
     const amount = safeNum(actionAmount);
     if (amount <= 0) {
-      alert('කරුණාකර වලංගු මුදලක් ඇතුළත් කරන්න (Please enter a valid amount).');
+      alert('කරුණාකර වලංගු මුදලක් ඇතුළත් කරන්න.');
       return;
     }
 
@@ -461,7 +489,6 @@ export default function CustomerDetailClient({ customerId: propId, initialCustom
       const defaultNote = isPayment ? 'මුදල් ලබාගැනීම' : 'ණය එකතු කිරීම';
       const finalNote = (actionNote || '').trim() || defaultNote;
 
-      // Exact schema matching the Firestore database structure
       const newTxnRecord = {
         id: txnId,
         customerId: activeCusId,
@@ -480,14 +507,14 @@ export default function CustomerDetailClient({ customerId: propId, initialCustom
         uid: cleanUid,
         userId: cleanUid,
         createdBy: user?.email || cleanUid || 'Cashier',
-        createdAt: Timestamp.now()
+        createdAt: now.toISOString()
       };
 
-      // 1. Save to Local Dexie tables
+      // 1. Direct Save to PC Hard Disk (Dexie Tables)
       await safeDexiePut('customer_transactions', newTxnRecord);
       await safeDexiePut('transactions', newTxnRecord);
 
-      // 2. Update Customer Record in Dexie
+      // 2. Update Customer Record on PC Hard Disk
       const updatedCust = {
         ...customer,
         id: activeCusId,
@@ -499,22 +526,17 @@ export default function CustomerDetailClient({ customerId: propId, initialCustom
       };
       await safeDexiePut('customers', updatedCust);
 
-      // 3. Save to Firestore (Dual write for maximum resilience)
+      // 3. Save to Firebase Cloud (Firestore)
       if (db) {
         try {
-          // Write to top-level customer_transactions
-          await setDoc(doc(db, 'customer_transactions', txnId), {
+          const firestorePayload = {
             ...newTxnRecord,
             createdAt: serverTimestamp()
-          });
+          };
 
-          // Write to top-level transactions
-          await setDoc(doc(db, 'transactions', txnId), {
-            ...newTxnRecord,
-            createdAt: serverTimestamp()
-          });
+          await setDoc(doc(db, 'customer_transactions', txnId), firestorePayload);
+          await setDoc(doc(db, 'transactions', txnId), firestorePayload);
 
-          // Update Customer Document in Firestore
           if (activeCusId) {
             await updateDoc(doc(db, 'customers', activeCusId), {
               currentBalance: newBal,
@@ -524,14 +546,10 @@ export default function CustomerDetailClient({ customerId: propId, initialCustom
               updatedAt: serverTimestamp()
             });
 
-            // Write to subcollection customers/{id}/transactions
-            await setDoc(doc(db, 'customers', activeCusId, 'transactions', txnId), {
-              ...newTxnRecord,
-              createdAt: serverTimestamp()
-            });
+            await setDoc(doc(db, 'customers', activeCusId, 'transactions', txnId), firestorePayload);
           }
         } catch (fErr) {
-          console.warn('Firestore sync background notice:', fErr);
+          console.warn('Firestore cloud background upload warning:', fErr);
         }
       }
 
@@ -564,7 +582,7 @@ export default function CustomerDetailClient({ customerId: propId, initialCustom
       setActionNote('');
       setActionSubmitting(false);
 
-      // 5. Open Print Slip if requested
+      // 5. Open Thermal Slip if requested
       if (autoPrint) {
         handlePrintSlip(normalizedEntry);
       }
@@ -576,7 +594,7 @@ export default function CustomerDetailClient({ customerId: propId, initialCustom
     }
   };
 
-  // Trigger Print Slip for any ledger entry
+  // Thermal Slip Trigger
   const handlePrintSlip = (log) => {
     const isPay = log.isPayment || log.type === 'payment';
     const oldBalance = isPay
@@ -640,8 +658,20 @@ export default function CustomerDetailClient({ customerId: propId, initialCustom
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 p-4 md:p-6 lg:p-8 flex flex-col gap-6">
-      {/* Top Navigation & Profile Header */}
+      {/* Top Header Card */}
       <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-5 md:p-6 shadow-xl backdrop-blur-md">
+        
+        {/* Sync Toast Bar */}
+        {syncStatusMsg && (
+          <div className="mb-4 p-3 bg-blue-950/80 border border-blue-500/40 rounded-xl text-blue-200 text-xs md:text-sm flex items-center justify-between animate-in fade-in">
+            <span className="flex items-center gap-2">
+              <HardDrive className="w-4 h-4 text-blue-400 animate-pulse" />
+              {syncStatusMsg}
+            </span>
+            <button onClick={() => setSyncStatusMsg('')} className="text-slate-400 hover:text-white">✕</button>
+          </div>
+        )}
+
         <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-4 pb-6 border-b border-slate-800">
           <div className="flex items-center gap-4">
             <button
@@ -655,7 +685,7 @@ export default function CustomerDetailClient({ customerId: propId, initialCustom
               <span>ආපසු (Back)</span>
             </button>
 
-            {/* Profile Avatar & Upload */}
+            {/* Profile Avatar */}
             <div className="relative group">
               <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-blue-600 to-indigo-700 p-0.5 shadow-lg flex items-center justify-center overflow-hidden">
                 {customer?.photoURL || customer?.avatar ? (
@@ -719,8 +749,19 @@ export default function CustomerDetailClient({ customerId: propId, initialCustom
             </div>
           </div>
 
-          {/* Quick Action Buttons */}
-          <div className="flex items-center gap-3 w-full md:w-auto">
+          {/* Action Buttons & Cloud-To-PC Download */}
+          <div className="flex flex-wrap items-center gap-3 w-full md:w-auto">
+            {/* Dedicated Cloud to Hard Drive Download Button */}
+            <button
+              onClick={() => downloadFromCloudToHardDisk(true)}
+              disabled={syncingCloud}
+              className="px-3.5 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl font-medium text-xs md:text-sm flex items-center justify-center gap-2 shadow-lg shadow-indigo-600/20 transition active:scale-95 disabled:opacity-50"
+              title="Download Cloud Data to PC Hard Disk"
+            >
+              <CloudDownload className={`w-4 h-4 ${syncingCloud ? 'animate-bounce' : ''}`} />
+              <span>{syncingCloud ? 'බාගත වෙමින්...' : '☁️ Cloud වෙතින් PC එකට Download'}</span>
+            </button>
+
             <button
               onClick={() => {
                 setActionModal('RECEIVE_PAYMENT');
@@ -730,8 +771,9 @@ export default function CustomerDetailClient({ customerId: propId, initialCustom
               className="flex-1 md:flex-initial px-4 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl font-medium text-sm flex items-center justify-center gap-2 shadow-lg shadow-emerald-600/20 transition active:scale-95"
             >
               <PlusCircle className="w-4 h-4" />
-              <span>මුදල් ලබාගැනීම (Receive Payment)</span>
+              <span>මුදල් ලබාගැනීම</span>
             </button>
+
             <button
               onClick={() => {
                 setActionModal('ADD_DEBT');
@@ -741,14 +783,7 @@ export default function CustomerDetailClient({ customerId: propId, initialCustom
               className="flex-1 md:flex-initial px-4 py-2.5 bg-rose-600 hover:bg-rose-500 text-white rounded-xl font-medium text-sm flex items-center justify-center gap-2 shadow-lg shadow-rose-600/20 transition active:scale-95"
             >
               <MinusCircle className="w-4 h-4" />
-              <span>ණය එකතු කිරීම (Add Debt)</span>
-            </button>
-            <button
-              onClick={loadCustomerData}
-              className="p-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl transition"
-              title="Refresh Data"
-            >
-              <RefreshCw className="w-4 h-4" />
+              <span>ණය එකතු කිරීම</span>
             </button>
           </div>
         </div>
@@ -787,17 +822,17 @@ export default function CustomerDetailClient({ customerId: propId, initialCustom
 
           <div className="p-4 rounded-xl border border-slate-800 bg-slate-800/40 flex items-center justify-between">
             <div>
-              <p className="text-xs uppercase tracking-wider font-semibold text-slate-400">මුළු ගනුදෙනු වාර (Total Records)</p>
+              <p className="text-xs uppercase tracking-wider font-semibold text-slate-400">PC එකේ සුරකින ලද ගනුදෙනු (Local PC Records)</p>
               <p className="text-2xl font-bold text-white mt-1 tracking-tight">{customerLogs.length} Records</p>
             </div>
             <div className="p-3 rounded-xl bg-blue-500/10 text-blue-400">
-              <Receipt className="w-6 h-6" />
+              <HardDrive className="w-6 h-6" />
             </div>
           </div>
         </div>
       </div>
 
-      {/* Tabs Header */}
+      {/* Tabs */}
       <div className="flex items-center justify-between border-b border-slate-800 pb-2">
         <div className="flex items-center gap-3">
           <button
@@ -825,10 +860,9 @@ export default function CustomerDetailClient({ customerId: propId, initialCustom
         </div>
       </div>
 
-      {/* TAB CONTENT: LEDGER / TRANSACTIONS HISTORY */}
+      {/* TAB CONTENT: LEDGER */}
       {activeTab === 'ledger' && (
         <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-5 shadow-xl flex flex-col gap-4">
-          {/* Filters & Search */}
           <div className="flex flex-col md:flex-row items-center justify-between gap-3">
             <div className="flex items-center gap-2 w-full md:w-auto">
               <button
@@ -884,8 +918,14 @@ export default function CustomerDetailClient({ customerId: propId, initialCustom
           ) : filteredLogs.length === 0 ? (
             <div className="py-12 text-center text-slate-500 bg-slate-950/50 rounded-xl border border-slate-800/60 flex flex-col items-center gap-3">
               <AlertCircle className="w-8 h-8 text-slate-600" />
-              <p className="text-sm font-medium">ගනුදෙනු ඉතිහාසයක් නොමැත (No Transaction History Found)</p>
-              <p className="text-xs text-slate-600">ඉහත ඇති 'මුදල් ලබාගැනීම' හෝ 'ණය එකතු කිරීම' බොත්තම මගින් නව ගනුදෙනුවක් එක් කරන්න.</p>
+              <p className="text-sm font-medium">ගනුදෙනු ඉතිහාසයක් නොමැත</p>
+              <button
+                onClick={() => downloadFromCloudToHardDisk(true)}
+                className="mt-2 px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white text-xs rounded-xl flex items-center gap-2"
+              >
+                <CloudDownload className="w-4 h-4" />
+                <span>Cloud එකෙන් Records Download කරන්න</span>
+              </button>
             </div>
           ) : (
             <div className="overflow-x-auto rounded-xl border border-slate-800">
@@ -899,7 +939,7 @@ export default function CustomerDetailClient({ customerId: propId, initialCustom
                     <th className="py-3 px-4">ක්‍රමය (Method)</th>
                     <th className="py-3 px-4 text-right">මුදල (Amount)</th>
                     <th className="py-3 px-4 text-right">ඉතිරි ශේෂය (Balance After)</th>
-                    <th className="py-3 px-4 text-center">ක්‍රියාමාර්ග (Action)</th>
+                    <th className="py-3 px-4 text-center">ක්‍රියාමාර්ග</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/60 bg-slate-900/40">
@@ -978,11 +1018,11 @@ export default function CustomerDetailClient({ customerId: propId, initialCustom
                 <thead className="bg-slate-950 text-slate-400 uppercase tracking-wider text-[11px] border-b border-slate-800">
                   <tr>
                     <th className="py-3 px-4">#</th>
-                    <th className="py-3 px-4">බිල්පත් අංකය (Invoice No)</th>
-                    <th className="py-3 px-4">දිනය (Date)</th>
-                    <th className="py-3 px-4 text-right">මුළු එකතුව (Total)</th>
-                    <th className="py-3 px-4 text-right">ගෙවූ මුදල (Paid)</th>
-                    <th className="py-3 px-4 text-right">ණය මුදල (Due)</th>
+                    <th className="py-3 px-4">බිල්පත් අංකය</th>
+                    <th className="py-3 px-4">දිනය</th>
+                    <th className="py-3 px-4 text-right">මුළු එකතුව</th>
+                    <th className="py-3 px-4 text-right">ගෙවූ මුදල</th>
+                    <th className="py-3 px-4 text-right">ණය මුදල</th>
                     <th className="py-3 px-4 text-center">ක්‍රියාමාර්ග</th>
                   </tr>
                 </thead>
@@ -1023,7 +1063,7 @@ export default function CustomerDetailClient({ customerId: propId, initialCustom
         </div>
       )}
 
-      {/* ACTION MODAL: RECEIVE PAYMENT / ADD DEBT */}
+      {/* ACTION MODAL */}
       {actionModal && (
         <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="bg-slate-900 border border-slate-800 w-full max-w-md rounded-2xl p-6 shadow-2xl flex flex-col gap-5 animate-in fade-in zoom-in-95 duration-150">
@@ -1056,17 +1096,17 @@ export default function CustomerDetailClient({ customerId: propId, initialCustom
             {/* Live Balance Preview Box */}
             <div className="bg-slate-950 p-4 rounded-xl border border-slate-800 flex flex-col gap-2 text-xs">
               <div className="flex justify-between text-slate-400">
-                <span>වත්මන් ණය ශේෂය (Current Balance):</span>
+                <span>වත්මන් ණය ශේෂය:</span>
                 <span className="font-mono font-bold text-slate-200">{formatLKR(currentBalance)}</span>
               </div>
               <div className="flex justify-between text-slate-400">
-                <span>ඇතුළත් කරන මුදල (Amount):</span>
+                <span>ඇතුළත් කළ මුදල:</span>
                 <span className={`font-mono font-bold ${actionModal === 'RECEIVE_PAYMENT' ? 'text-emerald-400' : 'text-rose-400'}`}>
                   {actionModal === 'RECEIVE_PAYMENT' ? '-' : '+'}{formatLKR(actionAmount || 0)}
                 </span>
               </div>
               <div className="pt-2 border-t border-slate-800 flex justify-between font-bold text-sm">
-                <span className="text-slate-200">නව ණය ශේෂය (New Balance):</span>
+                <span className="text-slate-200">නව ණය ශේෂය:</span>
                 <span className="font-mono text-blue-400">
                   {formatLKR(
                     actionModal === 'RECEIVE_PAYMENT'
@@ -1097,7 +1137,7 @@ export default function CustomerDetailClient({ customerId: propId, initialCustom
 
               <div>
                 <label className="text-xs font-semibold text-slate-300 block mb-1.5">
-                  ගෙවීම් ක්‍රමය (Payment Method)
+                  ගෙවීම් ක්‍රමය
                 </label>
                 <select
                   value={actionMethod}
@@ -1113,7 +1153,7 @@ export default function CustomerDetailClient({ customerId: propId, initialCustom
 
               <div>
                 <label className="text-xs font-semibold text-slate-300 block mb-1.5">
-                  විස්තරය / සටහන (Note / Reason)
+                  විස්තරය / සටහන
                 </label>
                 <input
                   type="text"
