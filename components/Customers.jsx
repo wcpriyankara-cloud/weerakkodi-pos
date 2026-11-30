@@ -1,8 +1,8 @@
 'use client';
-// components/Customers.jsx · v7.5 (Instant Customer Detail View + POS Edition)
+// components/Customers.jsx · v8.0 (Instant Customer Detail View + Fast Photo Upload + POS Edition)
 // 🛡️ Zero cross-tenant leakage. Strict Active UID Protection.
 // ⚡ Dual Save: Dexie IndexedDB (Offline PC Hard Disk) + Cloud Firestore.
-// 🚀 Instant Detail View: Opens in 0.00s without Electron route crashes.
+// 🚀 Instant Detail View: Opens in 0.00s with initialCustomer caching.
 
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { db, auth } from '@/lib/firebase';
@@ -31,31 +31,62 @@ import InvoiceOutputManager from './InvoiceOutputManager';
 import CustomerDetailClient from '@/app/(dashboard)/customers/[id]/CustomerDetailClient';
 
 /* ════════════════════════════════════════
-   HELPERS
+   HELPERS & IMAGE COMPRESSION
 ════════════════════════════════════════ */
 const nn = (v) => {
   const n = parseFloat(String(v ?? 0).replace(/,/g, ''));
   return isNaN(n) ? 0 : n;
 };
+
 const fmt = (v) =>
   nn(v).toLocaleString('en-US', {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   });
+
 const pad2 = (n) => String(n).padStart(2, '0');
-const nowHHMM24 = () => {
-  const d = new Date();
-  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
-};
-const localDateStr = () => {
-  const d = new Date();
-  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
-};
+
 const slugify = (s) =>
   String(s || 'customer').toLowerCase().trim()
     .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+
 const makePortalKey = (name) =>
   `${slugify(name)}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+
+// Canvas-based client-side image compression (max 320x320 JPEG for fast storage)
+const compressImage = (file, maxWidth = 320, maxHeight = 320, quality = 0.75) => {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      const img = new Image();
+      img.onload = () => {
+        let width = img.width;
+        let height = img.height;
+        if (width > height) {
+          if (width > maxWidth) {
+            height = Math.round((height * maxWidth) / width);
+            width = maxWidth;
+          }
+        } else {
+          if (height > maxHeight) {
+            width = Math.round((width * maxHeight) / height);
+            height = maxHeight;
+          }
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, width, height);
+        resolve(canvas.toDataURL('image/jpeg', quality));
+      };
+      img.onerror = reject;
+      img.src = e.target.result;
+    };
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+};
 
 /* ════════════════════════════════════════
    TRANSLATIONS
@@ -75,42 +106,8 @@ const T = {
     sortBalHigh: 'ශේෂය (වැඩි→අඩු)', sortBalLow: 'ශේෂය (අඩු→වැඩි)',
     sortNameAZ: 'නම (අ-ඔ)', sortNameZA: 'නම (ඔ-අ)',
     perPage: 'පිටුවකට පේළි', prev: 'පෙර', next: 'ඊළඟ', page: 'පිටුව',
-    receivePayment: 'මුදල් ලබාගැනීම', amountReceived: 'ලැබෙන මුදල',
-    paymentMethod: 'ගෙවීම් ක්‍රමය', receiveNow: 'ලබාගන්න',
-    paymentNote: 'ගෙවීම් සටහන (Optional)',
-    overpaid: 'අතිරේක ගෙවීම', lastUpdated: 'අවසන් update',
-    offlineMsg: '⚠️ Offline — දේශීය දත්ත ක්‍රියාත්මකයි', quotaMsg: '⚠️ Quota exceeded',
-    addCreditTitle: 'ණය ඇතුළු කිරීම', creditAmount: 'ණය මුදල',
-    creditNote: 'ණය විස්තරය (Optional)', addCredit: 'ණය ඇතුළු කරන්න',
-    newBalance: 'නව ශේෂය', currentBalance: 'වත්මන් ශේෂය',
-    creditInfoMsg: 'Cash Management හි "ණය (OUT)" ලෙස පෙනෙනු ඇත.',
-    paymentInfoMsg: 'Cash & Bank Register හි "ලැබීම (IN)" ලෙස ස්වයංක්‍රීයව සටහන් වේ.',
-    fetchingBalance: 'Balance ලබාගනිමින්...',
-    activeLoan: '💰 සක්‍රීය ණයක් ඇත',
-    importContact: '📱 Contacts වලින් ගන්න',
-    contactPickerError: '❌ Contacts ලබාගැනීමට නොහැකි විය.',
-    contactPickerNotSupported: '⚠️ ඔබගේ උපකරණය මෙම පහසුකම සපයන්නේ නැත.',
-    editCustomer: 'තොරතුරු සංස්කරණය',
-    editSuccess: 'පාරිභෝගික තොරතුරු යාවත්කාලීන විය!',
-    quickBill: 'ක්ෂණික බිලක්',
-    issueBill: 'නව බිලක් නිකුත් කිරීම',
-    whatsapp: 'WhatsApp',
-    call: 'ඇමතුමක්',
-    delete: 'ඉවත් කරන්න',
-    confirmDelete: 'මෙම පාරිභෝගිකයා ඉවත් කිරීමට ඔබට සහතිකද?',
-    cannotDeleteWithBal: 'ණය හෝ අතිරේක ශේෂයක් ඇති පාරිභෝගිකයෙකු ඉවත් කළ නොහැක!',
-    deleteSuccess: 'පාරිභෝගිකයා සාර්ථකව ඉවත් කරන ලදී.',
-    itemSearch: 'භාණ්ඩ නම හෝ Barcode සොයන්න...',
-    cartEmpty: 'කරුණාකර අවම වශයෙන් එක් භාණ්ඩයක්වත් තෝරන්න.',
-    billSuccess: 'බිල්පත සාර්ථකව නිකුත් කරන ලදී!',
-    printBill: '🖨️ බිල සකසා Print කරන්න',
-    grossTotal: 'මුළු එකතුව',
-    discount: 'වට්ටම්',
-    netPayable: 'අවසන් එකතුව',
-    payAmount: 'ගෙවූ මුදල',
-    fullPaid: 'සම්පූර්ණ ගෙවීම',
-    fullCredit: 'සම්පූර්ණ ණයට',
-    closeDetail: '✕ වසන්න',
+    photo: 'පාරිභෝගික ඡායාරූපය', uploadPhoto: 'ඡායාරූපයක් එක් කරන්න', removePhoto: 'ඉවත් කරන්න',
+    viewDetail: '👁️ විස්තර', closeDetail: '✕ වසන්න',
   },
   en: {
     title: 'Customers', addNew: 'New Customer', refresh: 'Refresh',
@@ -119,49 +116,15 @@ const T = {
     name: 'Name', mobile: 'Mobile', address: 'Address', balance: 'Balance', action: 'Action',
     loading: 'Loading...', noData: 'No customers found',
     save: 'Save', cancel: 'Cancel', adding: 'Adding...',
-    success: 'Customer added!', loginRequired: 'Please login first',
+    success: 'Customer added successfully!', loginRequired: 'Please login first',
     totalReceivables: 'Total Receivables', settled: 'Settled',
-    totalCustomers: 'Total Customers', creditCustomers: 'Credit',
-    settledCustomers: 'Settled', showing: 'Showing', of: 'of',
+    totalCustomers: 'Total Customers', creditCustomers: 'Credit Customers',
+    settledCustomers: 'Settled Customers', showing: 'Showing', of: 'of',
     sortBalHigh: 'Balance (High→Low)', sortBalLow: 'Balance (Low→High)',
     sortNameAZ: 'Name (A-Z)', sortNameZA: 'Name (Z-A)',
     perPage: 'Per Page', prev: 'Prev', next: 'Next', page: 'Page',
-    receivePayment: 'Receive Payment', amountReceived: 'Amount Received',
-    paymentMethod: 'Payment Method', receiveNow: 'Receive Now',
-    paymentNote: 'Payment Note (Optional)',
-    overpaid: 'Overpaid', lastUpdated: 'Last updated',
-    offlineMsg: '⚠️ Offline — Using Local Data', quotaMsg: '⚠️ Quota exceeded',
-    addCreditTitle: 'Add Credit Entry', creditAmount: 'Credit Amount',
-    creditNote: 'Credit Description (Optional)', addCredit: 'Add Credit',
-    newBalance: 'New Balance', currentBalance: 'Current Balance',
-    creditInfoMsg: 'Will appear as "Credit (OUT)" in Cash Management.',
-    paymentInfoMsg: 'Automatically recorded as "Cash In" in Cash & Bank Register.',
-    fetchingBalance: 'Fetching balance...',
-    activeLoan: '💰 Active Loan Exist',
-    importContact: '📱 From Phone Contacts',
-    contactPickerError: '❌ Could not retrieve contacts.',
-    contactPickerNotSupported: '⚠️ Contact picker is not supported on this device.',
-    editCustomer: 'Edit Customer',
-    editSuccess: 'Customer details updated successfully!',
-    quickBill: 'Quick Bill',
-    issueBill: 'Issue New Bill',
-    whatsapp: 'WhatsApp',
-    call: 'Call',
-    delete: 'Delete',
-    confirmDelete: 'Are you sure you want to delete this customer?',
-    cannotDeleteWithBal: 'Cannot delete customer with non-zero balance!',
-    deleteSuccess: 'Customer deleted successfully.',
-    itemSearch: 'Search Item Name or Barcode...',
-    cartEmpty: 'Please select at least one item.',
-    billSuccess: 'Bill issued successfully!',
-    printBill: '🖨️ Save & Instant Print',
-    grossTotal: 'Gross Total',
-    discount: 'Discount',
-    netPayable: 'Net Payable',
-    payAmount: 'Pay Amount',
-    fullPaid: 'Full Paid',
-    fullCredit: 'Full Credit',
-    closeDetail: '✕ Close',
+    photo: 'Profile Photo', uploadPhoto: 'Upload Photo', removePhoto: 'Remove',
+    viewDetail: '👁️ Details', closeDetail: '✕ Close',
   },
 };
 
@@ -171,8 +134,8 @@ const T = {
 export default function Customers({ lang = 'si' }) {
   const t = T[lang] || T.si;
   const router = useRouter();
-  const { user: contextUser, loading: authLoading } = useUserAuth();
-  
+  const { user: contextUser } = useUserAuth();
+
   const [fbUser, setFbUser] = useState(auth?.currentUser || null);
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (u) => setFbUser(u));
@@ -181,32 +144,38 @@ export default function Customers({ lang = 'si' }) {
   const activeUser = fbUser || contextUser || auth?.currentUser || null;
   const activeUid = String(activeUser?.uid || activeUser?.id || '').trim();
 
-  const [rawCustomers,   setRawCustomers ] = useState([]);
-  const [activeLoans,    setActiveLoans  ] = useState([]);
-  const [loading,        setLoading      ] = useState(true);
-  const [searchTerm,     setSearchTerm   ] = useState('');
+  const [rawCustomers, setRawCustomers] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [searchTerm, setSearchTerm] = useState('');
   const [showCreditOnly, setShowCreditOnly] = useState(false);
-  const [sortBy,         setSortBy       ] = useState('balHigh');
-  const [viewMode,       setViewMode     ] = useState('table');
-  
+  const [sortBy, setSortBy] = useState('balHigh');
+
   // Instant Customer Detail Modal
   const [selectedDetailCustId, setSelectedDetailCustId] = useState(null);
 
   // Pagination
-  const [page,           setPage         ] = useState(1);
-  const [perPage,        setPerPage      ] = useState(50);
-  const [showAllView,    setShowAllView  ] = useState(false);
+  const [page, setPage] = useState(1);
+  const [perPage, setPerPage] = useState(50);
+  const [showAllView, setShowAllView] = useState(false);
 
-  // Action Modals
-  const [showAddModal,   setShowAddModal ] = useState(false);
-  const [newCust,        setNewCust      ] = useState({ name: '', phone: '', address: '', email: '', nic: '', notes: '', profilePicture: '' });
-  const [phoneSuffix,    setPhoneSuffix  ] = useState('');
-  const [isSaving,       setIsSaving     ] = useState(false);
-  const [toastMsg,       setToastMsg     ] = useState('');
+  // Add Customer Modal & State
+  const [showAddModal, setShowAddModal] = useState(false);
+  const [newCust, setNewCust] = useState({
+    name: '',
+    phone: '',
+    address: '',
+    email: '',
+    nic: '',
+    notes: '',
+    profilePicture: ''
+  });
+  const [phoneSuffix, setPhoneSuffix] = useState('');
+  const [isSaving, setIsSaving] = useState(false);
+  const [toastMsg, setToastMsg] = useState('');
 
-  const showToast = useCallback((m) => { 
-    setToastMsg(m); 
-    setTimeout(() => setToastMsg(''), 3000); 
+  const showToast = useCallback((m) => {
+    setToastMsg(m);
+    setTimeout(() => setToastMsg(''), 3000);
   }, []);
 
   // Strict UID Isolation
@@ -219,7 +188,17 @@ export default function Customers({ lang = 'si' }) {
     });
   }, [rawCustomers, activeUid]);
 
-  /* ── 1. Fetch Customers ── */
+  // Selected customer object cached directly from state for instant render
+  const selectedCustomerObj = useMemo(() => {
+    if (!selectedDetailCustId) return null;
+    return customers.find(c =>
+      String(c.id) === String(selectedDetailCustId) ||
+      String(c._id) === String(selectedDetailCustId) ||
+      String(c.customerId) === String(selectedDetailCustId)
+    ) || null;
+  }, [customers, selectedDetailCustId]);
+
+  /* ── 1. Fetch Customers (Local First, then Cloud Sync) ── */
   const fetchCustomers = useCallback(async (force = false) => {
     setLoading(true);
     try {
@@ -228,12 +207,14 @@ export default function Customers({ lang = 'si' }) {
       try {
         const allLocal = await localDb.customers.toArray();
         localData = allLocal.filter(c => c && (!activeUid || String(c.uid || c.userId || '').trim() === activeUid));
-      } catch (e) {}
+      } catch (e) {
+        console.error('Local fetch error:', e);
+      }
 
       const sortedLocal = localData.map(c => ({
         ...c,
         uid: activeUid || c.uid,
-        currentBalance: nn(c.currentBalance),
+        currentBalance: nn(c.currentBalance ?? c.balance),
         createdAt: normalizeDate(c.createdAt),
         updatedAt: normalizeDate(c.updatedAt)
       })).sort((a, b) => b.createdAt - a.createdAt);
@@ -247,18 +228,20 @@ export default function Customers({ lang = 'si' }) {
             id: d.id,
             ...d.data(),
             uid: activeUid,
-            currentBalance: nn(d.data().currentBalance),
+            currentBalance: nn(d.data().currentBalance ?? d.data().balance),
             synced: 1,
           }));
-          if (cloudList.length) {
+          if (cloudList.length > 0) {
             await localDb.customers.bulkPut(cloudList);
             const all = await localDb.customers.toArray();
             setRawCustomers(all.filter(c => !activeUid || String(c.uid || c.userId || '').trim() === activeUid));
           }
-        } catch {}
+        } catch (cloudErr) {
+          console.warn('Cloud sync offline or quota reached:', cloudErr);
+        }
       }
     } catch (err) {
-      console.error("Local database error:", err);
+      console.error('Database connection error:', err);
     } finally {
       setLoading(false);
     }
@@ -279,7 +262,7 @@ export default function Customers({ lang = 'si' }) {
           id: d.id,
           ...d.data(),
           uid: activeUid,
-          currentBalance: nn(d.data().currentBalance),
+          currentBalance: nn(d.data().currentBalance ?? d.data().balance),
           synced: 1
         }));
         if (cloudDocs.length > 0) {
@@ -295,38 +278,58 @@ export default function Customers({ lang = 'si' }) {
     } catch {}
   }, [activeUid]);
 
-  /* ── 3. Handle Open Customer Detail (Instant In-Page) ── */
+  /* ── 3. Handle Photo Upload in Add Modal ── */
+  const handlePhotoChange = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const compressed = await compressImage(file, 300, 300, 0.75);
+      setNewCust(prev => ({ ...prev, profilePicture: compressed }));
+    } catch (err) {
+      console.error('Image compression failed:', err);
+      alert('ඡායාරූපය සැකසීමට නොහැකි විය.');
+    }
+  };
+
+  /* ── 4. Open Customer Detail ── */
   const handleOpenCustomerDetail = useCallback((cusId) => {
     if (!cusId) return;
     setSelectedDetailCustId(String(cusId));
   }, []);
 
-  /* ── 4. Add Customer ── */
+  /* ── 5. Add Customer ── */
   const handleAdd = async (e) => {
     if (e) e.preventDefault();
     if (!newCust.name || !phoneSuffix) return alert('Name + Phone required');
     setIsSaving(true);
+
     const customerId = 'cust_' + Date.now();
     const timestamp = new Date().toISOString();
-    const fullPhone = `+94${phoneSuffix}`;
+    const fullPhone = `+94${phoneSuffix.trim()}`;
+
     const newCustomerObj = {
       id: customerId,
+      customerId: customerId,
       uid: activeUid,
       userId: activeUid,
       name: newCust.name.trim(),
       phone: fullPhone,
-      address: newCust.address || '',
-      email: newCust.email || '',
-      nic: newCust.nic || '',
-      notes: newCust.notes || '',
+      address: newCust.address.trim() || '',
+      email: newCust.email.trim() || '',
+      nic: newCust.nic.trim() || '',
+      notes: newCust.notes.trim() || '',
       profilePicture: newCust.profilePicture || '',
+      photoUrl: newCust.profilePicture || '',
       currentBalance: 0,
+      balance: 0,
       portalAccessKey: makePortalKey(newCust.name),
       synced: 0,
       createdAt: timestamp,
       updatedAt: timestamp
     };
+
     try {
+      await ensureDbOpen();
       await localDb.customers.put(newCustomerObj);
       setRawCustomers(prev => [newCustomerObj, ...prev]);
       setShowAddModal(false);
@@ -340,7 +343,9 @@ export default function Customers({ lang = 'si' }) {
           synced: true,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp()
-        }).then(() => localDb.customers.update(customerId, { synced: 1 })).catch(() => {});
+        }).then(() => {
+          localDb.customers.update(customerId, { synced: 1 });
+        }).catch(() => {});
       }
     } catch (err) {
       alert('Error: ' + err.message);
@@ -350,9 +355,9 @@ export default function Customers({ lang = 'si' }) {
   };
 
   const stats = useMemo(() => ({
-    total:      customers.length,
-    totalRec:   customers.reduce((s, c) => s + Math.max(0, nn(c.currentBalance)), 0),
-    creditCnt:  customers.filter(c => nn(c.currentBalance) > 0.01).length,
+    total: customers.length,
+    totalRec: customers.reduce((s, c) => s + Math.max(0, nn(c.currentBalance)), 0),
+    creditCnt: customers.filter(c => nn(c.currentBalance) > 0.01).length,
     settledCnt: customers.filter(c => Math.abs(nn(c.currentBalance)) <= 0.01).length,
   }), [customers]);
 
@@ -373,7 +378,7 @@ export default function Customers({ lang = 'si' }) {
   const isShowAll = showAllView || perPage === 'all';
   const effectivePerPage = isShowAll ? filtered.length || 1 : Number(perPage);
   const totalPages = isShowAll ? 1 : Math.max(1, Math.ceil(filtered.length / effectivePerPage));
-  
+
   const paged = useMemo(() => {
     if (isShowAll) return filtered;
     const p = Math.max(1, page);
@@ -382,7 +387,7 @@ export default function Customers({ lang = 'si' }) {
 
   const BalBadge = ({ bal }) => {
     const b = nn(bal);
-    if (b > 0.01)  return <div style={{ fontWeight: 800, color: '#dc2626', fontSize: 16 }}>Rs.{fmt(b)}</div>;
+    if (b > 0.01)  return <div style={{ fontWeight: 800, color: '#dc2626', fontSize: 15 }}>Rs.{fmt(b)}</div>;
     if (b < -0.01) return <div style={{ fontWeight: 800, color: '#2563eb', fontSize: 14 }}>-Rs.{fmt(Math.abs(b))}</div>;
     return <div style={{ fontWeight: 600, color: '#16a34a', fontSize: 13, background: '#dcfce7', padding: '4px 12px', borderRadius: 20, display: 'inline-block' }}>✅ {t.settled}</div>;
   };
@@ -390,30 +395,50 @@ export default function Customers({ lang = 'si' }) {
   return (
     <div style={S.container}>
       {toastMsg && (
-        <div style={{ position:'fixed', top:16, left:'50%', transform:'translateX(-50%)', background:'#1e293b', color:'#fff', padding:'10px 20px', borderRadius:10, zIndex:10002, fontWeight:700, fontSize:14 }}>{toastMsg}</div>
+        <div style={{ position:'fixed', top:16, left:'50%', transform:'translateX(-50%)', background:'#1e293b', color:'#fff', padding:'10px 20px', borderRadius:10, zIndex:10002, fontWeight:700, fontSize:14, boxShadow:'0 10px 25px rgba(0,0,0,0.2)' }}>
+          {toastMsg}
+        </div>
       )}
 
-      {/* ── 🚀 INSTANT CUSTOMER DETAIL VIEW (SLIDE-OVER / MODAL) ── */}
+      {/* ── 🚀 INSTANT CUSTOMER DETAIL VIEW (0.00s RENDER) ── */}
       {selectedDetailCustId && (
-        <div style={S.detailModalOverlay} onClick={() => setSelectedDetailCustId(null)}>
+        <div style={S.detailModalOverlay} onClick={() => { setSelectedDetailCustId(null); fetchCustomers(); }}>
           <div style={S.detailModalContent} onClick={e => e.stopPropagation()}>
             <div style={S.detailModalBar}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                <span style={{ fontSize: 20 }}>👤</span>
-                <span style={{ fontWeight: 800, fontSize: 16 }}>{t.title}</span>
+                {selectedCustomerObj?.profilePicture ? (
+                  <img src={selectedCustomerObj.profilePicture} style={{ width: 34, height: 34, borderRadius: '50%', objectFit: 'cover', border: '2px solid #fff' }} alt="" />
+                ) : (
+                  <span style={{ fontSize: 22 }}>👤</span>
+                )}
+                <div>
+                  <span style={{ fontWeight: 800, fontSize: 16 }}>{selectedCustomerObj?.name || t.title}</span>
+                  {selectedCustomerObj?.phone && (
+                    <span style={{ fontSize: 12, opacity: 0.8, marginLeft: 8 }}>({selectedCustomerObj.phone})</span>
+                  )}
+                </div>
               </div>
-              <button 
+              <button
                 onClick={() => { setSelectedDetailCustId(null); fetchCustomers(); }}
                 style={S.detailCloseBtn}
               >
                 ✕ {t.closeDetail}
               </button>
             </div>
-            <div style={{ maxHeight: 'calc(90vh - 60px)', overflowY: 'auto' }}>
-              <CustomerDetailClient 
-                customerId={selectedDetailCustId} 
-                lang={lang} 
-                onClose={() => { setSelectedDetailCustId(null); fetchCustomers(); }} 
+            <div style={{ maxHeight: 'calc(92vh - 60px)', overflowY: 'auto' }}>
+              <CustomerDetailClient
+                customerId={selectedDetailCustId}
+                initialCustomer={selectedCustomerObj}
+                lang={lang}
+                onClose={() => { setSelectedDetailCustId(null); fetchCustomers(); }}
+                onUpdate={(updatedData) => {
+                  if (!updatedData) return;
+                  setRawCustomers(prev => prev.map(c =>
+                    (String(c.id) === String(selectedDetailCustId) || String(c._id) === String(selectedDetailCustId))
+                      ? { ...c, ...updatedData }
+                      : c
+                  ));
+                }}
               />
             </div>
           </div>
@@ -422,16 +447,16 @@ export default function Customers({ lang = 'si' }) {
 
       {/* Header */}
       <div style={S.header}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <span style={{ fontSize: 28 }}>👥</span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+          <span style={{ fontSize: 32 }}>👥</span>
           <div>
             <h2 style={S.title}>{t.title}</h2>
-            <p style={{ margin: 0, fontSize: 12, color: '#64748b' }}>
+            <p style={{ margin: 0, fontSize: 13, color: '#64748b', fontWeight: 600 }}>
               {stats.total} {t.totalCustomers}
             </p>
           </div>
         </div>
-        <div style={{ display: 'flex', gap: 8 }}>
+        <div style={{ display: 'flex', gap: 10 }}>
           <button onClick={() => fetchCustomers(true)} disabled={loading}
             style={{ padding: '10px 16px', background: '#f1f5f9', color: '#374151', border: '1px solid #e2e8f0', borderRadius: 10, cursor: 'pointer', fontWeight: 700, fontSize: 14 }}>
             {t.refresh}
@@ -441,7 +466,7 @@ export default function Customers({ lang = 'si' }) {
       </div>
 
       {/* Stats Cards */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(155px,1fr))', gap: 10, marginBottom: 16 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(160px,1fr))', gap: 12, marginBottom: 16 }}>
         {[
           { bg: 'linear-gradient(135deg,#fef2f2,#fee2e2)', bc: '#fca5a5', tc: '#991b1b', vc: '#dc2626', icon: '💸', label: t.totalReceivables, value: `Rs.${fmt(stats.totalRec)}` },
           { bg: 'linear-gradient(135deg,#eff6ff,#dbeafe)', bc: '#93c5fd', tc: '#1e40af', vc: '#2563eb', icon: '👥', label: t.totalCustomers, value: stats.total },
@@ -449,7 +474,7 @@ export default function Customers({ lang = 'si' }) {
           { bg: 'linear-gradient(135deg,#f0fdf4,#dcfce7)', bc: '#86efac', tc: '#166534', vc: '#16a34a', icon: '✅', label: t.settledCustomers, value: stats.settledCnt },
         ].map((s, i) => (
           <div key={i} style={{ padding: '14px 16px', borderRadius: 14, background: s.bg, border: `2px solid ${s.bc}` }}>
-            <div style={{ fontSize: 11, fontWeight: 600, color: s.tc }}>{s.icon} {s.label}</div>
+            <div style={{ fontSize: 11, fontWeight: 700, color: s.tc }}>{s.icon} {s.label}</div>
             <div style={{ fontSize: 20, fontWeight: 900, color: s.vc, marginTop: 4 }}>{s.value}</div>
           </div>
         ))}
@@ -468,59 +493,61 @@ export default function Customers({ lang = 'si' }) {
           <span style={{ color: showCreditOnly ? '#dc2626' : '#475569', fontWeight: 700 }}>💳 {t.showCredit}</span>
         </label>
         <select value={sortBy} onChange={e => setSortBy(e.target.value)}
-          style={{ padding: '10px 12px', borderRadius: 10, border: '2px solid #e2e8f0', fontSize: 13, background: 'white' }}>
+          style={{ padding: '10px 12px', borderRadius: 10, border: '2px solid #e2e8f0', fontSize: 13, background: 'white', fontWeight: 600 }}>
           <option value="balHigh">📉 {t.sortBalHigh}</option>
           <option value="balLow">📈 {t.sortBalLow}</option>
           <option value="nameAZ">🔤 {t.sortNameAZ}</option>
+          <option value="nameZA">🔤 {t.sortNameZA}</option>
         </select>
       </div>
 
       {/* ── TABLE VIEW ── */}
-      <div style={{ overflowX: 'auto', borderRadius: 12, border: '1px solid #e2e8f0', background: 'white' }}>
+      <div style={{ overflowX: 'auto', borderRadius: 12, border: '1px solid #e2e8f0', background: 'white', boxShadow: '0 4px 6px -1px rgba(0,0,0,0.05)' }}>
         <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 14 }}>
           <thead>
             <tr style={{ background: '#f8fafc' }}>
               {['#', '', t.name, t.mobile, t.address, t.balance, t.action].map((h, i) => (
-                <th key={i} style={{ padding: '14px 12px', borderBottom: '2px solid #e2e8f0', color: '#475569', fontWeight: 700, fontSize: 11, textAlign: i === 5 ? 'right' : 'left' }}>{h}</th>
+                <th key={i} style={{ padding: '14px 12px', borderBottom: '2px solid #e2e8f0', color: '#475569', fontWeight: 700, fontSize: 12, textAlign: i === 5 ? 'right' : i === 6 ? 'center' : 'left' }}>
+                  {h}
+                </th>
               ))}
             </tr>
           </thead>
           <tbody>
             {paged.length === 0 ? (
-              <tr><td colSpan="7" style={{ padding: 50, textAlign: 'center', color: '#94a3b8' }}>{t.noData}</td></tr>
+              <tr><td colSpan="7" style={{ padding: 50, textAlign: 'center', color: '#94a3b8', fontWeight: 600 }}>{t.noData}</td></tr>
             ) : paged.map((cus, idx) => {
               const rowNumber = isShowAll ? idx + 1 : (page - 1) * effectivePerPage + idx + 1;
               return (
-                <tr key={cus.id} style={{ borderBottom: '1px solid #f1f5f9', cursor: 'pointer' }}
+                <tr key={cus.id || idx} style={{ borderBottom: '1px solid #f1f5f9', cursor: 'pointer', transition: 'background 0.15s ease' }}
                   onClick={() => handleOpenCustomerDetail(cus.id)}
                   onMouseEnter={e => e.currentTarget.style.background = '#f8fafc'}
                   onMouseLeave={e => e.currentTarget.style.background = 'transparent'}>
                   <td style={S.td}>{rowNumber}</td>
-                  <td style={S.td}>
-                    {cus.profilePicture ? (
-                      <img src={cus.profilePicture} style={{ width: 40, height: 40, borderRadius: '50%', objectFit: 'cover' }} alt="" />
+                  <td style={{ ...S.td, width: 48 }}>
+                    {cus.profilePicture || cus.photoUrl ? (
+                      <img src={cus.profilePicture || cus.photoUrl} style={{ width: 40, height: 40, borderRadius: '50%', objectFit: 'cover', border: '1px solid #e2e8f0' }} alt="" />
                     ) : (
-                      <div style={{ width: 40, height: 40, borderRadius: '50%', background: 'linear-gradient(135deg,#3b82f6,#6366f1)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 'bold', color: 'white' }}>
+                      <div style={{ width: 40, height: 40, borderRadius: '50%', background: 'linear-gradient(135deg,#3b82f6,#6366f1)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 'bold', color: 'white', fontSize: 16 }}>
                         {(cus.name || '?')[0].toUpperCase()}
                       </div>
                     )}
                   </td>
                   <td style={S.td}>
-                    {/* Customer Name Clickable */}
                     <div style={{ fontWeight: 800, color: '#2563eb', fontSize: 15, textDecoration: 'underline', textUnderlineOffset: 3 }}>
                       {cus.name}
                     </div>
-                    {cus.nic && <div style={{ fontSize: 11, color: '#64748b' }}>🆔 {cus.nic}</div>}
+                    {cus.nic && <div style={{ fontSize: 11, color: '#64748b', marginTop: 2 }}>🆔 {cus.nic}</div>}
                   </td>
-                  <td style={S.td}>{cus.phone || '-'}</td>
-                  <td style={S.td}>{cus.address || '-'}</td>
+                  <td style={{ ...S.td, fontWeight: 600 }}>{cus.phone || '-'}</td>
+                  <td style={{ ...S.td, color: '#64748b' }}>{cus.address || '-'}</td>
                   <td style={{ ...S.td, textAlign: 'right' }}><BalBadge bal={cus.currentBalance} /></td>
                   <td style={{ ...S.td, textAlign: 'center' }}>
-                    <button 
+                    <button
                       onClick={(e) => { e.stopPropagation(); handleOpenCustomerDetail(cus.id); }}
-                      style={{ padding: '6px 14px', background: '#2563eb', color: 'white', border: 'none', borderRadius: 8, fontWeight: 700, fontSize: 12, cursor: 'pointer' }}
+                      style={{ padding: '7px 16px', background: '#2563eb', color: 'white', border: 'none', borderRadius: 8, fontWeight: 700, fontSize: 12, cursor: 'pointer', boxShadow: '0 2px 4px rgba(37,99,235,0.2)' }}
                     >
-                      👁️ විස්තර
+                      {t.viewDetail}
                     </button>
                   </td>
                 </tr>
@@ -530,31 +557,118 @@ export default function Customers({ lang = 'si' }) {
         </table>
       </div>
 
-      {/* Add Customer Modal */}
+      {/* Pagination Controls */}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 14, flexWrap: 'wrap', gap: 10 }}>
+        <div style={{ fontSize: 13, color: '#64748b' }}>
+          {t.showing} <strong>{paged.length}</strong> {t.of} <strong>{filtered.length}</strong> {t.totalCustomers}
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <button
+            onClick={() => setShowAllView(prev => !prev)}
+            style={{ padding: '6px 14px', background: showAllView ? '#e0e7ff' : '#f8fafc', color: showAllView ? '#4338ca' : '#475569', border: '1px solid #cbd5e1', borderRadius: 8, fontSize: 12, fontWeight: 700, cursor: 'pointer' }}
+          >
+            {showAllView ? t.showPaginatedBtn : t.showAllBtn}
+          </button>
+          {!showAllView && totalPages > 1 && (
+            <>
+              <button
+                disabled={page <= 1}
+                onClick={() => setPage(p => Math.max(1, p - 1))}
+                style={{ padding: '6px 12px', background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: 8, fontSize: 12, fontWeight: 700, cursor: page <= 1 ? 'not-allowed' : 'pointer', opacity: page <= 1 ? 0.5 : 1 }}
+              >
+                ◀ {t.prev}
+              </button>
+              <span style={{ fontSize: 13, fontWeight: 700, color: '#334155' }}>
+                {t.page} {page} / {totalPages}
+              </span>
+              <button
+                disabled={page >= totalPages}
+                onClick={() => setPage(p => Math.min(totalPages, p + 1))}
+                style={{ padding: '6px 12px', background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: 8, fontSize: 12, fontWeight: 700, cursor: page >= totalPages ? 'not-allowed' : 'pointer', opacity: page >= totalPages ? 0.5 : 1 }}
+              >
+                {t.next} ▶
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* ── Add Customer Modal ── */}
       {showAddModal && (
         <div style={S.overlay}>
           <div style={S.modal}>
             <div style={S.modalHead}>
-              <h3 style={{ margin: 0, fontSize: 18 }}>👤 {t.addNew}</h3>
+              <h3 style={{ margin: 0, fontSize: 18, color: '#1e293b' }}>👤 {t.addNew}</h3>
               <button onClick={() => setShowAddModal(false)} style={S.closeBtn}>✕</button>
             </div>
             <form onSubmit={handleAdd} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              {/* Photo Upload */}
+              <div style={{ display: 'flex', alignItems: 'center', gap: 14, background: '#f8fafc', padding: 12, borderRadius: 12, border: '1px solid #e2e8f0' }}>
+                <div style={{
+                  width: 64, height: 64, borderRadius: '50%',
+                  background: '#e2e8f0', border: '2px dashed #94a3b8',
+                  display: 'flex', alignItems: 'center', justifyContent: 'center',
+                  overflow: 'hidden', flexShrink: 0
+                }}>
+                  {newCust.profilePicture ? (
+                    <img src={newCust.profilePicture} alt="Avatar" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                  ) : (
+                    <span style={{ fontSize: 24, color: '#94a3b8' }}>📷</span>
+                  )}
+                </div>
+                <div style={{ flex: 1 }}>
+                  <label style={{ ...S.label, marginBottom: 4 }}>{t.photo}</label>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <label style={{
+                      padding: '6px 12px', background: '#e0e7ff', color: '#4338ca',
+                      borderRadius: 8, fontSize: 12, fontWeight: 700, cursor: 'pointer',
+                      display: 'inline-block'
+                    }}>
+                      📁 {t.uploadPhoto}
+                      <input
+                        type="file"
+                        accept="image/*"
+                        onChange={handlePhotoChange}
+                        style={{ display: 'none' }}
+                      />
+                    </label>
+                    {newCust.profilePicture && (
+                      <button
+                        type="button"
+                        onClick={() => setNewCust(prev => ({ ...prev, profilePicture: '' }))}
+                        style={{ padding: '6px 10px', background: '#fee2e2', color: '#dc2626', border: 'none', borderRadius: 8, fontSize: 12, fontWeight: 700, cursor: 'pointer' }}
+                      >
+                        ✕ {t.removePhoto}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
               <div>
                 <label style={S.label}>{t.name} *</label>
-                <input style={S.input} value={newCust.name} onChange={e => setNewCust({ ...newCust, name: e.target.value })} required autoFocus />
+                <input style={S.input} value={newCust.name} onChange={e => setNewCust({ ...newCust, name: e.target.value })} required autoFocus placeholder="උදා: කේ. ඒ. පෙරේරා" />
               </div>
+
               <div>
                 <label style={S.label}>{t.mobile} *</label>
                 <div style={{ display: 'flex', alignItems: 'center', border: '2px solid #e2e8f0', borderRadius: 10, overflow: 'hidden' }}>
-                  <span style={{ padding: '10px 12px', background: '#f1f5f9', fontWeight: 'bold' }}>+94</span>
+                  <span style={{ padding: '10px 12px', background: '#f1f5f9', fontWeight: 'bold', color: '#475569' }}>+94</span>
                   <input style={{ ...S.input, border: 'none' }} type="tel" value={phoneSuffix} onChange={e => setPhoneSuffix(e.target.value.replace(/\D/g, ''))} placeholder="771234567" required maxLength={9} />
                 </div>
               </div>
+
               <div>
-                <label style={S.label}>NIC</label>
-                <input style={S.input} value={newCust.nic} onChange={e => setNewCust({ ...newCust, nic: e.target.value })} />
+                <label style={S.label}>{t.address}</label>
+                <input style={S.input} value={newCust.address} onChange={e => setNewCust({ ...newCust, address: e.target.value })} placeholder="ලිපිනය..." />
               </div>
-              <div style={{ display: 'flex', gap: 12 }}>
+
+              <div>
+                <label style={S.label}>NIC (ජාතික හැඳුනුම්පත් අංකය)</label>
+                <input style={S.input} value={newCust.nic} onChange={e => setNewCust({ ...newCust, nic: e.target.value })} placeholder="උදා: 199012345678" />
+              </div>
+
+              <div style={{ display: 'flex', gap: 12, marginTop: 6 }}>
                 <button type="button" onClick={() => setShowAddModal(false)} style={S.cancelBtn}>{t.cancel}</button>
                 <button type="submit" disabled={isSaving} style={S.saveBtn}>{isSaving ? t.adding : t.save}</button>
               </div>
@@ -573,10 +687,10 @@ const S = {
   container: { padding: 20, maxWidth: 1400, margin: '0 auto', fontFamily: 'sans-serif' },
   header:    { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 20, flexWrap: 'wrap', gap: 12 },
   title:     { margin: 0, color: '#1e293b', fontSize: 24, fontWeight: 800 },
-  addBtn:    { padding: '10px 20px', background: 'linear-gradient(135deg,#3b82f6,#2563eb)', color: 'white', border: 'none', borderRadius: 10, cursor: 'pointer', fontWeight: 700, fontSize: 14 },
+  addBtn:    { padding: '10px 20px', background: 'linear-gradient(135deg,#3b82f6,#2563eb)', color: 'white', border: 'none', borderRadius: 10, cursor: 'pointer', fontWeight: 700, fontSize: 14, boxShadow: '0 4px 10px rgba(37,99,235,0.25)' },
   td:        { padding: '12px 12px', color: '#334155', verticalAlign: 'middle' },
   overlay:   { position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.6)', backdropFilter: 'blur(4px)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000, padding: 16 },
-  modal:     { background: 'white', padding: 24, borderRadius: 20, width: '100%', maxWidth: 480, maxHeight: '92vh', overflowY: 'auto' },
+  modal:     { background: 'white', padding: 24, borderRadius: 20, width: '100%', maxWidth: 480, maxHeight: '92vh', overflowY: 'auto', boxShadow: '0 20px 40px rgba(0,0,0,0.2)' },
   modalHead: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 18 },
   closeBtn:  { background: '#f1f5f9', border: 'none', width: 34, height: 34, borderRadius: '50%', fontSize: 16, cursor: 'pointer', fontWeight: 'bold' },
   input:     { width: '100%', padding: 12, borderRadius: 10, border: '2px solid #e2e8f0', fontSize: 14, boxSizing: 'border-box' },
@@ -584,15 +698,15 @@ const S = {
   cancelBtn: { flex: 1, padding: 13, background: '#f1f5f9', color: '#64748b', border: 'none', borderRadius: 10, cursor: 'pointer', fontWeight: 700 },
   saveBtn:   { flex: 1, padding: 13, background: 'linear-gradient(135deg,#10b981,#059669)', color: 'white', border: 'none', borderRadius: 10, cursor: 'pointer', fontWeight: 700 },
 
-  // Instant Slide-over / Modal for Customer Details
+  // Instant Customer Detail Overlay
   detailModalOverlay: {
     position: 'fixed', inset: 0, background: 'rgba(15, 23, 42, 0.75)',
     backdropFilter: 'blur(5px)', zIndex: 9999, display: 'flex',
     justifyContent: 'center', alignItems: 'center', padding: 16,
   },
   detailModalContent: {
-    background: '#ffffff', borderRadius: 20, width: '100%', maxWidth: 960,
-    maxHeight: '92vh', overflow: 'hidden', boxShadow: '0 25px 60px rgba(0,0,0,0.3)',
+    background: '#ffffff', borderRadius: 20, width: '100%', maxWidth: 1050,
+    maxHeight: '94vh', overflow: 'hidden', boxShadow: '0 25px 60px rgba(0,0,0,0.3)',
     border: '2px solid #e2e8f0', display: 'flex', flexDirection: 'column'
   },
   detailModalBar: {

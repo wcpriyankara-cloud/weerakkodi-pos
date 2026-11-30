@@ -1,9 +1,9 @@
 'use client';
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useUserAuth } from '@/context/UserContext';
-import { localDb } from '@/lib/dexieDb';
-import { db } from '@/lib/firebase';
+import localDb, { ensureDbOpen } from '@/lib/localDb';
+import { db, auth } from '@/lib/firebase';
 import { 
   collection, 
   query, 
@@ -15,16 +15,21 @@ import {
   serverTimestamp 
 } from 'firebase/firestore';
 
-// ✅ InvoiceOutputManager Component එක සෘජුවම Import කිරීම
+// ✅ InvoiceOutputManager Component එක Import කිරීම
 import InvoiceOutputManager from '@/components/InvoiceOutputManager';
 
-export default function CustomerDetailClient({ customerId, lang = 'si', onClose }) {
+export default function CustomerDetailClient({ 
+  customerId, 
+  initialCustomer = null, 
+  lang = 'si', 
+  onClose 
+}) {
   const { user } = useUserAuth();
-  const cleanUid = user?.uid || '';
+  const cleanUid = user?.uid || auth?.currentUser?.uid || '';
 
-  // Core Data States
-  const [customer, setCustomer] = useState(null);
-  const [loading, setLoading] = useState(true);
+  // Core Data States (initialCustomer ඇත්නම් 0.00s වලින් සෘජුවම පූරණය වේ)
+  const [customer, setCustomer] = useState(initialCustomer);
+  const [loading, setLoading] = useState(!initialCustomer);
   const [activeTab, setActiveTab] = useState('invoices'); // 'invoices' | 'ledger' | 'loans' | 'overview'
 
   // Records Lists
@@ -32,8 +37,8 @@ export default function CustomerDetailClient({ customerId, lang = 'si', onClose 
   const [transactions, setTransactions] = useState([]);
   const [loans, setLoans] = useState([]);
 
-  // ✅ InvoiceOutputManager Modal Control State
-  const [selectedPrintRecord, setSelectedPrintRecord] = useState(null);
+  // ✅ InvoiceOutputManager සඳහා තෝරාගත් Record එක
+  const [selectedPrintInvoice, setSelectedPrintInvoice] = useState(null);
 
   // Quick Action Modals
   const [paymentModalOpen, setPaymentModalOpen] = useState(false);
@@ -50,10 +55,9 @@ export default function CustomerDetailClient({ customerId, lang = 'si', onClose 
   const [photoUploading, setPhotoUploading] = useState(false);
 
   // -------------------------------------------------------------
-  // 1. Resilient Customer & Record Discovery (100% Data Guarantee)
+  // 1. Resilient Customer & Record Discovery
   // -------------------------------------------------------------
   const loadCustomerData = async () => {
-    // Target ID Extract (Handles Prop, Object, or URL param)
     let targetId = typeof customerId === 'object' ? (customerId?.id || customerId?.customerId) : customerId;
     if (!targetId && typeof window !== 'undefined') {
       const parts = window.location.pathname.split('/').filter(Boolean);
@@ -61,60 +65,44 @@ export default function CustomerDetailClient({ customerId, lang = 'si', onClose 
     }
 
     if (!targetId || targetId === 'undefined' || targetId === '[id]') {
-      setLoading(false);
+      if (!customer) setLoading(false);
       return;
     }
 
-    setLoading(true);
-
     try {
-      let foundCustomer = null;
+      await ensureDbOpen();
+      let foundCustomer = customer;
 
-      // 1.1 Local Dexie Lookup (Type Tolerant: String, Number, & Array Scan)
-      if (localDb?.customers) {
-        foundCustomer = await localDb.customers.get(String(targetId));
-        if (!foundCustomer && !isNaN(Number(targetId))) {
-          foundCustomer = await localDb.customers.get(Number(targetId));
-        }
-        if (!foundCustomer) {
-          const allCustomers = await localDb.customers.toArray();
-          foundCustomer = allCustomers.find(c => 
-            String(c.id) === String(targetId) ||
-            String(c.customerId) === String(targetId) ||
-            String(c._id) === String(targetId) ||
-            (c.phone && String(c.phone) === String(targetId))
-          );
-        }
+      // 1.1 Dexie Customers Table Scan
+      if (!foundCustomer && localDb?.customers) {
+        const allCustomers = await localDb.customers.toArray();
+        foundCustomer = allCustomers.find(c => 
+          String(c.id) === String(targetId) ||
+          String(c.customerId) === String(targetId) ||
+          String(c._id) === String(targetId) ||
+          (c.phone && String(c.phone) === String(targetId))
+        );
       }
 
       // 1.2 Cloud Firestore Fallback
-      if (!foundCustomer && db) {
+      if (!foundCustomer && db && navigator.onLine) {
         try {
-          const custDocRef = doc(db, 'customers', String(targetId));
-          const docSnap = await getDocs(query(collection(db, 'customers'), where('id', '==', targetId)));
-          if (!docSnap.empty) {
-            foundCustomer = { id: docSnap.docs[0].id, ...docSnap.docs[0].data() };
-          } else if (cleanUid) {
-            const q = query(collection(db, 'customers'), where('uid', '==', cleanUid));
-            const snap = await getDocs(q);
-            const matched = snap.docs.find(d => d.id === String(targetId) || String(d.data().id) === String(targetId));
-            if (matched) {
-              foundCustomer = { id: matched.id, ...matched.data() };
-            }
+          const snap = await getDocs(query(collection(db, 'customers'), where('id', '==', targetId)));
+          if (!snap.empty) {
+            foundCustomer = { id: snap.docs[0].id, ...snap.docs[0].data() };
           }
         } catch (err) {
           console.warn('Cloud customer lookup fallback notice:', err);
         }
       }
 
-      setCustomer(foundCustomer || null);
-
       if (foundCustomer) {
+        setCustomer(foundCustomer);
         const cIdStr = String(foundCustomer.id || targetId);
         const cName = String(foundCustomer.name || '').trim().toLowerCase();
         const cPhone = String(foundCustomer.phone || '').trim();
 
-        // 1.3 Invoices Fetching (from local sales or invoices tables)
+        // 1.3 Fetch Invoices / Sales
         let loadedInvoices = [];
         if (localDb?.sales) {
           const allSales = await localDb.sales.toArray();
@@ -128,7 +116,7 @@ export default function CustomerDetailClient({ customerId, lang = 'si', onClose 
         loadedInvoices.sort((a, b) => new Date(b.date || b.createdAt || 0) - new Date(a.date || a.createdAt || 0));
         setInvoices(loadedInvoices);
 
-        // 1.4 Transactions / Ledger Fetching
+        // 1.4 Fetch Transactions / Ledger
         let loadedTrans = [];
         if (localDb?.transactions) {
           const allTx = await localDb.transactions.toArray();
@@ -141,7 +129,7 @@ export default function CustomerDetailClient({ customerId, lang = 'si', onClose 
         loadedTrans.sort((a, b) => new Date(b.date || b.createdAt || 0) - new Date(a.date || a.createdAt || 0));
         setTransactions(loadedTrans);
 
-        // 1.5 Loans Fetching
+        // 1.5 Fetch Loans
         let loadedLoans = [];
         if (localDb?.loans) {
           const allLoans = await localDb.loans.toArray();
@@ -155,7 +143,7 @@ export default function CustomerDetailClient({ customerId, lang = 'si', onClose 
         setLoans(loadedLoans);
       }
     } catch (err) {
-      console.error('Error loading customer profile records:', err);
+      console.error('Error loading customer data:', err);
     } finally {
       setLoading(false);
     }
@@ -166,9 +154,9 @@ export default function CustomerDetailClient({ customerId, lang = 'si', onClose 
   }, [customerId, cleanUid]);
 
   // -------------------------------------------------------------
-  // 2. Format Date and Time Helper
+  // 2. Format Date and Time Helper (දිනය සහ වේලාව වෙන් කර ගැනීම)
   // -------------------------------------------------------------
-  const formatDateTimeParts = (val) => {
+  const formatDateTime = (val) => {
     if (!val) return { date: '—', time: '—' };
     try {
       let d;
@@ -202,59 +190,119 @@ export default function CustomerDetailClient({ customerId, lang = 'si', onClose 
   };
 
   // -------------------------------------------------------------
-  // 3. Format Print Object & Open InvoiceOutputManager
+  // 3. Prepare Invoice Output Object for InvoiceOutputManager
   // -------------------------------------------------------------
-  const openInvoiceOutputManagerModal = (record, type = 'INVOICE') => {
-    const totalVal = Number(record.grandTotal || record.finalAmount || record.total || record.amount || 0);
-    const paidVal = Number(record.paidAmount || (type === 'PAYMENT' ? totalVal : 0));
-    const dt = record.date || record.createdAt || new Date().toISOString();
+  const openPrintForInvoice = (inv) => {
+    const total = Number(inv.grandTotal ?? inv.finalAmount ?? inv.total ?? 0);
+    const paid = Number(inv.payAmount ?? inv.paidAmount ?? inv.cashTendered ?? 0);
+    const bal = Number(inv.balance ?? (paid - total));
 
-    const formattedData = {
-      ...record,
-      id: record.id || record.invoiceNo || `DOC-${Date.now()}`,
-      invoiceNo: record.invoiceNo || record.invoiceNumber || record.id || `REC-${String(Date.now()).slice(-6)}`,
-      invoiceNumber: record.invoiceNumber || record.invoiceNo || record.id || `REC-${String(Date.now()).slice(-6)}`,
-      customerName: customer?.name || record.customerName || 'නම සඳහන් නොවේ',
-      customerPhone: customer?.phone || record.customerPhone || '',
-      customerAddress: customer?.address || record.customerAddress || '',
-      customerId: customer?.id || record.customerId || '',
-      date: dt,
-      createdAt: dt,
-      type: type,
-      total: totalVal,
-      grandTotal: totalVal,
-      subTotal: totalVal,
-      paidAmount: paidVal,
-      balance: type === 'PAYMENT' ? Number(record.newBalance || 0) : Math.max(0, totalVal - paidVal),
-      previousBalance: Number(record.previousBalance || 0),
-      newBalance: Number(record.newBalance || 0),
-      note: record.note || record.description || '',
-      items: Array.isArray(record.items) && record.items.length > 0 ? record.items : [
+    const invoiceDoc = {
+      ...inv,
+      id: inv.id || inv.invoiceNo,
+      invoiceNo: inv.invoiceNo || inv.invoiceNumber || inv.id,
+      customerName: inv.customerName || customer?.name || 'Cash',
+      customerPhone: inv.customerPhone || customer?.phone || '',
+      customerAddress: inv.customerAddress || customer?.address || '',
+      customerId: inv.customerId || customer?.id || '',
+      createdAt: inv.createdAt || inv.date || new Date().toISOString(),
+      grossTotal: Number(inv.grossTotal || total),
+      netAmount: total,
+      payAmount: paid,
+      balance: bal,
+      paymentMethod: inv.paymentMethod || 'cash',
+      items: Array.isArray(inv.items) && inv.items.length > 0 ? inv.items : [
         {
-          id: 'item-1',
-          name: record.note || (type === 'PAYMENT' ? 'මුදල් ලබාගැනීම (Payment Receipt)' : type === 'LOAN' ? 'ණය ලබාදීම (Debt/Loan Slip)' : 'සාමාන්‍ය බිල්පත (Invoice)'),
+          name: 'විකිණුම් බිල්පත (General Sale)',
           qty: 1,
-          quantity: 1,
-          price: totalVal,
-          total: totalVal
+          sellingPrice: total,
+          yourPrice: total,
+          lineTotal: total
         }
       ]
     };
 
-    setSelectedPrintRecord(formattedData);
+    setSelectedPrintInvoice(invoiceDoc);
+  };
+
+  const openPrintForPaymentReceipt = (tx) => {
+    const amt = Number(tx.amount || 0);
+    const prevBal = Number(tx.previousBalance || 0);
+    const newBal = Number(tx.newBalance || 0);
+
+    const receiptDoc = {
+      _isReceipt: true,
+      _receiptType: 'payment',
+      invoiceNo: `REC-${String(tx.id || Date.now()).slice(-6)}`,
+      customerId: String(customer?.id || ''),
+      customerName: customer?.name || tx.customerName || 'Customer',
+      customerPhone: customer?.phone || '',
+      customerAddress: customer?.address || '',
+      amount: amt,
+      netAmount: amt,
+      payAmount: amt,
+      balance: 0,
+      previousOutstanding: prevBal,
+      newOutstanding: newBal,
+      paymentMethod: 'cash',
+      remarks: tx.note || tx.description || 'මුදල් ලබාගැනීම (Payment Received)',
+      createdAt: tx.createdAt || tx.date || new Date().toISOString(),
+      items: [
+        {
+          name: tx.note || 'මුදල් ලබාගැනීම (Payment Receipt)',
+          qty: 1,
+          sellingPrice: amt,
+          yourPrice: amt,
+          lineTotal: amt
+        }
+      ]
+    };
+
+    setSelectedPrintInvoice(receiptDoc);
+  };
+
+  const openPrintForLoanReceipt = (loan) => {
+    const amt = Number(loan.amount || 0);
+    const prevBal = Number(loan.previousBalance || currentBalance);
+    const newBal = Number(loan.newBalance || (prevBal + amt));
+
+    const loanDoc = {
+      _isReceipt: true,
+      _receiptType: 'credit',
+      invoiceNo: `CRD-${String(loan.id || Date.now()).slice(-6)}`,
+      customerId: String(customer?.id || ''),
+      customerName: customer?.name || loan.customerName || 'Customer',
+      customerPhone: customer?.phone || '',
+      customerAddress: customer?.address || '',
+      amount: amt,
+      netAmount: amt,
+      payAmount: 0,
+      balance: -amt,
+      previousOutstanding: prevBal,
+      newOutstanding: newBal,
+      paymentMethod: 'credit',
+      remarks: loan.note || loan.description || 'ණය මුදලක් එකතු කිරීම',
+      createdAt: loan.createdAt || loan.date || new Date().toISOString(),
+      items: [
+        {
+          name: loan.note || 'ණය එකතු කිරීම (Credit Entry)',
+          qty: 1,
+          sellingPrice: amt,
+          yourPrice: amt,
+          lineTotal: amt
+        }
+      ]
+    };
+
+    setSelectedPrintInvoice(loanDoc);
   };
 
   // -------------------------------------------------------------
-  // 4. Customer Photo Upload & Resize
+  // 4. Customer Photo Upload
   // -------------------------------------------------------------
   const handlePhotoSelect = (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
-
-    if (!file.type.startsWith('image/')) {
-      alert('කරුණාකර වලංගු පින්තූර ගොනුවක් (JPG/PNG) තෝරන්න.');
-      return;
-    }
 
     setPhotoUploading(true);
     const reader = new FileReader();
@@ -272,21 +320,22 @@ export default function CustomerDetailClient({ customerId, lang = 'si', onClose 
         const compressedBase64 = canvas.toDataURL('image/jpeg', 0.85);
 
         try {
-          const updatedCustomer = { ...customer, photoUrl: compressedBase64, updatedAt: new Date().toISOString() };
+          const updatedCustomer = { ...customer, profilePicture: compressedBase64, photoUrl: compressedBase64, updatedAt: new Date().toISOString() };
           setCustomer(updatedCustomer);
 
+          await ensureDbOpen();
           if (localDb?.customers) {
             await localDb.customers.put(updatedCustomer);
           }
           if (db && customer?.id) {
             try {
               const docRef = doc(db, 'customers', String(customer.id));
-              await updateDoc(docRef, { photoUrl: compressedBase64, updatedAt: serverTimestamp() });
+              await updateDoc(docRef, { profilePicture: compressedBase64, photoUrl: compressedBase64, updatedAt: serverTimestamp() });
             } catch (cErr) {
-              console.warn('Cloud photo sync failed:', cErr);
+              console.warn('Cloud photo update note:', cErr);
             }
           }
-          alert('පාරිභෝගිකයාගේ පින්තූරය සාර්ථකව සුරකින ලදී!');
+          alert('පින්තූරය සාර්ථකව යාවත්කාලීන විය!');
         } catch (err) {
           console.error('Photo save error:', err);
         } finally {
@@ -301,26 +350,27 @@ export default function CustomerDetailClient({ customerId, lang = 'si', onClose 
   // -------------------------------------------------------------
   // 5. Live Calculations for Money Receipt & Loan
   // -------------------------------------------------------------
-  const currentBalance = Number(customer?.balance || customer?.creditBalance || 0);
+  const currentBalance = Number(customer?.currentBalance ?? customer?.balance ?? customer?.creditBalance ?? 0);
 
-  // New balance if receiving payment: Current - Pay
+  // New balance for Payment (Current - Pay)
   const numPay = parseFloat(payAmount) || 0;
   const calculatedBalanceAfterPay = Math.max(0, currentBalance - numPay);
 
-  // New balance if adding debt: Current + Loan
+  // New balance for Debt (Current + Loan)
   const numLoan = parseFloat(loanAmount) || 0;
   const calculatedBalanceAfterLoan = currentBalance + numLoan;
 
   // -------------------------------------------------------------
-  // 6. Action: මුදල් ලබාගැනීම (Save & Trigger Print)
+  // 6. Action: මුදල් ලබාගැනීම සහ Print කිරීම
   // -------------------------------------------------------------
-  const handlePaymentSubmit = async (shouldPrint = true) => {
+  const handlePaymentSubmit = async (triggerPrint = true) => {
     if (!numPay || numPay <= 0) {
       alert('කරුණාකර වලංගු මුදලක් ඇතුළත් කරන්න.');
       return;
     }
 
     try {
+      await ensureDbOpen();
       const oldBal = currentBalance;
       const newBal = calculatedBalanceAfterPay;
       const nowIso = new Date().toISOString();
@@ -329,7 +379,7 @@ export default function CustomerDetailClient({ customerId, lang = 'si', onClose 
         uid: cleanUid || customer.uid || 'local',
         customerId: String(customer.id),
         customerName: customer.name,
-        type: 'CREDIT',
+        type: 'CREDIT', // Customer paid money
         amount: numPay,
         previousBalance: oldBal,
         newBalance: newBal,
@@ -342,17 +392,18 @@ export default function CustomerDetailClient({ customerId, lang = 'si', onClose 
 
       const updatedCustomer = {
         ...customer,
+        currentBalance: newBal,
         balance: newBal,
         creditBalance: newBal,
         updatedAt: nowIso
       };
       if (localDb?.customers) await localDb.customers.put(updatedCustomer);
 
-      if (db) {
+      if (db && navigator.onLine) {
         try {
           await addDoc(collection(db, 'transactions'), { ...newTx, createdAt: serverTimestamp() });
           const custRef = doc(db, 'customers', String(customer.id));
-          await updateDoc(custRef, { balance: newBal, creditBalance: newBal, updatedAt: serverTimestamp() });
+          await updateDoc(custRef, { currentBalance: newBal, balance: newBal, creditBalance: newBal, updatedAt: serverTimestamp() });
         } catch (cloudErr) {
           console.warn('Cloud sync error on payment:', cloudErr);
         }
@@ -365,8 +416,8 @@ export default function CustomerDetailClient({ customerId, lang = 'si', onClose 
       setPayNote('');
 
       // ✅ Open InvoiceOutputManager Modal
-      if (shouldPrint) {
-        openInvoiceOutputManagerModal(newTx, 'PAYMENT');
+      if (triggerPrint) {
+        openPrintForPaymentReceipt(newTx);
       }
     } catch (err) {
       console.error('Payment save error:', err);
@@ -375,15 +426,16 @@ export default function CustomerDetailClient({ customerId, lang = 'si', onClose 
   };
 
   // -------------------------------------------------------------
-  // 7. Action: ණය එකතු කිරීම (Save & Trigger Print)
+  // 7. Action: ණය එකතු කිරීම සහ Print කිරීම
   // -------------------------------------------------------------
-  const handleLoanSubmit = async (shouldPrint = true) => {
+  const handleLoanSubmit = async (triggerPrint = true) => {
     if (!numLoan || numLoan <= 0) {
       alert('කරුණාකර වලංගු ණය මුදලක් ඇතුළත් කරන්න.');
       return;
     }
 
     try {
+      await ensureDbOpen();
       const oldBal = currentBalance;
       const newBal = calculatedBalanceAfterLoan;
       const nowIso = new Date().toISOString();
@@ -392,7 +444,7 @@ export default function CustomerDetailClient({ customerId, lang = 'si', onClose 
         uid: cleanUid || customer.uid || 'local',
         customerId: String(customer.id),
         customerName: customer.name,
-        type: 'DEBIT',
+        type: 'DEBIT', // Debt added
         amount: numLoan,
         previousBalance: oldBal,
         newBalance: newBal,
@@ -410,7 +462,9 @@ export default function CustomerDetailClient({ customerId, lang = 'si', onClose 
         status: 'UNPAID',
         note: loanNote || 'අලුත් ණය එකතු කිරීම',
         date: nowIso,
-        createdAt: nowIso
+        createdAt: nowIso,
+        previousBalance: oldBal,
+        newBalance: newBal
       };
 
       if (localDb?.transactions) await localDb.transactions.add(newTx);
@@ -418,18 +472,19 @@ export default function CustomerDetailClient({ customerId, lang = 'si', onClose 
 
       const updatedCustomer = {
         ...customer,
+        currentBalance: newBal,
         balance: newBal,
         creditBalance: newBal,
         updatedAt: nowIso
       };
       if (localDb?.customers) await localDb.customers.put(updatedCustomer);
 
-      if (db) {
+      if (db && navigator.onLine) {
         try {
           await addDoc(collection(db, 'transactions'), { ...newTx, createdAt: serverTimestamp() });
           await addDoc(collection(db, 'loans'), { ...newLoanEntry, createdAt: serverTimestamp() });
           const custRef = doc(db, 'customers', String(customer.id));
-          await updateDoc(custRef, { balance: newBal, creditBalance: newBal, updatedAt: serverTimestamp() });
+          await updateDoc(custRef, { currentBalance: newBal, balance: newBal, creditBalance: newBal, updatedAt: serverTimestamp() });
         } catch (cloudErr) {
           console.warn('Cloud sync error on adding loan:', cloudErr);
         }
@@ -443,8 +498,8 @@ export default function CustomerDetailClient({ customerId, lang = 'si', onClose 
       setLoanNote('');
 
       // ✅ Open InvoiceOutputManager Modal
-      if (shouldPrint) {
-        openInvoiceOutputManagerModal(newTx, 'LOAN');
+      if (triggerPrint) {
+        openPrintForLoanReceipt(newLoanEntry);
       }
     } catch (err) {
       console.error('Loan save error:', err);
@@ -453,10 +508,10 @@ export default function CustomerDetailClient({ customerId, lang = 'si', onClose 
   };
 
   // Loading View
-  if (loading) {
+  if (loading && !customer) {
     return (
       <div style={{ padding: '60px', textAlign: 'center', color: '#64748b' }}>
-        <div style={{ display: 'inline-block', width: '34px', height: '34px', border: '3px solid #cbd5e1', borderTopColor: '#0284c7', borderRadius: '50%', animation: 'spin 0.8s linear infinite' }}></div>
+        <div style={{ display: 'inline-block', width: '32px', height: '32px', border: '3px solid #cbd5e1', borderTopColor: '#0284c7', borderRadius: '50%', animation: 'spin 0.8s linear infinite' }}></div>
         <div style={{ marginTop: '12px', fontWeight: 'bold' }}>පාරිභෝගික ගිණුම් විස්තර පූරණය වෙමින් පවතී...</div>
         <style>{`@keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }`}</style>
       </div>
@@ -468,7 +523,7 @@ export default function CustomerDetailClient({ customerId, lang = 'si', onClose 
     return (
       <div style={{ padding: '40px 20px', textAlign: 'center', background: '#fff', borderRadius: '8px', margin: '20px' }}>
         <h3 style={{ color: '#dc2626', margin: '0 0 10px 0' }}>⚠️ පාරිභෝගික ගිණුම සොයා ගැනීමට නොහැකි විය</h3>
-        <p style={{ color: '#64748b', fontSize: '14px' }}>අංක {String(customerId)} දරන පාරිභෝගික දත්ත හමු නොවීය. කරුණාකර නැවත උත්සාහ කරන්න.</p>
+        <p style={{ color: '#64748b', fontSize: '14px' }}>අංක {String(customerId)} දරන පාරිභෝගික දත්ත හමු නොවීය.</p>
         {onClose && (
           <button onClick={onClose} style={{ padding: '8px 20px', background: '#0284c7', color: '#fff', border: 'none', borderRadius: '6px', cursor: 'pointer', marginTop: '10px', fontWeight: 'bold' }}>
             ✕ වසන්න (Close)
@@ -478,13 +533,15 @@ export default function CustomerDetailClient({ customerId, lang = 'si', onClose 
     );
   }
 
+  const avatarImg = customer.profilePicture || customer.photoUrl;
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%', background: '#f8fafc', color: '#1e293b' }}>
       
-      {/* ----------------- Profile Header ----------------- */}
+      {/* ----------------- Top Header Profile ----------------- */}
       <div style={{ background: '#ffffff', borderBottom: '1px solid #e2e8f0', padding: '16px 20px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '15px' }}>
         
-        {/* Left: Avatar with Photo Upload & Info */}
+        {/* Profile Avatar with Photo Upload & Details */}
         <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
           <div style={{ position: 'relative', width: '68px', height: '68px' }}>
             <div 
@@ -501,8 +558,8 @@ export default function CustomerDetailClient({ customerId, lang = 'si', onClose 
                 boxShadow: '0 2px 6px rgba(0,0,0,0.08)'
               }}
             >
-              {customer.photoUrl ? (
-                <img src={customer.photoUrl} alt={customer.name} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+              {avatarImg ? (
+                <img src={avatarImg} alt={customer.name} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
               ) : (
                 <span style={{ fontSize: '26px', fontWeight: 'bold', color: '#0284c7' }}>
                   {(customer.name || 'C')[0].toUpperCase()}
@@ -551,7 +608,7 @@ export default function CustomerDetailClient({ customerId, lang = 'si', onClose 
           </div>
         </div>
 
-        {/* Right: Balance Display & Quick Action Buttons */}
+        {/* Action Controls & Balance Display */}
         <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
           
           <div style={{ background: currentBalance > 0 ? '#fef2f2' : '#f0fdf4', border: `1px solid ${currentBalance > 0 ? '#fecaca' : '#bbf7d0'}`, borderRadius: '8px', padding: '6px 14px', textAlign: 'right' }}>
@@ -561,7 +618,7 @@ export default function CustomerDetailClient({ customerId, lang = 'si', onClose 
             </div>
           </div>
 
-          {/* Quick Payment Button */}
+          {/* Quick Pay */}
           <button
             onClick={() => setPaymentModalOpen(true)}
             style={{
@@ -581,7 +638,7 @@ export default function CustomerDetailClient({ customerId, lang = 'si', onClose 
             💵 මුදල් ලබාගැනීම
           </button>
 
-          {/* Quick Loan Button */}
+          {/* Add Debt */}
           <button
             onClick={() => setLoanModalOpen(true)}
             style={{
@@ -706,7 +763,7 @@ export default function CustomerDetailClient({ customerId, lang = 'si', onClose 
                     <th style={{ padding: '10px 12px', textAlign: 'right' }}>මුළු මුදල</th>
                     <th style={{ padding: '10px 12px', textAlign: 'right' }}>ගෙවූ මුදල</th>
                     <th style={{ padding: '10px 12px', textAlign: 'right' }}>ණය මුදල</th>
-                    <th style={{ padding: '10px 12px', textAlign: 'center' }}>Print</th>
+                    <th style={{ padding: '10px 12px', textAlign: 'center' }}>ක්‍රියාව</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -718,9 +775,9 @@ export default function CustomerDetailClient({ customerId, lang = 'si', onClose 
                     </tr>
                   ) : (
                     invoices.map((inv, idx) => {
-                      const dt = formatDateTimeParts(inv.date || inv.createdAt);
-                      const totalAmt = Number(inv.grandTotal || inv.finalAmount || inv.total || 0);
-                      const paidAmt = Number(inv.paidAmount || inv.cashTendered || 0);
+                      const dt = formatDateTime(inv.date || inv.createdAt);
+                      const totalAmt = Number(inv.grandTotal ?? inv.finalAmount ?? inv.total ?? 0);
+                      const paidAmt = Number(inv.payAmount ?? inv.paidAmount ?? inv.cashTendered ?? 0);
                       const creditAmt = Math.max(0, totalAmt - paidAmt);
 
                       return (
@@ -740,15 +797,15 @@ export default function CustomerDetailClient({ customerId, lang = 'si', onClose 
                             රු. {creditAmt.toLocaleString('en-US', { minimumFractionDigits: 2 })}
                           </td>
                           <td style={{ padding: '10px 12px', textAlign: 'center' }}>
-                            {/* ✅ Print Button -> InvoiceOutputManager */}
+                            {/* ✅ Print Button -> Open InvoiceOutputManager */}
                             <button
-                              onClick={() => openInvoiceOutputManagerModal(inv, 'INVOICE')}
+                              onClick={() => openPrintForInvoice(inv)}
                               style={{
                                 background: '#0284c7',
                                 color: '#fff',
                                 border: 'none',
                                 borderRadius: '6px',
-                                padding: '6px 12px',
+                                padding: '6px 14px',
                                 cursor: 'pointer',
                                 fontSize: '12px',
                                 fontWeight: 'bold'
@@ -782,7 +839,7 @@ export default function CustomerDetailClient({ customerId, lang = 'si', onClose 
                     <th style={{ padding: '10px 12px', textAlign: 'right' }}>ණය එකතු වීම් (+)</th>
                     <th style={{ padding: '10px 12px', textAlign: 'right' }}>ලැබුණු මුදල් (-)</th>
                     <th style={{ padding: '10px 12px', textAlign: 'right' }}>නව ශේෂය</th>
-                    <th style={{ padding: '10px 12px', textAlign: 'center' }}>Print</th>
+                    <th style={{ padding: '10px 12px', textAlign: 'center' }}>ක්‍රියාව</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -794,7 +851,7 @@ export default function CustomerDetailClient({ customerId, lang = 'si', onClose 
                     </tr>
                   ) : (
                     transactions.map((tx, idx) => {
-                      const dt = formatDateTimeParts(tx.date || tx.createdAt);
+                      const dt = formatDateTime(tx.date || tx.createdAt);
                       const isCredit = tx.type === 'CREDIT' || tx.credit;
                       const amt = Number(tx.amount || 0);
 
@@ -813,15 +870,15 @@ export default function CustomerDetailClient({ customerId, lang = 'si', onClose 
                             රු. {Number(tx.newBalance || 0).toLocaleString('en-US', { minimumFractionDigits: 2 })}
                           </td>
                           <td style={{ padding: '10px 12px', textAlign: 'center' }}>
-                            {/* ✅ Print Button -> InvoiceOutputManager */}
+                            {/* ✅ Print Button -> Open InvoiceOutputManager */}
                             <button
-                              onClick={() => openInvoiceOutputManagerModal(tx, isCredit ? 'PAYMENT' : 'LOAN')}
+                              onClick={() => isCredit ? openPrintForPaymentReceipt(tx) : openPrintForLoanReceipt(tx)}
                               style={{
                                 background: '#0284c7',
                                 color: '#fff',
                                 border: 'none',
                                 borderRadius: '6px',
-                                padding: '6px 12px',
+                                padding: '6px 14px',
                                 cursor: 'pointer',
                                 fontSize: '12px',
                                 fontWeight: 'bold'
@@ -855,7 +912,7 @@ export default function CustomerDetailClient({ customerId, lang = 'si', onClose 
                     <th style={{ padding: '10px 12px', textAlign: 'right' }}>ණය මුදල</th>
                     <th style={{ padding: '10px 12px', textAlign: 'right' }}>ඉතිරි ශේෂය</th>
                     <th style={{ padding: '10px 12px', textAlign: 'center' }}>තත්ත්වය</th>
-                    <th style={{ padding: '10px 12px', textAlign: 'center' }}>Print</th>
+                    <th style={{ padding: '10px 12px', textAlign: 'center' }}>ක්‍රියාව</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -867,7 +924,7 @@ export default function CustomerDetailClient({ customerId, lang = 'si', onClose 
                     </tr>
                   ) : (
                     loans.map((loan, idx) => {
-                      const dt = formatDateTimeParts(loan.date || loan.createdAt);
+                      const dt = formatDateTime(loan.date || loan.createdAt);
                       const loanAmt = Number(loan.amount || 0);
 
                       return (
@@ -887,15 +944,15 @@ export default function CustomerDetailClient({ customerId, lang = 'si', onClose 
                             </span>
                           </td>
                           <td style={{ padding: '10px 12px', textAlign: 'center' }}>
-                            {/* ✅ Print Button -> InvoiceOutputManager */}
+                            {/* ✅ Print Button -> Open InvoiceOutputManager */}
                             <button
-                              onClick={() => openInvoiceOutputManagerModal(loan, 'LOAN')}
+                              onClick={() => openPrintForLoanReceipt(loan)}
                               style={{
                                 background: '#0284c7',
                                 color: '#fff',
                                 border: 'none',
                                 borderRadius: '6px',
-                                padding: '6px 12px',
+                                padding: '6px 14px',
                                 cursor: 'pointer',
                                 fontSize: '12px',
                                 fontWeight: 'bold'
@@ -1106,81 +1163,14 @@ export default function CustomerDetailClient({ customerId, lang = 'si', onClose 
       )}
 
       {/* ======================================================== */}
-      {/* 3. INVOICE OUTPUT MANAGER FULL POPUP MODAL               */}
+      {/* 3. DIRECT INVOICE OUTPUT MANAGER (ZERO WRAPPER CLASH)    */}
       {/* ======================================================== */}
-      {selectedPrintRecord && (
-        <div 
-          style={{
-            position: 'fixed',
-            inset: 0,
-            background: 'rgba(15, 23, 42, 0.7)',
-            backdropFilter: 'blur(4px)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            zIndex: 999999,
-            padding: '20px'
-          }}
-        >
-          <div 
-            style={{
-              background: '#ffffff',
-              borderRadius: '12px',
-              width: '100%',
-              maxWidth: '920px',
-              maxHeight: '94vh',
-              display: 'flex',
-              flexDirection: 'column',
-              boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.25)',
-              overflow: 'hidden'
-            }}
-          >
-            {/* Modal Header */}
-            <div 
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                padding: '12px 20px',
-                background: '#0f172a',
-                color: '#fff'
-              }}
-            >
-              <div style={{ fontWeight: 'bold', fontSize: '15px', display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <span>🖨️ මුද්‍රණ කළමනාකරු (InvoiceOutputManager)</span>
-                <span style={{ fontSize: '12px', background: '#0284c7', padding: '2px 8px', borderRadius: '4px' }}>
-                  #{selectedPrintRecord.invoiceNo || selectedPrintRecord.invoiceNumber || selectedPrintRecord.id}
-                </span>
-              </div>
-              <button
-                onClick={() => setSelectedPrintRecord(null)}
-                style={{
-                  background: 'none',
-                  border: 'none',
-                  color: '#fff',
-                  fontSize: '20px',
-                  cursor: 'pointer',
-                  padding: '4px 8px'
-                }}
-              >
-                ✕
-              </button>
-            </div>
-
-            {/* Modal Body: Rendering InvoiceOutputManager Component */}
-            <div style={{ flex: 1, overflowY: 'auto', padding: '15px' }}>
-              <InvoiceOutputManager
-                isOpen={Boolean(selectedPrintRecord)}
-                invoiceData={selectedPrintRecord}
-                saleData={selectedPrintRecord}
-                data={selectedPrintRecord}
-                sale={selectedPrintRecord}
-                customer={customer}
-                onClose={() => setSelectedPrintRecord(null)}
-              />
-            </div>
-          </div>
-        </div>
+      {selectedPrintInvoice && (
+        <InvoiceOutputManager
+          invoice={selectedPrintInvoice}
+          onClose={() => setSelectedPrintInvoice(null)}
+          initialMode="print"
+        />
       )}
 
     </div>
