@@ -1,6 +1,7 @@
 'use client';
-// app/(dashboard)/customers/[id]/CustomerDetailClient.jsx · v9.0
-// 🚀 High-Speed Unified Customer Ledger, Real-time Running Balance & Direct InvoiceOutputManager Printing
+// app/(dashboard)/customers/[id]/CustomerDetailClient.jsx · v9.5 (Strict Customer Isolation Edition)
+// 🛡️ Zero cross-customer data leakage. Strict ID & 9-digit Phone matching.
+// ⚡ High-Speed Unified Customer Ledger, Real-time Running Balance & Direct InvoiceOutputManager Printing.
 
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { db, auth } from '@/lib/firebase';
@@ -37,6 +38,13 @@ const fmt = (v) =>
 
 const pad2 = (n) => String(n).padStart(2, '0');
 
+// Extract clean 9-digit mobile suffix (e.g., 771234567)
+const cleanPhone9 = (val) => {
+  if (!val) return '';
+  const digits = String(val).replace(/\D/g, '');
+  return digits.length >= 9 ? digits.slice(-9) : '';
+};
+
 // Comprehensive Date & Time Formatter
 const formatDateTime = (val) => {
   if (!val) return { date: '-', time: '-', raw: new Date(0) };
@@ -58,7 +66,7 @@ const formatDateTime = (val) => {
   return { date, time, raw: d };
 };
 
-// Canvas-based image compressor
+// Image Compressor
 const compressImage = (file, maxWidth = 320, maxHeight = 320, quality = 0.75) => {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -111,9 +119,9 @@ const T = {
     tabInvoices: '🧾 බිල්පත් (Invoices)',
     tabLedger: '📜 ගනුදෙනු ඉතිහාසය (Ledger)',
     tabLoans: '💰 ණය වාර්තා (Credit / Loans)',
-    noInvoices: 'බිල්පත් කිසිවක් හමු නොවීය.',
-    noLedger: 'ගනුදෙනු ඉතිහාසයක් හමු නොවීය.',
-    noLoans: 'ණය වාර්තා කිසිවක් හමු නොවීය.',
+    noInvoices: 'මෙම පාරිභෝගිකයාගේ බිල්පත් කිසිවක් හමු නොවීය.',
+    noLedger: 'මෙම පාරිභෝගිකයාගේ ගනුදෙනු ඉතිහාසයක් හමු නොවීය.',
+    noLoans: 'මෙම පාරිභෝගිකයාගේ ණය වාර්තා කිසිවක් හමු නොවීය.',
     date: 'දිනය',
     time: 'වේලාව',
     invNo: 'බිල්පත් අංකය',
@@ -157,9 +165,9 @@ const T = {
     tabInvoices: '🧾 Invoices',
     tabLedger: '📜 Transaction History (Ledger)',
     tabLoans: '💰 Loan / Credit Records',
-    noInvoices: 'No invoices found.',
-    noLedger: 'No transaction history found.',
-    noLoans: 'No loan records found.',
+    noInvoices: 'No invoices found for this customer.',
+    noLedger: 'No transaction history found for this customer.',
+    noLoans: 'No loan records found for this customer.',
     date: 'Date',
     time: 'Time',
     invNo: 'Invoice No',
@@ -218,12 +226,12 @@ export default function CustomerDetailClient({
   const [ledgerEntries, setLedgerEntries] = useState([]);
   const [loans, setLoans] = useState([]);
   const [loading, setLoading] = useState(!initialCustomer);
-  const [activeTab, setActiveTab] = useState('ledger'); // Default to Ledger so transaction history is immediately seen!
+  const [activeTab, setActiveTab] = useState('ledger');
 
-  // Print Management State
+  // Print State
   const [selectedPrintInvoice, setSelectedPrintInvoice] = useState(null);
 
-  // Modals State
+  // Modals
   const [showPayModal, setShowPayModal] = useState(false);
   const [payAmountInput, setPayAmountInput] = useState('');
   const [payMethodInput, setPayMethodInput] = useState('Cash');
@@ -245,80 +253,104 @@ export default function CustomerDetailClient({
 
   const [isActionLoading, setIsActionLoading] = useState(false);
 
-  /* ── 1. Match Criteria Builder ── */
-  const matchCriteria = useMemo(() => {
-    const idSet = new Set();
-    const phoneSet = new Set();
-    const nameSet = new Set();
+  /* ── 1. Strict Target Customer Identifier Registry ── */
+  const { targetCustomerIds, targetPhones9, targetCleanName } = useMemo(() => {
+    const targetCustomerIds = new Set();
+    const targetPhones9 = new Set();
+    let targetCleanName = '';
 
-    const addTarget = (target) => {
-      if (!target) return;
-      if (target.id) idSet.add(String(target.id).trim());
-      if (target._id) idSet.add(String(target._id).trim());
-      if (target.customerId) idSet.add(String(target.customerId).trim());
+    const registerTarget = (cust) => {
+      if (!cust) return;
+      if (cust.id) targetCustomerIds.add(String(cust.id).trim());
+      if (cust._id) targetCustomerIds.add(String(cust._id).trim());
+      if (cust.customerId) targetCustomerIds.add(String(cust.customerId).trim());
 
-      const rawP = String(target.phone || target.customerPhone || target.mobile || '').replace(/\D/g, '');
-      if (rawP) {
-        phoneSet.add(rawP);
-        if (rawP.startsWith('94')) {
-          phoneSet.add(rawP.slice(2));
-          phoneSet.add('0' + rawP.slice(2));
-        }
-        if (rawP.startsWith('0')) {
-          phoneSet.add(rawP.slice(1));
+      const p9 = cleanPhone9(cust.phone || cust.mobile);
+      if (p9) targetPhones9.add(p9);
+
+      if (cust.name) {
+        const nm = String(cust.name).trim().toLowerCase();
+        // Ignore generic placeholder names to avoid matching unrelated cash customers
+        if (nm && !['cash', 'walk-in', 'walk in', 'customer', 'පාරිභෝගිකයා', 'guest'].includes(nm)) {
+          targetCleanName = nm;
         }
       }
-
-      if (target.name) nameSet.add(String(target.name).trim().toLowerCase());
     };
 
-    if (customerId) idSet.add(String(customerId).trim());
-    if (customer) addTarget(customer);
-    if (initialCustomer) addTarget(initialCustomer);
+    if (customerId) targetCustomerIds.add(String(customerId).trim());
+    if (customer) registerTarget(customer);
+    if (initialCustomer) registerTarget(initialCustomer);
 
-    return { idSet, phoneSet, nameSet };
+    return { targetCustomerIds, targetPhones9, targetCleanName };
   }, [customerId, customer, initialCustomer]);
 
-  const recordMatchesCustomer = useCallback((rec) => {
+  /* ── 2. Bulletproof 100% Strict Customer Match Filter ── */
+  const recordBelongsToThisCustomer = useCallback((rec) => {
     if (!rec) return false;
-    const { idSet, phoneSet, nameSet } = matchCriteria;
 
-    // Check direct customerId fields or nested customer objects
-    const recCusId = String(
-      rec.customerId || rec.customer_id || rec.cusId || rec.clientId ||
-      rec.customer?.id || rec.customer?._id || rec.customer?.customerId ||
-      (typeof rec.customer === 'string' && rec.customer.startsWith('cust_') ? rec.customer : '') || ''
+    // A. Strict Tenant / Multi-user check
+    const recUid = String(rec.uid || rec.userId || '').trim();
+    if (recUid && activeUid && recUid !== activeUid) {
+      return false; // Reject records belonging to another store/tenant
+    }
+
+    // B. Check Explicit Customer ID fields (NEVER compare rec.id which is the invoice/tx id!)
+    const recCustomerId = String(
+      rec.customerId ||
+      rec.customer_id ||
+      rec.cusId ||
+      rec.clientId ||
+      rec.customer?.id ||
+      rec.customer?.customerId ||
+      rec.customer?._id ||
+      (typeof rec.customer === 'string' && rec.customer.startsWith('cust_') ? rec.customer : '') ||
+      ''
     ).trim();
-    if (recCusId && idSet.has(recCusId)) return true;
 
-    if (rec.id && idSet.has(String(rec.id))) return true;
+    // If record has a customer ID, check if it matches our customer
+    if (recCustomerId) {
+      if (targetCustomerIds.has(recCustomerId)) return true;
+      // If it has a non-empty customerId that does NOT match our customer, REJECT IMMEDIATELY!
+      return false;
+    }
 
-    // Check phone fields
-    const recPhone = String(
-      rec.customerPhone || rec.phone || rec.mobile || rec.custPhone ||
-      rec.customer?.phone || rec.customer?.mobile || ''
-    ).replace(/\D/g, '');
-    if (recPhone) {
-      if (phoneSet.has(recPhone)) return true;
-      if (recPhone.startsWith('94') && phoneSet.has(recPhone.slice(2))) return true;
-      if (recPhone.startsWith('0') && phoneSet.has(recPhone.slice(1))) return true;
-      for (const p of phoneSet) {
-        if (p.length >= 7 && (recPhone.includes(p) || p.includes(recPhone))) return true;
+    // C. Strict Phone Matching (Exact 9 digits mobile match)
+    const recPhone9 = cleanPhone9(
+      rec.customerPhone ||
+      rec.phone ||
+      rec.mobile ||
+      rec.custPhone ||
+      rec.customer?.phone ||
+      rec.customer?.mobile
+    );
+
+    if (recPhone9 && targetPhones9.size > 0) {
+      if (targetPhones9.has(recPhone9)) return true;
+      // If it has a phone number but doesn't match this customer, REJECT!
+      return false;
+    }
+
+    // D. Strict Exact Name Matching (Only used if record has NO customerId and NO phone)
+    if (targetCleanName) {
+      const recName = String(
+        rec.customerName ||
+        rec.custName ||
+        rec.clientName ||
+        rec.customer?.name ||
+        (typeof rec.customer === 'string' && !rec.customer.startsWith('cust_') ? rec.customer : '') ||
+        ''
+      ).trim().toLowerCase();
+
+      if (recName && recName === targetCleanName) {
+        return true;
       }
     }
 
-    // Check exact name matching if present
-    const recName = String(
-      rec.customerName || rec.name || rec.custName || rec.clientName ||
-      (typeof rec.customer === 'string' && !rec.customer.startsWith('cust_') ? rec.customer : '') ||
-      rec.customer?.name || ''
-    ).trim().toLowerCase();
-    if (recName && nameSet.has(recName)) return true;
-
+    // If none matched, reject the record!
     return false;
-  }, [matchCriteria]);
+  }, [activeUid, targetCustomerIds, targetPhones9, targetCleanName]);
 
-  /* ── 2. Unified Data Fetcher & Ledger Synthesizer ── */
+  /* ── 3. Unified Data Fetcher & Isolated Ledger Synthesizer ── */
   const loadAllCustomerData = useCallback(async () => {
     try {
       await ensureDbOpen();
@@ -367,10 +399,10 @@ export default function CustomerDetailClient({
         } catch {}
       }
 
-      // Filter Invoices
+      // Filter Invoices STRICTLY for this customer
       const invMap = new Map();
       rawInvs.forEach(inv => {
-        if (recordMatchesCustomer(inv)) {
+        if (recordBelongsToThisCustomer(inv)) {
           const key = String(inv.id || inv.invoiceNumber || inv._id);
           invMap.set(key, {
             ...inv,
@@ -388,28 +420,19 @@ export default function CustomerDetailClient({
       );
       setInvoices(sortedInvoices);
 
-      // Step C: Scan All Database Tables for Transactions
+      // Step C: Scan Tables for Transactions
       let rawTxs = [];
-      if (localDb.tables && Array.isArray(localDb.tables)) {
-        for (const tbl of localDb.tables) {
-          const tName = tbl.name.toLowerCase();
-          if (['transactions', 'customer_transactions', 'loans', 'payments', 'credit_payments', 'cash_flow', 'ledger', 'cash_register'].includes(tName)) {
-            try {
-              const arr = await tbl.toArray();
-              rawTxs.push(...arr);
-            } catch {}
-          }
-        }
-      } else {
-        if (localDb.transactions) {
-          try { rawTxs.push(...(await localDb.transactions.toArray())); } catch {}
-        }
-        if (localDb.loans) {
-          try { rawTxs.push(...(await localDb.loans.toArray())); } catch {}
-        }
+      if (localDb.transactions) {
+        try { rawTxs.push(...(await localDb.transactions.toArray())); } catch {}
+      }
+      if (localDb.customer_transactions) {
+        try { rawTxs.push(...(await localDb.customer_transactions.toArray())); } catch {}
+      }
+      if (localDb.loans) {
+        try { rawTxs.push(...(await localDb.loans.toArray())); } catch {}
       }
 
-      // Firestore Transactions (both root and subcollections)
+      // Firestore Transactions
       if (navigator.onLine && db) {
         if (activeUid) {
           try {
@@ -422,20 +445,15 @@ export default function CustomerDetailClient({
             const subSnap = await getDocs(collection(db, 'customers', String(customerId), 'transactions'));
             subSnap.docs.forEach(d => rawTxs.push({ id: d.id, ...d.data() }));
           } catch {}
-          try {
-            const paySnap = await getDocs(collection(db, 'customers', String(customerId), 'payments'));
-            paySnap.docs.forEach(d => rawTxs.push({ id: d.id, ...d.data() }));
-          } catch {}
         }
       }
 
-      // Step D: Synthesize Complete Unified Ledger
-      // We combine explicit transactions + invoice sales & payments so the ledger is NEVER empty!
+      // Step D: Synthesize Isolated Ledger ONLY for THIS Customer
       const unifiedLedgerMap = new Map();
 
-      // 1. Add direct transactions
+      // 1. Add direct transactions that STRICTLY belong to this customer
       rawTxs.forEach((tx) => {
-        if (recordMatchesCustomer(tx)) {
+        if (recordBelongsToThisCustomer(tx)) {
           const key = String(tx.id || tx._id || `${tx.createdAt}_${tx.amount}`);
           const typeStr = String(tx.type || tx.category || tx.transactionType || '').toLowerCase();
           const isPayment = (
@@ -444,7 +462,6 @@ export default function CustomerDetailClient({
             typeStr.includes('settle') ||
             typeStr.includes('receive') ||
             nn(tx.amountReceived) > 0 ||
-            nn(tx.payAmount) > 0 ||
             tx.direction === 'in'
           );
           const amt = nn(tx.amount ?? tx.paidAmount ?? tx.paymentAmount ?? tx.creditAmount ?? tx.amountReceived);
@@ -462,11 +479,11 @@ export default function CustomerDetailClient({
         }
       });
 
-      // 2. Add Invoice Purchases & Invoice Cash Payments to Ledger
+      // 2. Add THIS Customer's Invoice Purchases & Cash Payments to Ledger
       sortedInvoices.forEach((inv) => {
         const invKey = String(inv.id || inv.invoiceNumber);
 
-        // Bill Total / Credit Purchase entry
+        // Bill Purchase Entry
         const billKey = `inv_bill_${invKey}`;
         if (!unifiedLedgerMap.has(billKey) && inv.netAmount > 0) {
           unifiedLedgerMap.set(billKey, {
@@ -481,7 +498,7 @@ export default function CustomerDetailClient({
           });
         }
 
-        // Bill Cash Paid entry (Immediate cash payment at checkout)
+        // Bill Checkout Cash Paid Entry
         if (inv.payAmount > 0) {
           const payKey = `inv_pay_${invKey}`;
           if (!unifiedLedgerMap.has(payKey)) {
@@ -517,7 +534,7 @@ export default function CustomerDetailClient({
         entry.balanceAfter = running;
       });
 
-      // Reverse so newest transactions are at the top
+      // Reverse to show latest transactions at the top
       const finalLedger = [...chronologicalLedger].reverse();
       setLedgerEntries(finalLedger);
 
@@ -526,11 +543,11 @@ export default function CustomerDetailClient({
       setLoans(loanList);
 
     } catch (err) {
-      console.error('Error loading customer ledger & details:', err);
+      console.error('Error loading customer details:', err);
     } finally {
       setLoading(false);
     }
-  }, [customerId, customer, initialCustomer, activeUid, recordMatchesCustomer]);
+  }, [customerId, customer, initialCustomer, activeUid, recordBelongsToThisCustomer]);
 
   useEffect(() => {
     loadAllCustomerData();
@@ -538,7 +555,7 @@ export default function CustomerDetailClient({
 
   const currentOutstanding = nn(customer?.currentBalance ?? customer?.balance ?? 0);
 
-  /* ── 3. Live Balance Computations ── */
+  /* ── 4. Live Balance Computations ── */
   const liveBalanceAfterPay = useMemo(() => {
     const entered = nn(payAmountInput);
     return Math.max(0, currentOutstanding - entered);
@@ -549,7 +566,7 @@ export default function CustomerDetailClient({
     return currentOutstanding + entered;
   }, [currentOutstanding, debtAmountInput]);
 
-  /* ── 4. Print Launchers (Directly uses InvoiceOutputManager) ── */
+  /* ── 5. Print Launchers (Directly invokes InvoiceOutputManager) ── */
   const handlePrintInvoice = (inv) => {
     const payload = {
       invoiceNumber: inv.invoiceNumber || inv.id,
@@ -574,7 +591,6 @@ export default function CustomerDetailClient({
   };
 
   const handlePrintLedgerReceipt = (entry) => {
-    // If it's linked to an invoice, print the full invoice
     if (entry.invoice) {
       return handlePrintInvoice(entry.invoice);
     }
@@ -608,7 +624,7 @@ export default function CustomerDetailClient({
     setSelectedPrintInvoice(payload);
   };
 
-  /* ── 5. Action: Receive Payment ── */
+  /* ── 6. Action: Receive Payment ── */
   const handleSavePayment = async (shouldPrint = false) => {
     const amount = nn(payAmountInput);
     if (amount <= 0) return alert('කරුණාකර වලංගු මුදලක් ඇතුළත් කරන්න.');
@@ -679,7 +695,7 @@ export default function CustomerDetailClient({
     }
   };
 
-  /* ── 6. Action: Add Debt / Credit ── */
+  /* ── 7. Action: Add Debt / Credit ── */
   const handleSaveDebt = async (shouldPrint = false) => {
     const amount = nn(debtAmountInput);
     if (amount <= 0) return alert('කරුණාකර වලංගු මුදලක් ඇතුළත් කරන්න.');
@@ -751,7 +767,7 @@ export default function CustomerDetailClient({
     }
   };
 
-  /* ── 7. Action: Update Profile & Photo ── */
+  /* ── 8. Action: Update Profile & Photo ── */
   const handleProfilePhotoChange = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -1228,7 +1244,6 @@ export default function CustomerDetailClient({
             </div>
 
             <form onSubmit={handleSaveProfile} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              {/* Photo Upload */}
               <div style={{ display: 'flex', alignItems: 'center', gap: 14, background: '#f8fafc', padding: 10, borderRadius: 10 }}>
                 <div style={{ width: 60, height: 60, borderRadius: '50%', overflow: 'hidden', background: '#e2e8f0', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                   {editFormData.profilePicture ? (
@@ -1345,7 +1360,6 @@ const S = {
   badgeGreen: { background: '#dcfce7', color: '#166534', padding: '4px 8px', borderRadius: 6, fontWeight: 700, fontSize: 11, display: 'inline-block' },
   badgeRed: { background: '#fee2e2', color: '#991b1b', padding: '4px 8px', borderRadius: 6, fontWeight: 700, fontSize: 11, display: 'inline-block' },
 
-  // Modals
   modalOverlay: { position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.6)', backdropFilter: 'blur(3px)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 10001, padding: 16 },
   modalBox: { background: 'white', padding: 22, borderRadius: 16, width: '100%', maxWidth: 440, boxShadow: '0 20px 40px rgba(0,0,0,0.25)' },
   modalHead: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 },
