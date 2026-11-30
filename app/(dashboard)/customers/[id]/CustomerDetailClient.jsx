@@ -36,11 +36,32 @@ import {
   Camera,
   Receipt,
   TrendingDown,
-  CloudDownload,
   HardDrive,
   Database
 } from 'lucide-react';
 import InvoiceOutputManager from '@/components/InvoiceOutputManager';
+
+// 100% Reliable Custom SVG Cloud Download Icon (Prevents lucide version export errors)
+const CloudDownloadIcon = ({ className = "w-4 h-4" }) => (
+  <svg
+    className={className}
+    fill="none"
+    viewBox="0 0 24 24"
+    stroke="currentColor"
+    strokeWidth={2}
+  >
+    <path
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"
+    />
+    <path
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      d="M20 16.58A5 5 0 0018 7h-1.26A8 8 0 104 15.25"
+    />
+  </svg>
+);
 
 // Multi-tenant safe UID extractor
 const getCleanUid = (user) => {
@@ -66,20 +87,28 @@ const formatLKR = (amount) => {
   })}`;
 };
 
-// Convert Firestore Timestamps and complex dates to clean local serializable objects
+// Convert Firestore Timestamp objects to string/number for IndexedDB
 const sanitizeForLocalDb = (data) => {
   if (!data || typeof data !== 'object') return data;
-  const clean = { ...data };
+  const clean = Array.isArray(data) ? [] : {};
 
-  // Convert Firestore Timestamp objects to string/number
-  for (const key of Object.keys(clean)) {
-    const val = clean[key];
+  for (const [key, val] of Object.entries(data)) {
+    if (val === undefined || typeof val === 'function' || typeof val === 'symbol') continue;
+
     if (val && typeof val === 'object') {
       if (typeof val.toDate === 'function') {
         clean[key] = val.toDate().toISOString();
       } else if (val.seconds !== undefined) {
         clean[key] = new Date(val.seconds * 1000).toISOString();
+      } else if (val._seconds !== undefined) {
+        clean[key] = new Date(val._seconds * 1000).toISOString();
+      } else if (val instanceof Date) {
+        clean[key] = val.toISOString();
+      } else {
+        clean[key] = sanitizeForLocalDb(val);
       }
+    } else {
+      clean[key] = val;
     }
   }
   return clean;
@@ -175,11 +204,7 @@ export default function CustomerDetailClient({ customerId: propId, initialCustom
   // Request Persistent Local Storage on PC Hard Drive
   useEffect(() => {
     if (typeof window !== 'undefined' && navigator.storage && navigator.storage.persist) {
-      navigator.storage.persist().then((isPersisted) => {
-        if (isPersisted) {
-          console.log('✅ Local IndexedDB storage is persistently saved to PC Hard Disk.');
-        }
-      }).catch(err => console.warn('Storage persist check:', err));
+      navigator.storage.persist().catch(() => {});
     }
   }, []);
 
@@ -234,7 +259,7 @@ export default function CustomerDetailClient({ customerId: propId, initialCustom
       let downloadedCount = 0;
       const downloadedMap = new Map();
 
-      // 1. Download Customer Profile Document from Firestore
+      // 1. Download Customer Document from Firestore
       if (db) {
         try {
           const custDocRef = doc(db, 'customers', activeCusId);
@@ -243,11 +268,9 @@ export default function CustomerDetailClient({ customerId: propId, initialCustom
             const cloudCustData = { id: custSnap.id, ...custSnap.data() };
             const sanitizedCust = sanitizeForLocalDb(cloudCustData);
             
-            // Save Customer to PC Hard Disk (Dexie)
             await safeDexiePut('customers', sanitizedCust);
             setCustomer(sanitizedCust);
 
-            // Extract embedded ledger
             if (Array.isArray(sanitizedCust.ledger)) {
               sanitizedCust.ledger.forEach(item => {
                 if (item && item.id) {
@@ -257,12 +280,10 @@ export default function CustomerDetailClient({ customerId: propId, initialCustom
               });
             }
           }
-        } catch (e) {
-          console.warn('Firestore customer fetch warning:', e);
-        }
+        } catch (e) {}
 
-        // 2. Query Collections in Firestore for this Customer
-        const collectionsToScan = ['customer_transactions', 'transactions', 'loans', 'customer_ledger'];
+        // 2. Query Collections in Firestore
+        const collectionsToScan = ['customer_transactions', 'transactions', 'customerTransactions', 'loans', 'customer_ledger'];
         
         for (const colName of collectionsToScan) {
           for (const cId of Array.from(targetIds)) {
@@ -274,17 +295,15 @@ export default function CustomerDetailClient({ customerId: propId, initialCustom
                 const rawData = docSnap.data();
                 const sanitized = sanitizeForLocalDb({ ...rawData, id: String(rawData.id || docSnap.id) });
                 
-                // Write to Local PC Hard Disk (Dexie Tables)
                 await safeDexiePut(colName, sanitized);
                 await safeDexiePut('customer_transactions', sanitized);
+                await safeDexiePut('customerTransactions', sanitized);
                 await safeDexiePut('transactions', sanitized);
 
                 downloadedMap.set(String(sanitized.id), sanitized);
                 downloadedCount++;
               }
-            } catch (err) {
-              // Ignore individual collection index errors
-            }
+            } catch (err) {}
           }
         }
 
@@ -299,6 +318,7 @@ export default function CustomerDetailClient({ customerId: propId, initialCustom
               const sanitized = sanitizeForLocalDb({ ...rawData, id: String(rawData.id || docSnap.id) });
               
               await safeDexiePut('customer_transactions', sanitized);
+              await safeDexiePut('customerTransactions', sanitized);
               await safeDexiePut('transactions', sanitized);
 
               downloadedMap.set(String(sanitized.id), sanitized);
@@ -308,9 +328,9 @@ export default function CustomerDetailClient({ customerId: propId, initialCustom
         }
       }
 
-      // 4. Also scan Local PC (Dexie) to merge any offline data
+      // 4. Scan Local Dexie tables
       if (localDb) {
-        const dexieTables = ['customer_transactions', 'transactions', 'loans'];
+        const dexieTables = ['customer_transactions', 'customerTransactions', 'transactions', 'loans'];
         for (const tbl of dexieTables) {
           if (localDb[tbl]) {
             try {
@@ -329,7 +349,7 @@ export default function CustomerDetailClient({ customerId: propId, initialCustom
         }
       }
 
-      // 5. Update local customer embedded ledger with all combined data
+      // 5. Update embedded ledger on customer
       const allDownloadedArray = Array.from(downloadedMap.values());
       if (customer && allDownloadedArray.length > 0) {
         const mergedCust = {
@@ -396,14 +416,14 @@ export default function CustomerDetailClient({ customerId: propId, initialCustom
       }
 
       if (showFeedback) {
-        setSyncStatusMsg(`✅ සාර්ථකයි: Records ${normalized.length} ක් PC Hard Disk එකට බාගත කර සුරකින ලදී!`);
+        setSyncStatusMsg(`✅ සාර්ථකයි: Records ${normalized.length} ක් PC Hard Disk එකට බාගත විය!`);
         setTimeout(() => setSyncStatusMsg(''), 4000);
       }
 
     } catch (err) {
       console.error('Cloud Download to PC Error:', err);
       if (showFeedback) {
-        setSyncStatusMsg('⚠️ Download කිරීමේදී ගැටලුවක්: ' + err.message);
+        setSyncStatusMsg('⚠️ Download දෝෂයක්: ' + err.message);
         setTimeout(() => setSyncStatusMsg(''), 5000);
       }
     } finally {
@@ -412,7 +432,6 @@ export default function CustomerDetailClient({ customerId: propId, initialCustom
     }
   }, [targetId, propId, customer, safeDexiePut]);
 
-  // Initial Load: Auto download and render
   useEffect(() => {
     downloadFromCloudToHardDisk(false);
   }, [targetId]);
@@ -512,6 +531,7 @@ export default function CustomerDetailClient({ customerId: propId, initialCustom
 
       // 1. Direct Save to PC Hard Disk (Dexie Tables)
       await safeDexiePut('customer_transactions', newTxnRecord);
+      await safeDexiePut('customerTransactions', newTxnRecord);
       await safeDexiePut('transactions', newTxnRecord);
 
       // 2. Update Customer Record on PC Hard Disk
@@ -548,9 +568,7 @@ export default function CustomerDetailClient({ customerId: propId, initialCustom
 
             await setDoc(doc(db, 'customers', activeCusId, 'transactions', txnId), firestorePayload);
           }
-        } catch (fErr) {
-          console.warn('Firestore cloud background upload warning:', fErr);
-        }
+        } catch (fErr) {}
       }
 
       // 4. Update UI State Instantly
@@ -751,14 +769,14 @@ export default function CustomerDetailClient({ customerId: propId, initialCustom
 
           {/* Action Buttons & Cloud-To-PC Download */}
           <div className="flex flex-wrap items-center gap-3 w-full md:w-auto">
-            {/* Dedicated Cloud to Hard Drive Download Button */}
+            {/* Custom SVG Cloud-To-PC Download Button */}
             <button
               onClick={() => downloadFromCloudToHardDisk(true)}
               disabled={syncingCloud}
               className="px-3.5 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl font-medium text-xs md:text-sm flex items-center justify-center gap-2 shadow-lg shadow-indigo-600/20 transition active:scale-95 disabled:opacity-50"
               title="Download Cloud Data to PC Hard Disk"
             >
-              <CloudDownload className={`w-4 h-4 ${syncingCloud ? 'animate-bounce' : ''}`} />
+              <CloudDownloadIcon className={`w-4 h-4 ${syncingCloud ? 'animate-bounce' : ''}`} />
               <span>{syncingCloud ? 'බාගත වෙමින්...' : '☁️ Cloud වෙතින් PC එකට Download'}</span>
             </button>
 
@@ -923,7 +941,7 @@ export default function CustomerDetailClient({ customerId: propId, initialCustom
                 onClick={() => downloadFromCloudToHardDisk(true)}
                 className="mt-2 px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white text-xs rounded-xl flex items-center gap-2"
               >
-                <CloudDownload className="w-4 h-4" />
+                <CloudDownloadIcon className="w-4 h-4" />
                 <span>Cloud එකෙන් Records Download කරන්න</span>
               </button>
             </div>
