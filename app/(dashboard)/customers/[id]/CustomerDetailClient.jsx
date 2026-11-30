@@ -1,1170 +1,739 @@
 'use client';
+// app/(dashboard)/customers/[id]/CustomerDetailClient.jsx · v8.5
+// 🚀 High-Speed Customer Ledger, Multi-Match Invoices & Direct InvoiceOutputManager Printing
 
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import { db, auth } from '@/lib/firebase';
+import {
+  collection,
+  doc,
+  getDocs,
+  getDoc,
+  setDoc,
+  updateDoc,
+  query,
+  where,
+  serverTimestamp,
+} from 'firebase/firestore';
+import { onAuthStateChanged } from 'firebase/auth';
 import { useUserAuth } from '@/context/UserContext';
 import localDb, { ensureDbOpen } from '@/lib/localDb';
-import { db, auth } from '@/lib/firebase';
-import { 
-  collection, 
-  query, 
-  where, 
-  getDocs, 
-  doc, 
-  updateDoc, 
-  addDoc, 
-  serverTimestamp 
-} from 'firebase/firestore';
-
-// ✅ InvoiceOutputManager Component එක Import කිරීම
+import { normalizeDate } from '@/lib/utils';
 import InvoiceOutputManager from '@/components/InvoiceOutputManager';
 
-export default function CustomerDetailClient({ 
-  customerId, 
-  initialCustomer = null, 
-  lang = 'si', 
-  onClose 
+/* ════════════════════════════════════════
+   HELPERS & FORMATTERS
+════════════════════════════════════════ */
+const nn = (v) => {
+  const n = parseFloat(String(v ?? 0).replace(/,/g, ''));
+  return isNaN(n) ? 0 : n;
+};
+
+const fmt = (v) =>
+  nn(v).toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+
+const pad2 = (n) => String(n).padStart(2, '0');
+
+// Comprehensive Date & Time Formatter
+const formatDateTime = (val) => {
+  if (!val) return { date: '-', time: '-' };
+  let d = null;
+  if (val?.toDate && typeof val.toDate === 'function') d = val.toDate();
+  else if (val?.seconds) d = new Date(val.seconds * 1000);
+  else if (typeof val === 'string' || typeof val === 'number') d = new Date(val);
+  else if (val instanceof Date) d = val;
+
+  if (!d || isNaN(d.getTime())) return { date: String(val || '-'), time: '' };
+
+  const date = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  let hours = d.getHours();
+  const minutes = pad2(d.getMinutes());
+  const seconds = pad2(d.getSeconds());
+  const ampm = hours >= 12 ? 'PM' : 'AM';
+  hours = hours % 12 || 12;
+  const time = `${pad2(hours)}:${minutes}:${seconds} ${ampm}`;
+  return { date, time, raw: d };
+};
+
+// Canvas-based image compressor
+const compressImage = (file, maxWidth = 320, maxHeight = 320, quality = 0.75) => {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      const img = new Image();
+      img.onload = () => {
+        let width = img.width;
+        let height = img.height;
+        if (width > height) {
+          if (width > maxWidth) {
+            height = Math.round((height * maxWidth) / width);
+            width = maxWidth;
+          }
+        } else {
+          if (height > maxHeight) {
+            width = Math.round((width * maxHeight) / height);
+            height = maxHeight;
+          }
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, width, height);
+        resolve(canvas.toDataURL('image/jpeg', quality));
+      };
+      img.onerror = reject;
+      img.src = e.target.result;
+    };
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+};
+
+/* ════════════════════════════════════════
+   TRANSLATIONS
+════════════════════════════════════════ */
+const T = {
+  si: {
+    back: '← ආපසු',
+    loading: 'දත්ත පූරණය වෙමින්...',
+    customerDetails: 'පාරිභෝගික විස්තර',
+    phone: 'දුරකථන',
+    address: 'ලිපිනය',
+    nic: 'ජා.හැ. අංකය',
+    email: 'ඊමේල්',
+    balance: 'වත්මන් ණය ශේෂය',
+    receivePayment: '💵 මුදල් ලබාගැනීම',
+    addDebt: '➕ ණය එකතු කිරීම',
+    editDetails: '✏️ තොරතුරු සංස්කරණය',
+    tabInvoices: '🧾 බිල්පත් (Invoices)',
+    tabLedger: '📜 ගනුදෙනු ඉතිහාසය (Ledger)',
+    tabLoans: '💰 ණය වාර්තා (Credit / Loans)',
+    noInvoices: 'බිල්පත් කිසිවක් හමු නොවීය.',
+    noLedger: 'ගනුදෙනු ඉතිහාසයක් හමු නොවීය.',
+    noLoans: 'ණය වාර්තා කිසිවක් හමු නොවීය.',
+    date: 'දිනය',
+    time: 'වේලාව',
+    invNo: 'බිල්පත් අංකය',
+    amount: 'මුදල',
+    paid: 'ගෙවූ මුදල',
+    creditDue: 'හිඟ මුදල',
+    status: 'තත්ත්වය',
+    action: 'ක්‍රියා',
+    print: '🖨️ Print',
+    printReceipt: '🖨️ රිසිට්පත Print',
+    type: 'වර්ගය',
+    desc: 'විස්තරය',
+    balAfter: 'නව ශේෂය',
+    paymentIn: 'මුදල් ලැබීම (IN)',
+    debtOut: 'ණය එකතු කිරීම (OUT)',
+    payModalTitle: 'මුදල් ලබාගැනීම (Receive Payment)',
+    debtModalTitle: 'නව ණය ඇතුළත් කිරීම (Add Credit Entry)',
+    amountLabel: 'ලැබුණු මුදල (Rs.)',
+    debtAmountLabel: 'ණය මුදල (Rs.)',
+    payMethod: 'ගෙවීම් ක්‍රමය',
+    note: 'සටහන (Optional)',
+    saveAndPrint: '💾 සුරකින්න & 🖨️ Print',
+    saveOnly: 'සුරකින්න',
+    cancel: 'අවලංගු කරන්න',
+    saving: 'සුරකිමින්...',
+    uploadPhoto: 'ඡායාරූපයක් එක් කරන්න',
+    removePhoto: 'ඉවත් කරන්න',
+    settled: 'පියවා ඇත',
+  },
+  en: {
+    back: '← Back',
+    loading: 'Loading data...',
+    customerDetails: 'Customer Details',
+    phone: 'Phone',
+    address: 'Address',
+    nic: 'NIC',
+    email: 'Email',
+    balance: 'Current Outstanding Balance',
+    receivePayment: '💵 Receive Payment',
+    addDebt: '➕ Add Debt',
+    editDetails: '✏️ Edit Profile',
+    tabInvoices: '🧾 Invoices',
+    tabLedger: '📜 Transaction History (Ledger)',
+    tabLoans: '💰 Loan / Credit Records',
+    noInvoices: 'No invoices found.',
+    noLedger: 'No transaction history found.',
+    noLoans: 'No loan records found.',
+    date: 'Date',
+    time: 'Time',
+    invNo: 'Invoice No',
+    amount: 'Amount',
+    paid: 'Paid',
+    creditDue: 'Credit Due',
+    status: 'Status',
+    action: 'Action',
+    print: '🖨️ Print',
+    printReceipt: '🖨️ Print Slip',
+    type: 'Type',
+    desc: 'Description',
+    balAfter: 'Balance After',
+    paymentIn: 'Payment Received (IN)',
+    debtOut: 'Debt Added (OUT)',
+    payModalTitle: 'Receive Customer Payment',
+    debtModalTitle: 'Add Customer Debt Entry',
+    amountLabel: 'Received Amount (Rs.)',
+    debtAmountLabel: 'Debt Amount (Rs.)',
+    payMethod: 'Payment Method',
+    note: 'Note (Optional)',
+    saveAndPrint: '💾 Save & 🖨️ Print',
+    saveOnly: 'Save Only',
+    cancel: 'Cancel',
+    saving: 'Saving...',
+    uploadPhoto: 'Upload Photo',
+    removePhoto: 'Remove',
+    settled: 'Settled',
+  }
+};
+
+/* ════════════════════════════════════════
+   MAIN CLIENT COMPONENT
+════════════════════════════════════════ */
+export default function CustomerDetailClient({
+  customerId,
+  initialCustomer = null,
+  lang = 'si',
+  onClose,
+  onUpdate
 }) {
-  const { user } = useUserAuth();
-  const cleanUid = user?.uid || auth?.currentUser?.uid || '';
+  const t = T[lang] || T.si;
+  const { user: contextUser } = useUserAuth();
 
-  // Core Data States (initialCustomer ඇත්නම් 0.00s වලින් සෘජුවම පූරණය වේ)
-  const [customer, setCustomer] = useState(initialCustomer);
-  const [loading, setLoading] = useState(!initialCustomer);
-  const [activeTab, setActiveTab] = useState('invoices'); // 'invoices' | 'ledger' | 'loans' | 'overview'
+  const [fbUser, setFbUser] = useState(auth?.currentUser || null);
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (u) => setFbUser(u));
+    return () => unsub();
+  }, []);
+  const activeUser = fbUser || contextUser || auth?.currentUser || null;
+  const activeUid = String(activeUser?.uid || activeUser?.id || '').trim();
 
-  // Records Lists
+  // Primary States
+  const [customer, setCustomer] = useState(initialCustomer || null);
   const [invoices, setInvoices] = useState([]);
   const [transactions, setTransactions] = useState([]);
   const [loans, setLoans] = useState([]);
+  const [loading, setLoading] = useState(!initialCustomer);
+  const [activeTab, setActiveTab] = useState('invoices'); // 'invoices' | 'ledger' | 'loans'
 
-  // ✅ InvoiceOutputManager සඳහා තෝරාගත් Record එක
+  // Print Management State
   const [selectedPrintInvoice, setSelectedPrintInvoice] = useState(null);
 
-  // Quick Action Modals
-  const [paymentModalOpen, setPaymentModalOpen] = useState(false);
-  const [loanModalOpen, setLoanModalOpen] = useState(false);
+  // Modals State
+  const [showPayModal, setShowPayModal] = useState(false);
+  const [payAmountInput, setPayAmountInput] = useState('');
+  const [payMethodInput, setPayMethodInput] = useState('Cash');
+  const [payNoteInput, setPayNoteInput] = useState('');
 
-  // Form Inputs for Live Calculation
-  const [payAmount, setPayAmount] = useState('');
-  const [payNote, setPayNote] = useState('');
-  const [loanAmount, setLoanAmount] = useState('');
-  const [loanNote, setLoanNote] = useState('');
+  const [showDebtModal, setShowDebtModal] = useState(false);
+  const [debtAmountInput, setDebtAmountInput] = useState('');
+  const [debtNoteInput, setDebtNoteInput] = useState('');
 
-  // Photo Upload Ref
-  const fileInputRef = useRef(null);
-  const [photoUploading, setPhotoUploading] = useState(false);
+  const [showEditModal, setShowEditModal] = useState(false);
+  const [editFormData, setEditFormData] = useState({
+    name: '',
+    phone: '',
+    address: '',
+    email: '',
+    nic: '',
+    profilePicture: ''
+  });
 
-  // -------------------------------------------------------------
-  // 1. Resilient Customer & Record Discovery
-  // -------------------------------------------------------------
-  const loadCustomerData = async () => {
-    let targetId = typeof customerId === 'object' ? (customerId?.id || customerId?.customerId) : customerId;
-    if (!targetId && typeof window !== 'undefined') {
-      const parts = window.location.pathname.split('/').filter(Boolean);
-      targetId = parts[parts.length - 1];
+  const [isActionLoading, setIsActionLoading] = useState(false);
+
+  /* ── 1. Match Keys Builder (IDs, Phones, Names) ── */
+  const matchCriteria = useMemo(() => {
+    const idSet = new Set();
+    const phoneSet = new Set();
+    const nameSet = new Set();
+
+    const addTarget = (target) => {
+      if (!target) return;
+      if (target.id) idSet.add(String(target.id).trim());
+      if (target._id) idSet.add(String(target._id).trim());
+      if (target.customerId) idSet.add(String(target.customerId).trim());
+
+      const rawP = String(target.phone || target.customerPhone || target.mobile || '').replace(/\D/g, '');
+      if (rawP) {
+        phoneSet.add(rawP);
+        if (rawP.startsWith('94')) phoneSet.add(rawP.slice(2));
+        if (rawP.startsWith('94')) phoneSet.add('0' + rawP.slice(2));
+        if (rawP.startsWith('0')) phoneSet.add(rawP.slice(1));
+      }
+
+      if (target.name) nameSet.add(String(target.name).trim().toLowerCase());
+    };
+
+    if (customerId) idSet.add(String(customerId).trim());
+    if (customer) addTarget(customer);
+    if (initialCustomer) addTarget(initialCustomer);
+
+    return { idSet, phoneSet, nameSet };
+  }, [customerId, customer, initialCustomer]);
+
+  const recordMatchesCustomer = useCallback((rec) => {
+    if (!rec) return false;
+    const { idSet, phoneSet, nameSet } = matchCriteria;
+
+    // Check customerId fields
+    const recCusId = String(rec.customerId || rec.customer_id || rec.cusId || rec.clientId || rec.id || '').trim();
+    if (recCusId && idSet.has(recCusId)) return true;
+
+    // Check phone fields
+    const recPhone = String(rec.customerPhone || rec.phone || rec.mobile || rec.custPhone || '').replace(/\D/g, '');
+    if (recPhone) {
+      if (phoneSet.has(recPhone)) return true;
+      if (recPhone.startsWith('94') && phoneSet.has(recPhone.slice(2))) return true;
+      if (recPhone.startsWith('0') && phoneSet.has(recPhone.slice(1))) return true;
     }
 
-    if (!targetId || targetId === 'undefined' || targetId === '[id]') {
-      if (!customer) setLoading(false);
-      return;
-    }
+    // Check exact name matching if present
+    const recName = String(rec.customerName || rec.customer || rec.name || '').trim().toLowerCase();
+    if (recName && nameSet.has(recName)) return true;
 
+    return false;
+  }, [matchCriteria]);
+
+  /* ── 2. Unified Data Fetcher ── */
+  const loadAllCustomerData = useCallback(async () => {
     try {
       await ensureDbOpen();
-      let foundCustomer = customer;
 
-      // 1.1 Dexie Customers Table Scan
-      if (!foundCustomer && localDb?.customers) {
-        const allCustomers = await localDb.customers.toArray();
-        foundCustomer = allCustomers.find(c => 
-          String(c.id) === String(targetId) ||
-          String(c.customerId) === String(targetId) ||
-          String(c._id) === String(targetId) ||
-          (c.phone && String(c.phone) === String(targetId))
-        );
+      // Step A: Load Customer Info if not available
+      let currentCust = customer || initialCustomer;
+      if (!currentCust && localDb.customers) {
+        const allCusts = await localDb.customers.toArray();
+        currentCust = allCusts.find(c => {
+          const cId = String(c.id || c._id || c.customerId || '');
+          return cId === String(customerId);
+        });
       }
 
-      // 1.2 Cloud Firestore Fallback
-      if (!foundCustomer && db && navigator.onLine) {
+      if (currentCust) {
+        setCustomer(currentCust);
+        setEditFormData({
+          name: currentCust.name || '',
+          phone: currentCust.phone || '',
+          address: currentCust.address || '',
+          email: currentCust.email || '',
+          nic: currentCust.nic || '',
+          profilePicture: currentCust.profilePicture || currentCust.photoUrl || ''
+        });
+      }
+
+      // Step B: Load Invoices from localDb (all possible tables)
+      let rawInvs = [];
+      if (localDb.invoices) {
+        const localInvs = await localDb.invoices.toArray();
+        rawInvs = rawInvs.concat(localInvs);
+      }
+      if (localDb.sales) {
+        const localSales = await localDb.sales.toArray();
+        rawInvs = rawInvs.concat(localSales);
+      }
+
+      // Cloud Fetch for Invoices
+      if (navigator.onLine && db && activeUid) {
         try {
-          const snap = await getDocs(query(collection(db, 'customers'), where('id', '==', targetId)));
-          if (!snap.empty) {
-            foundCustomer = { id: snap.docs[0].id, ...snap.docs[0].data() };
+          const invSnap = await getDocs(query(collection(db, 'invoices'), where('uid', '==', activeUid)));
+          const cloudInvs = invSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+          if (cloudInvs.length > 0) {
+            rawInvs = rawInvs.concat(cloudInvs);
+            if (localDb.invoices) await localDb.invoices.bulkPut(cloudInvs).catch(() => {});
           }
-        } catch (err) {
-          console.warn('Cloud customer lookup fallback notice:', err);
-        }
+        } catch {}
       }
 
-      if (foundCustomer) {
-        setCustomer(foundCustomer);
-        const cIdStr = String(foundCustomer.id || targetId);
-        const cName = String(foundCustomer.name || '').trim().toLowerCase();
-        const cPhone = String(foundCustomer.phone || '').trim();
-
-        // 1.3 Fetch Invoices / Sales
-        let loadedInvoices = [];
-        if (localDb?.sales) {
-          const allSales = await localDb.sales.toArray();
-          loadedInvoices = allSales.filter(s => {
-            const matchId = s.customerId && String(s.customerId) === cIdStr;
-            const matchName = cName && s.customerName && s.customerName.trim().toLowerCase() === cName;
-            const matchPhone = cPhone && s.customerPhone && String(s.customerPhone).trim() === cPhone;
-            return matchId || matchName || matchPhone;
+      // Filter & Deduplicate Invoices
+      const invMap = new Map();
+      rawInvs.forEach(inv => {
+        if (recordMatchesCustomer(inv)) {
+          const key = String(inv.id || inv.invoiceNumber || inv._id);
+          invMap.set(key, {
+            ...inv,
+            id: key,
+            invoiceNumber: inv.invoiceNumber || inv.invoiceNo || key,
+            netAmount: nn(inv.netAmount ?? inv.total ?? inv.finalTotal ?? inv.netPayable),
+            payAmount: nn(inv.payAmount ?? inv.paidAmount ?? inv.paid),
+            balance: nn(inv.balance ?? inv.dueAmount ?? inv.creditBalance ?? (nn(inv.netAmount ?? inv.total) - nn(inv.payAmount ?? inv.paidAmount))),
+            dateTimeInfo: formatDateTime(inv.createdAt || inv.date || inv.timestamp)
           });
         }
-        loadedInvoices.sort((a, b) => new Date(b.date || b.createdAt || 0) - new Date(a.date || a.createdAt || 0));
-        setInvoices(loadedInvoices);
+      });
+      const sortedInvoices = Array.from(invMap.values()).sort(
+        (a, b) => (b.dateTimeInfo.raw?.getTime() || 0) - (a.dateTimeInfo.raw?.getTime() || 0)
+      );
+      setInvoices(sortedInvoices);
 
-        // 1.4 Fetch Transactions / Ledger
-        let loadedTrans = [];
-        if (localDb?.transactions) {
-          const allTx = await localDb.transactions.toArray();
-          loadedTrans = allTx.filter(t => {
-            const matchId = t.customerId && String(t.customerId) === cIdStr;
-            const matchName = cName && t.customerName && t.customerName.trim().toLowerCase() === cName;
-            return matchId || matchName;
-          });
-        }
-        loadedTrans.sort((a, b) => new Date(b.date || b.createdAt || 0) - new Date(a.date || a.createdAt || 0));
-        setTransactions(loadedTrans);
-
-        // 1.5 Fetch Loans
-        let loadedLoans = [];
-        if (localDb?.loans) {
-          const allLoans = await localDb.loans.toArray();
-          loadedLoans = allLoans.filter(l => {
-            const matchId = l.customerId && String(l.customerId) === cIdStr;
-            const matchName = cName && l.customerName && l.customerName.trim().toLowerCase() === cName;
-            return matchId || matchName;
-          });
-        }
-        loadedLoans.sort((a, b) => new Date(b.date || b.createdAt || 0) - new Date(a.date || a.createdAt || 0));
-        setLoans(loadedLoans);
+      // Step C: Load Transactions & Ledger
+      let rawTxs = [];
+      if (localDb.transactions) {
+        const t = await localDb.transactions.toArray();
+        rawTxs = rawTxs.concat(t);
       }
+      if (localDb.customer_transactions) {
+        const ct = await localDb.customer_transactions.toArray();
+        rawTxs = rawTxs.concat(ct);
+      }
+      if (localDb.cash_flow) {
+        const cf = await localDb.cash_flow.toArray();
+        rawTxs = rawTxs.concat(cf);
+      }
+
+      // Cloud Fetch for Transactions
+      if (navigator.onLine && db && activeUid) {
+        try {
+          const txSnap = await getDocs(query(collection(db, 'transactions'), where('uid', '==', activeUid)));
+          const cloudTxs = txSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+          if (cloudTxs.length > 0) {
+            rawTxs = rawTxs.concat(cloudTxs);
+          }
+        } catch {}
+      }
+
+      // Filter & Deduplicate Transactions
+      const txMap = new Map();
+      rawTxs.forEach(tx => {
+        if (recordMatchesCustomer(tx)) {
+          const key = String(tx.id || tx._id || `${tx.createdAt}_${tx.amount}`);
+          txMap.set(key, {
+            ...tx,
+            id: key,
+            amount: nn(tx.amount ?? tx.paidAmount ?? tx.creditAmount),
+            type: tx.type || (tx.type === 'credit' ? 'credit' : 'payment'),
+            dateTimeInfo: formatDateTime(tx.createdAt || tx.date || tx.timestamp)
+          });
+        }
+      });
+      const sortedTxs = Array.from(txMap.values()).sort(
+        (a, b) => (b.dateTimeInfo.raw?.getTime() || 0) - (a.dateTimeInfo.raw?.getTime() || 0)
+      );
+      setTransactions(sortedTxs);
+
+      // Step D: Load Loans / Credit entries
+      let rawLoans = [];
+      if (localDb.loans) {
+        const l = await localDb.loans.toArray();
+        rawLoans = rawLoans.concat(l);
+      }
+      const loanMap = new Map();
+      rawLoans.forEach(loan => {
+        if (recordMatchesCustomer(loan)) {
+          const key = String(loan.id || loan._id);
+          loanMap.set(key, {
+            ...loan,
+            id: key,
+            amount: nn(loan.amount ?? loan.loanAmount),
+            dateTimeInfo: formatDateTime(loan.createdAt || loan.date || loan.timestamp)
+          });
+        }
+      });
+      const sortedLoans = Array.from(loanMap.values()).sort(
+        (a, b) => (b.dateTimeInfo.raw?.getTime() || 0) - (a.dateTimeInfo.raw?.getTime() || 0)
+      );
+      setLoans(sortedLoans);
+
     } catch (err) {
-      console.error('Error loading customer data:', err);
+      console.error('Error loading customer ledger & details:', err);
     } finally {
       setLoading(false);
     }
-  };
+  }, [customerId, customer, initialCustomer, activeUid, recordMatchesCustomer]);
 
   useEffect(() => {
-    loadCustomerData();
-  }, [customerId, cleanUid]);
+    loadAllCustomerData();
+  }, [loadAllCustomerData]);
 
-  // -------------------------------------------------------------
-  // 2. Format Date and Time Helper (දිනය සහ වේලාව වෙන් කර ගැනීම)
-  // -------------------------------------------------------------
-  const formatDateTime = (val) => {
-    if (!val) return { date: '—', time: '—' };
+  const currentOutstanding = nn(customer?.currentBalance ?? customer?.balance ?? 0);
+
+  /* ── 3. Live Balance Computations ── */
+  const liveBalanceAfterPay = useMemo(() => {
+    const entered = nn(payAmountInput);
+    return Math.max(0, currentOutstanding - entered);
+  }, [currentOutstanding, payAmountInput]);
+
+  const liveBalanceAfterDebt = useMemo(() => {
+    const entered = nn(debtAmountInput);
+    return currentOutstanding + entered;
+  }, [currentOutstanding, debtAmountInput]);
+
+  /* ── 4. Print Launchers (Directly uses InvoiceOutputManager) ── */
+  const handlePrintInvoice = (inv) => {
+    const payload = {
+      invoiceNumber: inv.invoiceNumber || inv.id,
+      date: inv.dateTimeInfo.date,
+      time: inv.dateTimeInfo.time,
+      createdAt: inv.createdAt || inv.dateTimeInfo.date,
+      customerName: customer?.name || inv.customerName || 'Customer',
+      customerPhone: customer?.phone || inv.customerPhone || '',
+      items: inv.items && inv.items.length > 0 ? inv.items : [
+        { name: 'General Purchase / බිල්පත් භාණ්ඩ', qty: 1, unitPrice: inv.netAmount, price: inv.netAmount, total: inv.netAmount }
+      ],
+      grossTotal: inv.grossTotal || inv.netAmount,
+      subtotal: inv.subtotal || inv.netAmount,
+      discount: inv.discount || 0,
+      netAmount: inv.netAmount,
+      payAmount: inv.payAmount,
+      balance: inv.balance,
+      paymentMethod: inv.paymentMethod || 'Cash',
+      _isReceipt: false
+    };
+    setSelectedPrintInvoice(payload);
+  };
+
+  const handlePrintPaymentReceipt = (tx) => {
+    const txAmt = nn(tx.amount);
+    const payload = {
+      invoiceNumber: `REC-${String(tx.id || Date.now()).slice(-6)}`,
+      date: tx.dateTimeInfo?.date || formatDateTime(new Date()).date,
+      time: tx.dateTimeInfo?.time || formatDateTime(new Date()).time,
+      createdAt: new Date().toISOString(),
+      customerName: customer?.name || 'Customer',
+      customerPhone: customer?.phone || '',
+      items: [
+        {
+          name: `මුදල් ලැබීම (Payment Received) - ${tx.note || tx.desc || 'Account Settlement'}`,
+          qty: 1,
+          unitPrice: txAmt,
+          price: txAmt,
+          total: txAmt
+        }
+      ],
+      grossTotal: txAmt,
+      netAmount: txAmt,
+      payAmount: txAmt,
+      balance: tx.balanceAfter !== undefined ? nn(tx.balanceAfter) : 0,
+      paymentMethod: tx.paymentMethod || 'Cash',
+      _isReceipt: true,
+      _receiptType: 'payment'
+    };
+    setSelectedPrintInvoice(payload);
+  };
+
+  const handlePrintLoanVoucher = (loan) => {
+    const loanAmt = nn(loan.amount);
+    const payload = {
+      invoiceNumber: `CRD-${String(loan.id || Date.now()).slice(-6)}`,
+      date: loan.dateTimeInfo?.date || formatDateTime(new Date()).date,
+      time: loan.dateTimeInfo?.time || formatDateTime(new Date()).time,
+      createdAt: new Date().toISOString(),
+      customerName: customer?.name || 'Customer',
+      customerPhone: customer?.phone || '',
+      items: [
+        {
+          name: `ණය සටහන (Credit Entry) - ${loan.note || loan.description || 'Credit Facility'}`,
+          qty: 1,
+          unitPrice: loanAmt,
+          price: loanAmt,
+          total: loanAmt
+        }
+      ],
+      grossTotal: loanAmt,
+      netAmount: loanAmt,
+      payAmount: 0,
+      balance: loanAmt,
+      paymentMethod: 'Credit',
+      _isReceipt: true,
+      _receiptType: 'credit'
+    };
+    setSelectedPrintInvoice(payload);
+  };
+
+  /* ── 5. Action: Receive Payment ── */
+  const handleSavePayment = async (shouldPrint = false) => {
+    const amount = nn(payAmountInput);
+    if (amount <= 0) return alert('කරුණාකර වලංගු මුදලක් ඇතුළත් කරන්න.');
+    setIsActionLoading(true);
+
+    const txId = 'tx_' + Date.now();
+    const nowIso = new Date().toISOString();
+    const newBal = Math.max(0, currentOutstanding - amount);
+
+    const txRecord = {
+      id: txId,
+      customerId: customer?.id || customerId,
+      customerName: customer?.name || '',
+      customerPhone: customer?.phone || '',
+      uid: activeUid,
+      type: 'payment',
+      amount: amount,
+      paymentMethod: payMethodInput,
+      note: payNoteInput.trim() || 'Payment Received',
+      previousBalance: currentOutstanding,
+      balanceAfter: newBal,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      synced: 0
+    };
+
     try {
-      let d;
-      if (val?.toDate && typeof val.toDate === 'function') {
-        d = val.toDate();
-      } else if (typeof val === 'number' || typeof val === 'string') {
-        d = new Date(val);
-      } else {
-        d = new Date();
-      }
-      if (isNaN(d.getTime())) return { date: String(val), time: '' };
+      await ensureDbOpen();
+      // 1. Save Transaction to Dexie
+      if (localDb.transactions) await localDb.transactions.put(txRecord);
 
-      const year = d.getFullYear();
-      const month = String(d.getMonth() + 1).padStart(2, '0');
-      const day = String(d.getDate()).padStart(2, '0');
-      
-      let hours = d.getHours();
-      const minutes = String(d.getMinutes()).padStart(2, '0');
-      const seconds = String(d.getSeconds()).padStart(2, '0');
-      const ampm = hours >= 12 ? 'PM' : 'AM';
-      hours = hours % 12 || 12;
-      const formattedHours = String(hours).padStart(2, '0');
-
-      return {
-        date: `${year}-${month}-${day}`,
-        time: `${formattedHours}:${minutes}:${seconds} ${ampm}`
+      // 2. Update Customer Balance in Dexie
+      const updatedCust = {
+        ...customer,
+        currentBalance: newBal,
+        balance: newBal,
+        updatedAt: nowIso
       };
-    } catch {
-      return { date: String(val), time: '' };
+      if (localDb.customers) await localDb.customers.put(updatedCust);
+
+      setCustomer(updatedCust);
+      if (onUpdate) onUpdate(updatedCust);
+
+      // 3. Firestore Sync
+      if (navigator.onLine && db && activeUid) {
+        setDoc(doc(db, 'transactions', txId), { ...txRecord, synced: true, createdAt: serverTimestamp() }).catch(() => {});
+        updateDoc(doc(db, 'customers', customer?.id || customerId), {
+          currentBalance: newBal,
+          balance: newBal,
+          updatedAt: serverTimestamp()
+        }).catch(() => {});
+      }
+
+      setShowPayModal(false);
+      setPayAmountInput('');
+      setPayNoteInput('');
+      await loadAllCustomerData();
+
+      if (shouldPrint) {
+        handlePrintPaymentReceipt({ ...txRecord, dateTimeInfo: formatDateTime(nowIso) });
+      }
+    } catch (err) {
+      alert('Error saving payment: ' + err.message);
+    } finally {
+      setIsActionLoading(false);
     }
   };
 
-  // -------------------------------------------------------------
-  // 3. Prepare Invoice Output Object for InvoiceOutputManager
-  // -------------------------------------------------------------
-  const openPrintForInvoice = (inv) => {
-    const total = Number(inv.grandTotal ?? inv.finalAmount ?? inv.total ?? 0);
-    const paid = Number(inv.payAmount ?? inv.paidAmount ?? inv.cashTendered ?? 0);
-    const bal = Number(inv.balance ?? (paid - total));
+  /* ── 6. Action: Add Debt / Credit ── */
+  const handleSaveDebt = async (shouldPrint = false) => {
+    const amount = nn(debtAmountInput);
+    if (amount <= 0) return alert('කරුණාකර වලංගු මුදලක් ඇතුළත් කරන්න.');
+    setIsActionLoading(true);
 
-    const invoiceDoc = {
-      ...inv,
-      id: inv.id || inv.invoiceNo,
-      invoiceNo: inv.invoiceNo || inv.invoiceNumber || inv.id,
-      customerName: inv.customerName || customer?.name || 'Cash',
-      customerPhone: inv.customerPhone || customer?.phone || '',
-      customerAddress: inv.customerAddress || customer?.address || '',
-      customerId: inv.customerId || customer?.id || '',
-      createdAt: inv.createdAt || inv.date || new Date().toISOString(),
-      grossTotal: Number(inv.grossTotal || total),
-      netAmount: total,
-      payAmount: paid,
-      balance: bal,
-      paymentMethod: inv.paymentMethod || 'cash',
-      items: Array.isArray(inv.items) && inv.items.length > 0 ? inv.items : [
-        {
-          name: 'විකිණුම් බිල්පත (General Sale)',
-          qty: 1,
-          sellingPrice: total,
-          yourPrice: total,
-          lineTotal: total
-        }
-      ]
-    };
+    const loanId = 'loan_' + Date.now();
+    const nowIso = new Date().toISOString();
+    const newBal = currentOutstanding + amount;
 
-    setSelectedPrintInvoice(invoiceDoc);
-  };
-
-  const openPrintForPaymentReceipt = (tx) => {
-    const amt = Number(tx.amount || 0);
-    const prevBal = Number(tx.previousBalance || 0);
-    const newBal = Number(tx.newBalance || 0);
-
-    const receiptDoc = {
-      _isReceipt: true,
-      _receiptType: 'payment',
-      invoiceNo: `REC-${String(tx.id || Date.now()).slice(-6)}`,
-      customerId: String(customer?.id || ''),
-      customerName: customer?.name || tx.customerName || 'Customer',
+    const loanRecord = {
+      id: loanId,
+      customerId: customer?.id || customerId,
+      customerName: customer?.name || '',
       customerPhone: customer?.phone || '',
-      customerAddress: customer?.address || '',
-      amount: amt,
-      netAmount: amt,
-      payAmount: amt,
-      balance: 0,
-      previousOutstanding: prevBal,
-      newOutstanding: newBal,
-      paymentMethod: 'cash',
-      remarks: tx.note || tx.description || 'මුදල් ලබාගැනීම (Payment Received)',
-      createdAt: tx.createdAt || tx.date || new Date().toISOString(),
-      items: [
-        {
-          name: tx.note || 'මුදල් ලබාගැනීම (Payment Receipt)',
-          qty: 1,
-          sellingPrice: amt,
-          yourPrice: amt,
-          lineTotal: amt
-        }
-      ]
+      uid: activeUid,
+      type: 'credit',
+      amount: amount,
+      note: debtNoteInput.trim() || 'Credit Entry',
+      description: debtNoteInput.trim() || 'Credit Entry',
+      previousBalance: currentOutstanding,
+      balanceAfter: newBal,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      synced: 0
     };
 
-    setSelectedPrintInvoice(receiptDoc);
+    try {
+      await ensureDbOpen();
+      if (localDb.transactions) await localDb.transactions.put(loanRecord);
+      if (localDb.loans) await localDb.loans.put(loanRecord);
+
+      const updatedCust = {
+        ...customer,
+        currentBalance: newBal,
+        balance: newBal,
+        updatedAt: nowIso
+      };
+      if (localDb.customers) await localDb.customers.put(updatedCust);
+
+      setCustomer(updatedCust);
+      if (onUpdate) onUpdate(updatedCust);
+
+      if (navigator.onLine && db && activeUid) {
+        setDoc(doc(db, 'transactions', loanId), { ...loanRecord, synced: true, createdAt: serverTimestamp() }).catch(() => {});
+        updateDoc(doc(db, 'customers', customer?.id || customerId), {
+          currentBalance: newBal,
+          balance: newBal,
+          updatedAt: serverTimestamp()
+        }).catch(() => {});
+      }
+
+      setShowDebtModal(false);
+      setDebtAmountInput('');
+      setDebtNoteInput('');
+      await loadAllCustomerData();
+
+      if (shouldPrint) {
+        handlePrintLoanVoucher({ ...loanRecord, dateTimeInfo: formatDateTime(nowIso) });
+      }
+    } catch (err) {
+      alert('Error saving debt: ' + err.message);
+    } finally {
+      setIsActionLoading(false);
+    }
   };
 
-  const openPrintForLoanReceipt = (loan) => {
-    const amt = Number(loan.amount || 0);
-    const prevBal = Number(loan.previousBalance || currentBalance);
-    const newBal = Number(loan.newBalance || (prevBal + amt));
-
-    const loanDoc = {
-      _isReceipt: true,
-      _receiptType: 'credit',
-      invoiceNo: `CRD-${String(loan.id || Date.now()).slice(-6)}`,
-      customerId: String(customer?.id || ''),
-      customerName: customer?.name || loan.customerName || 'Customer',
-      customerPhone: customer?.phone || '',
-      customerAddress: customer?.address || '',
-      amount: amt,
-      netAmount: amt,
-      payAmount: 0,
-      balance: -amt,
-      previousOutstanding: prevBal,
-      newOutstanding: newBal,
-      paymentMethod: 'credit',
-      remarks: loan.note || loan.description || 'ණය මුදලක් එකතු කිරීම',
-      createdAt: loan.createdAt || loan.date || new Date().toISOString(),
-      items: [
-        {
-          name: loan.note || 'ණය එකතු කිරීම (Credit Entry)',
-          qty: 1,
-          sellingPrice: amt,
-          yourPrice: amt,
-          lineTotal: amt
-        }
-      ]
-    };
-
-    setSelectedPrintInvoice(loanDoc);
-  };
-
-  // -------------------------------------------------------------
-  // 4. Customer Photo Upload
-  // -------------------------------------------------------------
-  const handlePhotoSelect = (e) => {
+  /* ── 7. Action: Update Customer Profile & Photo ── */
+  const handleProfilePhotoChange = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    try {
+      const compressed = await compressImage(file, 300, 300, 0.75);
+      setEditFormData(prev => ({ ...prev, profilePicture: compressed }));
+    } catch {
+      alert('ඡායාරූපය සැකසීමට නොහැකි විය.');
+    }
+  };
 
-    setPhotoUploading(true);
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      const img = new Image();
-      img.onload = async () => {
-        const canvas = document.createElement('canvas');
-        const MAX_WIDTH = 400;
-        const scaleSize = MAX_WIDTH / img.width;
-        canvas.width = MAX_WIDTH;
-        canvas.height = img.height * scaleSize;
+  const handleSaveProfile = async (e) => {
+    if (e) e.preventDefault();
+    setIsActionLoading(true);
+    const nowIso = new Date().toISOString();
 
-        const ctx = canvas.getContext('2d');
-        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        const compressedBase64 = canvas.toDataURL('image/jpeg', 0.85);
-
-        try {
-          const updatedCustomer = { ...customer, profilePicture: compressedBase64, photoUrl: compressedBase64, updatedAt: new Date().toISOString() };
-          setCustomer(updatedCustomer);
-
-          await ensureDbOpen();
-          if (localDb?.customers) {
-            await localDb.customers.put(updatedCustomer);
-          }
-          if (db && customer?.id) {
-            try {
-              const docRef = doc(db, 'customers', String(customer.id));
-              await updateDoc(docRef, { profilePicture: compressedBase64, photoUrl: compressedBase64, updatedAt: serverTimestamp() });
-            } catch (cErr) {
-              console.warn('Cloud photo update note:', cErr);
-            }
-          }
-          alert('පින්තූරය සාර්ථකව යාවත්කාලීන විය!');
-        } catch (err) {
-          console.error('Photo save error:', err);
-        } finally {
-          setPhotoUploading(false);
-        }
-      };
-      img.src = event.target.result;
+    const updatedCust = {
+      ...customer,
+      name: editFormData.name.trim(),
+      phone: editFormData.phone.trim(),
+      address: editFormData.address.trim(),
+      email: editFormData.email.trim(),
+      nic: editFormData.nic.trim(),
+      profilePicture: editFormData.profilePicture,
+      photoUrl: editFormData.profilePicture,
+      updatedAt: nowIso
     };
-    reader.readAsDataURL(file);
-  };
-
-  // -------------------------------------------------------------
-  // 5. Live Calculations for Money Receipt & Loan
-  // -------------------------------------------------------------
-  const currentBalance = Number(customer?.currentBalance ?? customer?.balance ?? customer?.creditBalance ?? 0);
-
-  // New balance for Payment (Current - Pay)
-  const numPay = parseFloat(payAmount) || 0;
-  const calculatedBalanceAfterPay = Math.max(0, currentBalance - numPay);
-
-  // New balance for Debt (Current + Loan)
-  const numLoan = parseFloat(loanAmount) || 0;
-  const calculatedBalanceAfterLoan = currentBalance + numLoan;
-
-  // -------------------------------------------------------------
-  // 6. Action: මුදල් ලබාගැනීම සහ Print කිරීම
-  // -------------------------------------------------------------
-  const handlePaymentSubmit = async (triggerPrint = true) => {
-    if (!numPay || numPay <= 0) {
-      alert('කරුණාකර වලංගු මුදලක් ඇතුළත් කරන්න.');
-      return;
-    }
 
     try {
       await ensureDbOpen();
-      const oldBal = currentBalance;
-      const newBal = calculatedBalanceAfterPay;
-      const nowIso = new Date().toISOString();
+      if (localDb.customers) await localDb.customers.put(updatedCust);
+      setCustomer(updatedCust);
+      if (onUpdate) onUpdate(updatedCust);
 
-      const newTx = {
-        uid: cleanUid || customer.uid || 'local',
-        customerId: String(customer.id),
-        customerName: customer.name,
-        type: 'CREDIT', // Customer paid money
-        amount: numPay,
-        previousBalance: oldBal,
-        newBalance: newBal,
-        note: payNote || 'මුදල් ලබාගැනීම (Payment Received)',
-        date: nowIso,
-        createdAt: nowIso
-      };
-
-      if (localDb?.transactions) await localDb.transactions.add(newTx);
-
-      const updatedCustomer = {
-        ...customer,
-        currentBalance: newBal,
-        balance: newBal,
-        creditBalance: newBal,
-        updatedAt: nowIso
-      };
-      if (localDb?.customers) await localDb.customers.put(updatedCustomer);
-
-      if (db && navigator.onLine) {
-        try {
-          await addDoc(collection(db, 'transactions'), { ...newTx, createdAt: serverTimestamp() });
-          const custRef = doc(db, 'customers', String(customer.id));
-          await updateDoc(custRef, { currentBalance: newBal, balance: newBal, creditBalance: newBal, updatedAt: serverTimestamp() });
-        } catch (cloudErr) {
-          console.warn('Cloud sync error on payment:', cloudErr);
-        }
+      if (navigator.onLine && db && activeUid) {
+        updateDoc(doc(db, 'customers', customer?.id || customerId), {
+          ...updatedCust,
+          updatedAt: serverTimestamp()
+        }).catch(() => {});
       }
 
-      setCustomer(updatedCustomer);
-      setTransactions([newTx, ...transactions]);
-      setPaymentModalOpen(false);
-      setPayAmount('');
-      setPayNote('');
-
-      // ✅ Open InvoiceOutputManager Modal
-      if (triggerPrint) {
-        openPrintForPaymentReceipt(newTx);
-      }
+      setShowEditModal(false);
     } catch (err) {
-      console.error('Payment save error:', err);
-      alert('මුදල් සුරැකීමේදී දෝෂයක් සිදුවිය.');
+      alert('Error updating profile: ' + err.message);
+    } finally {
+      setIsActionLoading(false);
     }
   };
-
-  // -------------------------------------------------------------
-  // 7. Action: ණය එකතු කිරීම සහ Print කිරීම
-  // -------------------------------------------------------------
-  const handleLoanSubmit = async (triggerPrint = true) => {
-    if (!numLoan || numLoan <= 0) {
-      alert('කරුණාකර වලංගු ණය මුදලක් ඇතුළත් කරන්න.');
-      return;
-    }
-
-    try {
-      await ensureDbOpen();
-      const oldBal = currentBalance;
-      const newBal = calculatedBalanceAfterLoan;
-      const nowIso = new Date().toISOString();
-
-      const newTx = {
-        uid: cleanUid || customer.uid || 'local',
-        customerId: String(customer.id),
-        customerName: customer.name,
-        type: 'DEBIT', // Debt added
-        amount: numLoan,
-        previousBalance: oldBal,
-        newBalance: newBal,
-        note: loanNote || 'ණය එකතු කිරීම (Add Debt)',
-        date: nowIso,
-        createdAt: nowIso
-      };
-
-      const newLoanEntry = {
-        uid: cleanUid || customer.uid || 'local',
-        customerId: String(customer.id),
-        customerName: customer.name,
-        amount: numLoan,
-        balance: numLoan,
-        status: 'UNPAID',
-        note: loanNote || 'අලුත් ණය එකතු කිරීම',
-        date: nowIso,
-        createdAt: nowIso,
-        previousBalance: oldBal,
-        newBalance: newBal
-      };
-
-      if (localDb?.transactions) await localDb.transactions.add(newTx);
-      if (localDb?.loans) await localDb.loans.add(newLoanEntry);
-
-      const updatedCustomer = {
-        ...customer,
-        currentBalance: newBal,
-        balance: newBal,
-        creditBalance: newBal,
-        updatedAt: nowIso
-      };
-      if (localDb?.customers) await localDb.customers.put(updatedCustomer);
-
-      if (db && navigator.onLine) {
-        try {
-          await addDoc(collection(db, 'transactions'), { ...newTx, createdAt: serverTimestamp() });
-          await addDoc(collection(db, 'loans'), { ...newLoanEntry, createdAt: serverTimestamp() });
-          const custRef = doc(db, 'customers', String(customer.id));
-          await updateDoc(custRef, { currentBalance: newBal, balance: newBal, creditBalance: newBal, updatedAt: serverTimestamp() });
-        } catch (cloudErr) {
-          console.warn('Cloud sync error on adding loan:', cloudErr);
-        }
-      }
-
-      setCustomer(updatedCustomer);
-      setTransactions([newTx, ...transactions]);
-      setLoans([newLoanEntry, ...loans]);
-      setLoanModalOpen(false);
-      setLoanAmount('');
-      setLoanNote('');
-
-      // ✅ Open InvoiceOutputManager Modal
-      if (triggerPrint) {
-        openPrintForLoanReceipt(newLoanEntry);
-      }
-    } catch (err) {
-      console.error('Loan save error:', err);
-      alert('ණය සුරැකීමේදී දෝෂයක් සිදුවිය.');
-    }
-  };
-
-  // Loading View
-  if (loading && !customer) {
-    return (
-      <div style={{ padding: '60px', textAlign: 'center', color: '#64748b' }}>
-        <div style={{ display: 'inline-block', width: '32px', height: '32px', border: '3px solid #cbd5e1', borderTopColor: '#0284c7', borderRadius: '50%', animation: 'spin 0.8s linear infinite' }}></div>
-        <div style={{ marginTop: '12px', fontWeight: 'bold' }}>පාරිභෝගික ගිණුම් විස්තර පූරණය වෙමින් පවතී...</div>
-        <style>{`@keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }`}</style>
-      </div>
-    );
-  }
-
-  // Not Found View
-  if (!customer) {
-    return (
-      <div style={{ padding: '40px 20px', textAlign: 'center', background: '#fff', borderRadius: '8px', margin: '20px' }}>
-        <h3 style={{ color: '#dc2626', margin: '0 0 10px 0' }}>⚠️ පාරිභෝගික ගිණුම සොයා ගැනීමට නොහැකි විය</h3>
-        <p style={{ color: '#64748b', fontSize: '14px' }}>අංක {String(customerId)} දරන පාරිභෝගික දත්ත හමු නොවීය.</p>
-        {onClose && (
-          <button onClick={onClose} style={{ padding: '8px 20px', background: '#0284c7', color: '#fff', border: 'none', borderRadius: '6px', cursor: 'pointer', marginTop: '10px', fontWeight: 'bold' }}>
-            ✕ වසන්න (Close)
-          </button>
-        )}
-      </div>
-    );
-  }
-
-  const avatarImg = customer.profilePicture || customer.photoUrl;
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', background: '#f8fafc', color: '#1e293b' }}>
-      
-      {/* ----------------- Top Header Profile ----------------- */}
-      <div style={{ background: '#ffffff', borderBottom: '1px solid #e2e8f0', padding: '16px 20px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '15px' }}>
-        
-        {/* Profile Avatar with Photo Upload & Details */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
-          <div style={{ position: 'relative', width: '68px', height: '68px' }}>
-            <div 
-              style={{
-                width: '68px',
-                height: '68px',
-                borderRadius: '50%',
-                overflow: 'hidden',
-                background: '#f1f5f9',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                border: '2px solid #0284c7',
-                boxShadow: '0 2px 6px rgba(0,0,0,0.08)'
-              }}
-            >
-              {avatarImg ? (
-                <img src={avatarImg} alt={customer.name} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
-              ) : (
-                <span style={{ fontSize: '26px', fontWeight: 'bold', color: '#0284c7' }}>
-                  {(customer.name || 'C')[0].toUpperCase()}
-                </span>
-              )}
-            </div>
-
-            <button
-              onClick={() => fileInputRef.current?.click()}
-              title="පාරිභෝගිකයාගේ පින්තූරයක් ඇතුලත් කරන්න"
-              disabled={photoUploading}
-              style={{
-                position: 'absolute',
-                bottom: '-2px',
-                right: '-2px',
-                background: '#0284c7',
-                color: '#fff',
-                border: '2px solid #fff',
-                borderRadius: '50%',
-                width: '26px',
-                height: '26px',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                cursor: 'pointer',
-                fontSize: '12px'
-              }}
-            >
-              {photoUploading ? '⏳' : '📷'}
-            </button>
-            <input ref={fileInputRef} type="file" accept="image/*" style={{ display: 'none' }} onChange={handlePhotoSelect} />
-          </div>
-
-          <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <h2 style={{ margin: 0, fontSize: '20px', fontWeight: '800', color: '#0f172a' }}>{customer.name}</h2>
-              <span style={{ fontSize: '11px', background: '#e0f2fe', color: '#0369a1', padding: '2px 8px', borderRadius: '12px', fontWeight: 'bold' }}>
-                #{customer.id}
-              </span>
-            </div>
-            <div style={{ fontSize: '13px', color: '#64748b', marginTop: '3px', display: 'flex', gap: '15px', flexWrap: 'wrap' }}>
-              <span>📞 {customer.phone || 'දුරකථන අංකයක් නැත'}</span>
-              <span>📍 {customer.address || 'ලිපිනයක් නැත'}</span>
-              {customer.nic && <span>🪪 {customer.nic}</span>}
-            </div>
-          </div>
-        </div>
-
-        {/* Action Controls & Balance Display */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-          
-          <div style={{ background: currentBalance > 0 ? '#fef2f2' : '#f0fdf4', border: `1px solid ${currentBalance > 0 ? '#fecaca' : '#bbf7d0'}`, borderRadius: '8px', padding: '6px 14px', textAlign: 'right' }}>
-            <div style={{ fontSize: '11px', color: currentBalance > 0 ? '#991b1b' : '#166534', fontWeight: 'bold' }}>වත්මන් ණය ශේෂය</div>
-            <div style={{ fontSize: '18px', fontWeight: '800', color: currentBalance > 0 ? '#dc2626' : '#15803d' }}>
-              රු. {currentBalance.toLocaleString('en-US', { minimumFractionDigits: 2 })}
-            </div>
-          </div>
-
-          {/* Quick Pay */}
-          <button
-            onClick={() => setPaymentModalOpen(true)}
-            style={{
-              background: '#16a34a',
-              color: '#fff',
-              border: 'none',
-              borderRadius: '8px',
-              padding: '9px 14px',
-              fontWeight: 'bold',
-              cursor: 'pointer',
-              display: 'flex',
-              alignItems: 'center',
-              gap: '6px',
-              fontSize: '13px'
-            }}
-          >
-            💵 මුදල් ලබාගැනීම
-          </button>
-
-          {/* Add Debt */}
-          <button
-            onClick={() => setLoanModalOpen(true)}
-            style={{
-              background: '#ea580c',
-              color: '#fff',
-              border: 'none',
-              borderRadius: '8px',
-              padding: '9px 14px',
-              fontWeight: 'bold',
-              cursor: 'pointer',
-              display: 'flex',
-              alignItems: 'center',
-              gap: '6px',
-              fontSize: '13px'
-            }}
-          >
-            ➕ ණය එකතු කිරීම
-          </button>
-
-          {onClose && (
-            <button
-              onClick={onClose}
-              style={{
-                background: '#f1f5f9',
-                border: '1px solid #cbd5e1',
-                color: '#475569',
-                borderRadius: '8px',
-                padding: '9px 12px',
-                fontWeight: 'bold',
-                cursor: 'pointer',
-                fontSize: '13px'
-              }}
-            >
-              ✕ වසන්න
-            </button>
-          )}
-        </div>
-      </div>
-
-      {/* ----------------- Navigation Tabs ----------------- */}
-      <div style={{ background: '#ffffff', borderBottom: '1px solid #e2e8f0', padding: '0 20px', display: 'flex', gap: '20px' }}>
-        <button
-          onClick={() => setActiveTab('invoices')}
-          style={{
-            padding: '12px 6px',
-            background: 'none',
-            border: 'none',
-            borderBottom: activeTab === 'invoices' ? '3px solid #0284c7' : '3px solid transparent',
-            color: activeTab === 'invoices' ? '#0284c7' : '#64748b',
-            fontWeight: activeTab === 'invoices' ? 'bold' : 'normal',
-            cursor: 'pointer',
-            fontSize: '14px'
-          }}
-        >
-          🧾 බිල්පත් ({invoices.length})
-        </button>
-
-        <button
-          onClick={() => setActiveTab('ledger')}
-          style={{
-            padding: '12px 6px',
-            background: 'none',
-            border: 'none',
-            borderBottom: activeTab === 'ledger' ? '3px solid #0284c7' : '3px solid transparent',
-            color: activeTab === 'ledger' ? '#0284c7' : '#64748b',
-            fontWeight: activeTab === 'ledger' ? 'bold' : 'normal',
-            cursor: 'pointer',
-            fontSize: '14px'
-          }}
-        >
-          📜 ගනුදෙනු ඉතිහාසය ({transactions.length})
-        </button>
-
-        <button
-          onClick={() => setActiveTab('loans')}
-          style={{
-            padding: '12px 6px',
-            background: 'none',
-            border: 'none',
-            borderBottom: activeTab === 'loans' ? '3px solid #0284c7' : '3px solid transparent',
-            color: activeTab === 'loans' ? '#0284c7' : '#64748b',
-            fontWeight: activeTab === 'loans' ? 'bold' : 'normal',
-            cursor: 'pointer',
-            fontSize: '14px'
-          }}
-        >
-          💳 ණය විස්තර ({loans.length})
-        </button>
-
-        <button
-          onClick={() => setActiveTab('overview')}
-          style={{
-            padding: '12px 6px',
-            background: 'none',
-            border: 'none',
-            borderBottom: activeTab === 'overview' ? '3px solid #0284c7' : '3px solid transparent',
-            color: activeTab === 'overview' ? '#0284c7' : '#64748b',
-            fontWeight: activeTab === 'overview' ? 'bold' : 'normal',
-            cursor: 'pointer',
-            fontSize: '14px'
-          }}
-        >
-          📊 දළ විශ්ලේෂණය
-        </button>
-      </div>
-
-      {/* ----------------- Tab Records Content ----------------- */}
-      <div style={{ flex: 1, overflowY: 'auto', padding: '18px' }}>
-
-        {/* 1. බිල්පත් (INVOICES) TABLE */}
-        {activeTab === 'invoices' && (
-          <div style={{ background: '#fff', borderRadius: '10px', border: '1px solid #e2e8f0', padding: '16px' }}>
-            <h3 style={{ margin: '0 0 14px 0', fontSize: '16px', color: '#0f172a' }}>පාරිභෝගික බිල්පත් (Customer Invoices)</h3>
-
-            <div style={{ overflowX: 'auto' }}>
-              <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: '13px' }}>
-                <thead>
-                  <tr style={{ background: '#f1f5f9', color: '#475569', borderBottom: '2px solid #e2e8f0' }}>
-                    <th style={{ padding: '10px 12px' }}>බිල්පත් අංකය</th>
-                    <th style={{ padding: '10px 12px' }}>දිනය</th>
-                    <th style={{ padding: '10px 12px' }}>වේලාව</th>
-                    <th style={{ padding: '10px 12px', textAlign: 'right' }}>මුළු මුදල</th>
-                    <th style={{ padding: '10px 12px', textAlign: 'right' }}>ගෙවූ මුදල</th>
-                    <th style={{ padding: '10px 12px', textAlign: 'right' }}>ණය මුදල</th>
-                    <th style={{ padding: '10px 12px', textAlign: 'center' }}>ක්‍රියාව</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {invoices.length === 0 ? (
-                    <tr>
-                      <td colSpan="7" style={{ padding: '30px', textAlign: 'center', color: '#94a3b8' }}>
-                        බිල්පත් කිසිවක් හමු නොවීය.
-                      </td>
-                    </tr>
-                  ) : (
-                    invoices.map((inv, idx) => {
-                      const dt = formatDateTime(inv.date || inv.createdAt);
-                      const totalAmt = Number(inv.grandTotal ?? inv.finalAmount ?? inv.total ?? 0);
-                      const paidAmt = Number(inv.payAmount ?? inv.paidAmount ?? inv.cashTendered ?? 0);
-                      const creditAmt = Math.max(0, totalAmt - paidAmt);
-
-                      return (
-                        <tr key={inv.id || idx} style={{ borderBottom: '1px solid #f1f5f9' }}>
-                          <td style={{ padding: '10px 12px', fontWeight: 'bold', color: '#0284c7' }}>
-                            #{inv.invoiceNo || inv.invoiceNumber || inv.id}
-                          </td>
-                          <td style={{ padding: '10px 12px', fontWeight: '600' }}>📅 {dt.date}</td>
-                          <td style={{ padding: '10px 12px', color: '#475569' }}>⏰ {dt.time}</td>
-                          <td style={{ padding: '10px 12px', textAlign: 'right', fontWeight: '800' }}>
-                            රු. {totalAmt.toLocaleString('en-US', { minimumFractionDigits: 2 })}
-                          </td>
-                          <td style={{ padding: '10px 12px', textAlign: 'right', color: '#16a34a', fontWeight: 'bold' }}>
-                            රු. {paidAmt.toLocaleString('en-US', { minimumFractionDigits: 2 })}
-                          </td>
-                          <td style={{ padding: '10px 12px', textAlign: 'right', fontWeight: 'bold', color: creditAmt > 0 ? '#dc2626' : '#64748b' }}>
-                            රු. {creditAmt.toLocaleString('en-US', { minimumFractionDigits: 2 })}
-                          </td>
-                          <td style={{ padding: '10px 12px', textAlign: 'center' }}>
-                            {/* ✅ Print Button -> Open InvoiceOutputManager */}
-                            <button
-                              onClick={() => openPrintForInvoice(inv)}
-                              style={{
-                                background: '#0284c7',
-                                color: '#fff',
-                                border: 'none',
-                                borderRadius: '6px',
-                                padding: '6px 14px',
-                                cursor: 'pointer',
-                                fontSize: '12px',
-                                fontWeight: 'bold'
-                              }}
-                            >
-                              🖨️ Print
-                            </button>
-                          </td>
-                        </tr>
-                      );
-                    })
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        )}
-
-        {/* 2. ගනුදෙනු ඉතිහාසය (LEDGER) TABLE */}
-        {activeTab === 'ledger' && (
-          <div style={{ background: '#fff', borderRadius: '10px', border: '1px solid #e2e8f0', padding: '16px' }}>
-            <h3 style={{ margin: '0 0 14px 0', fontSize: '16px', color: '#0f172a' }}>ගනුදෙනු ඉතිහාසය (Ledger)</h3>
-
-            <div style={{ overflowX: 'auto' }}>
-              <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: '13px' }}>
-                <thead>
-                  <tr style={{ background: '#f1f5f9', color: '#475569', borderBottom: '2px solid #e2e8f0' }}>
-                    <th style={{ padding: '10px 12px' }}>දිනය</th>
-                    <th style={{ padding: '10px 12px' }}>වේලාව</th>
-                    <th style={{ padding: '10px 12px' }}>විස්තරය</th>
-                    <th style={{ padding: '10px 12px', textAlign: 'right' }}>ණය එකතු වීම් (+)</th>
-                    <th style={{ padding: '10px 12px', textAlign: 'right' }}>ලැබුණු මුදල් (-)</th>
-                    <th style={{ padding: '10px 12px', textAlign: 'right' }}>නව ශේෂය</th>
-                    <th style={{ padding: '10px 12px', textAlign: 'center' }}>ක්‍රියාව</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {transactions.length === 0 ? (
-                    <tr>
-                      <td colSpan="7" style={{ padding: '30px', textAlign: 'center', color: '#94a3b8' }}>
-                        ගනුදෙනු කිසිවක් සටහන්ව නොමැත.
-                      </td>
-                    </tr>
-                  ) : (
-                    transactions.map((tx, idx) => {
-                      const dt = formatDateTime(tx.date || tx.createdAt);
-                      const isCredit = tx.type === 'CREDIT' || tx.credit;
-                      const amt = Number(tx.amount || 0);
-
-                      return (
-                        <tr key={tx.id || idx} style={{ borderBottom: '1px solid #f1f5f9' }}>
-                          <td style={{ padding: '10px 12px', fontWeight: '600' }}>📅 {dt.date}</td>
-                          <td style={{ padding: '10px 12px', color: '#475569' }}>⏰ {dt.time}</td>
-                          <td style={{ padding: '10px 12px' }}>{tx.note || tx.description || (isCredit ? 'මුදල් ලැබීම' : 'ණය ලබාගැනීම')}</td>
-                          <td style={{ padding: '10px 12px', textAlign: 'right', fontWeight: 'bold', color: '#dc2626' }}>
-                            {!isCredit ? `රු. ${amt.toLocaleString('en-US', { minimumFractionDigits: 2 })}` : '—'}
-                          </td>
-                          <td style={{ padding: '10px 12px', textAlign: 'right', fontWeight: 'bold', color: '#16a34a' }}>
-                            {isCredit ? `රු. ${amt.toLocaleString('en-US', { minimumFractionDigits: 2 })}` : '—'}
-                          </td>
-                          <td style={{ padding: '10px 12px', textAlign: 'right', fontWeight: 'bold' }}>
-                            රු. {Number(tx.newBalance || 0).toLocaleString('en-US', { minimumFractionDigits: 2 })}
-                          </td>
-                          <td style={{ padding: '10px 12px', textAlign: 'center' }}>
-                            {/* ✅ Print Button -> Open InvoiceOutputManager */}
-                            <button
-                              onClick={() => isCredit ? openPrintForPaymentReceipt(tx) : openPrintForLoanReceipt(tx)}
-                              style={{
-                                background: '#0284c7',
-                                color: '#fff',
-                                border: 'none',
-                                borderRadius: '6px',
-                                padding: '6px 14px',
-                                cursor: 'pointer',
-                                fontSize: '12px',
-                                fontWeight: 'bold'
-                              }}
-                            >
-                              🖨️ Print
-                            </button>
-                          </td>
-                        </tr>
-                      );
-                    })
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        )}
-
-        {/* 3. ණය ලේඛනය (LOANS) TABLE */}
-        {activeTab === 'loans' && (
-          <div style={{ background: '#fff', borderRadius: '10px', border: '1px solid #e2e8f0', padding: '16px' }}>
-            <h3 style={{ margin: '0 0 14px 0', fontSize: '16px', color: '#0f172a' }}>ණය ලේඛනය (Loans & Credits)</h3>
-
-            <div style={{ overflowX: 'auto' }}>
-              <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: '13px' }}>
-                <thead>
-                  <tr style={{ background: '#f1f5f9', color: '#475569', borderBottom: '2px solid #e2e8f0' }}>
-                    <th style={{ padding: '10px 12px' }}>දිනය</th>
-                    <th style={{ padding: '10px 12px' }}>වේලාව</th>
-                    <th style={{ padding: '10px 12px' }}>සටහන</th>
-                    <th style={{ padding: '10px 12px', textAlign: 'right' }}>ණය මුදල</th>
-                    <th style={{ padding: '10px 12px', textAlign: 'right' }}>ඉතිරි ශේෂය</th>
-                    <th style={{ padding: '10px 12px', textAlign: 'center' }}>තත්ත්වය</th>
-                    <th style={{ padding: '10px 12px', textAlign: 'center' }}>ක්‍රියාව</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {loans.length === 0 ? (
-                    <tr>
-                      <td colSpan="7" style={{ padding: '30px', textAlign: 'center', color: '#94a3b8' }}>
-                        ණය සටහන් කිසිවක් හමු නොවීය.
-                      </td>
-                    </tr>
-                  ) : (
-                    loans.map((loan, idx) => {
-                      const dt = formatDateTime(loan.date || loan.createdAt);
-                      const loanAmt = Number(loan.amount || 0);
-
-                      return (
-                        <tr key={loan.id || idx} style={{ borderBottom: '1px solid #f1f5f9' }}>
-                          <td style={{ padding: '10px 12px', fontWeight: '600' }}>📅 {dt.date}</td>
-                          <td style={{ padding: '10px 12px', color: '#475569' }}>⏰ {dt.time}</td>
-                          <td style={{ padding: '10px 12px' }}>{loan.note || loan.description || 'ණය ලබාගැනීම'}</td>
-                          <td style={{ padding: '10px 12px', textAlign: 'right', fontWeight: 'bold', color: '#dc2626' }}>
-                            රු. {loanAmt.toLocaleString('en-US', { minimumFractionDigits: 2 })}
-                          </td>
-                          <td style={{ padding: '10px 12px', textAlign: 'right', fontWeight: 'bold' }}>
-                            රු. {Number(loan.balance || loanAmt).toLocaleString('en-US', { minimumFractionDigits: 2 })}
-                          </td>
-                          <td style={{ padding: '10px 12px', textAlign: 'center' }}>
-                            <span style={{ fontSize: '11px', padding: '3px 8px', borderRadius: '10px', background: '#fee2e2', color: '#b91c1c', fontWeight: 'bold' }}>
-                              {loan.status || 'UNPAID'}
-                            </span>
-                          </td>
-                          <td style={{ padding: '10px 12px', textAlign: 'center' }}>
-                            {/* ✅ Print Button -> Open InvoiceOutputManager */}
-                            <button
-                              onClick={() => openPrintForLoanReceipt(loan)}
-                              style={{
-                                background: '#0284c7',
-                                color: '#fff',
-                                border: 'none',
-                                borderRadius: '6px',
-                                padding: '6px 14px',
-                                cursor: 'pointer',
-                                fontSize: '12px',
-                                fontWeight: 'bold'
-                              }}
-                            >
-                              🖨️ Print
-                            </button>
-                          </td>
-                        </tr>
-                      );
-                    })
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        )}
-
-        {/* 4. දළ විශ්ලේෂණය (OVERVIEW) */}
-        {activeTab === 'overview' && (
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '16px' }}>
-            <div style={{ background: '#fff', padding: '18px', borderRadius: '10px', border: '1px solid #e2e8f0' }}>
-              <div style={{ fontSize: '13px', color: '#64748b' }}>සම්පූර්ණ මිලදී ගැනීම්</div>
-              <div style={{ fontSize: '22px', fontWeight: '800', color: '#0f172a', marginTop: '6px' }}>
-                රු. {invoices.reduce((acc, cur) => acc + Number(cur.grandTotal || cur.finalAmount || cur.total || 0), 0).toLocaleString('en-US', { minimumFractionDigits: 2 })}
-              </div>
-              <div style={{ fontSize: '12px', color: '#0284c7', marginTop: '4px' }}>බිල්පත් {invoices.length} ක් නිකුත් කර ඇත</div>
-            </div>
-
-            <div style={{ background: '#fff', padding: '18px', borderRadius: '10px', border: '1px solid #e2e8f0' }}>
-              <div style={{ fontSize: '13px', color: '#64748b' }}>ගෙවීමට ඇති ශේෂය</div>
-              <div style={{ fontSize: '22px', fontWeight: '800', color: currentBalance > 0 ? '#dc2626' : '#16a34a', marginTop: '6px' }}>
-                රු. {currentBalance.toLocaleString('en-US', { minimumFractionDigits: 2 })}
-              </div>
-              <div style={{ fontSize: '12px', color: '#64748b', marginTop: '4px' }}>ණය සීමාව: රු. {Number(customer.creditLimit || 0).toLocaleString('en-US')}</div>
-            </div>
-          </div>
-        )}
-
-      </div>
-
-      {/* ======================================================== */}
-      {/* MODAL 1: මුදල් ලබාගැනීම (PAYMENT IN WITH PRINT BUTTON)    */}
-      {/* ======================================================== */}
-      {paymentModalOpen && (
-        <div style={{ position: 'fixed', inset: 0, background: 'rgba(15, 23, 42, 0.65)', backdropFilter: 'blur(3px)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 10000, padding: '15px' }}>
-          <div style={{ background: '#fff', borderRadius: '12px', width: '100%', maxWidth: '440px', overflow: 'hidden', boxShadow: '0 20px 25px -5px rgba(0,0,0,0.2)' }}>
-            
-            <div style={{ background: '#16a34a', color: '#fff', padding: '14px 18px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <h3 style={{ margin: 0, fontSize: '16px' }}>💵 මුදල් ලබාගැනීම (Payment Received)</h3>
-              <button onClick={() => setPaymentModalOpen(false)} style={{ background: 'none', border: 'none', color: '#fff', fontSize: '18px', cursor: 'pointer' }}>✕</button>
-            </div>
-
-            <div style={{ padding: '18px' }}>
-              {/* Live Calculation Display */}
-              <div style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: '8px', padding: '12px', marginBottom: '16px' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px', color: '#374151' }}>
-                  <span>වත්මන් ශේෂය:</span>
-                  <span style={{ fontWeight: 'bold', color: '#dc2626' }}>රු. {currentBalance.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
-                </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px', color: '#374151', marginTop: '4px' }}>
-                  <span>ගෙවන මුදල:</span>
-                  <span style={{ fontWeight: 'bold', color: '#16a34a' }}>- රු. {(numPay || 0).toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
-                </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px', fontWeight: 'bold', color: '#0f172a', borderTop: '1px dashed #86efac', paddingTop: '6px', marginTop: '6px' }}>
-                  <span>ගෙවීමෙන් පසු නව ශේෂය:</span>
-                  <span style={{ color: calculatedBalanceAfterPay === 0 ? '#16a34a' : '#ea580c' }}>
-                    රු. {calculatedBalanceAfterPay.toLocaleString('en-US', { minimumFractionDigits: 2 })}
-                  </span>
-                </div>
-              </div>
-
-              <div style={{ marginBottom: '14px' }}>
-                <label style={{ display: 'block', fontSize: '13px', fontWeight: 'bold', color: '#334155', marginBottom: '6px' }}>
-                  ලබාගත් මුදල (රු.):
-                </label>
-                <input
-                  type="number"
-                  step="0.01"
-                  min="0.01"
-                  autoFocus
-                  required
-                  placeholder="0.00"
-                  value={payAmount}
-                  onChange={(e) => setPayAmount(e.target.value)}
-                  style={{ width: '100%', padding: '10px 12px', borderRadius: '6px', border: '2px solid #cbd5e1', fontSize: '18px', fontWeight: 'bold', boxSizing: 'border-box' }}
-                />
-              </div>
-
-              <div style={{ marginBottom: '18px' }}>
-                <label style={{ display: 'block', fontSize: '13px', fontWeight: 'bold', color: '#334155', marginBottom: '6px' }}>
-                  සටහන (Optional Note):
-                </label>
-                <input
-                  type="text"
-                  placeholder="උදා: මුදල් ගෙවීම / Cheque / Bank Transfer"
-                  value={payNote}
-                  onChange={(e) => setPayNote(e.target.value)}
-                  style={{ width: '100%', padding: '8px 12px', borderRadius: '6px', border: '1px solid #cbd5e1', fontSize: '13px', boxSizing: 'border-box' }}
-                />
-              </div>
-
-              {/* Action Buttons: Save & Print triggers InvoiceOutputManager */}
-              <div style={{ display: 'flex', gap: '10px' }}>
-                <button
-                  type="button"
-                  onClick={() => setPaymentModalOpen(false)}
-                  style={{ flex: 1, padding: '11px', background: '#f1f5f9', border: '1px solid #cbd5e1', borderRadius: '6px', color: '#475569', fontWeight: 'bold', cursor: 'pointer' }}
-                >
-                  අවලංගු කරන්න
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handlePaymentSubmit(true)}
-                  style={{ flex: 2, padding: '11px', background: '#16a34a', border: 'none', borderRadius: '6px', color: '#fff', fontWeight: 'bold', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px', boxShadow: '0 2px 4px rgba(22, 163, 74, 0.3)' }}
-                >
-                  🖨️ සුරකින්න & Print කරන්න
-                </button>
-              </div>
-
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ======================================================== */}
-      {/* MODAL 2: ණය එකතු කිරීම (ADD DEBT WITH PRINT BUTTON)       */}
-      {/* ======================================================== */}
-      {loanModalOpen && (
-        <div style={{ position: 'fixed', inset: 0, background: 'rgba(15, 23, 42, 0.65)', backdropFilter: 'blur(3px)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 10000, padding: '15px' }}>
-          <div style={{ background: '#fff', borderRadius: '12px', width: '100%', maxWidth: '440px', overflow: 'hidden', boxShadow: '0 20px 25px -5px rgba(0,0,0,0.2)' }}>
-            
-            <div style={{ background: '#ea580c', color: '#fff', padding: '14px 18px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <h3 style={{ margin: 0, fontSize: '16px' }}>➕ ණය එකතු කිරීම (Add Debt / Credit)</h3>
-              <button onClick={() => setLoanModalOpen(false)} style={{ background: 'none', border: 'none', color: '#fff', fontSize: '18px', cursor: 'pointer' }}>✕</button>
-            </div>
-
-            <div style={{ padding: '18px' }}>
-              {/* Live Calculation Display */}
-              <div style={{ background: '#fff7ed', border: '1px solid #fed7aa', borderRadius: '8px', padding: '12px', marginBottom: '16px' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px', color: '#374151' }}>
-                  <span>වත්මන් ශේෂය:</span>
-                  <span style={{ fontWeight: 'bold' }}>රු. {currentBalance.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
-                </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px', color: '#374151', marginTop: '4px' }}>
-                  <span>එකතු කරන ණය මුදල:</span>
-                  <span style={{ fontWeight: 'bold', color: '#ea580c' }}>+ රු. {(numLoan || 0).toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
-                </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px', fontWeight: 'bold', color: '#0f172a', borderTop: '1px dashed #fdba74', paddingTop: '6px', marginTop: '6px' }}>
-                  <span>ණයෙන් පසු නව මුළු ශේෂය:</span>
-                  <span style={{ color: '#dc2626' }}>
-                    රු. {calculatedBalanceAfterLoan.toLocaleString('en-US', { minimumFractionDigits: 2 })}
-                  </span>
-                </div>
-              </div>
-
-              <div style={{ marginBottom: '14px' }}>
-                <label style={{ display: 'block', fontSize: '13px', fontWeight: 'bold', color: '#334155', marginBottom: '6px' }}>
-                  ණය මුදල (රු.):
-                </label>
-                <input
-                  type="number"
-                  step="0.01"
-                  min="0.01"
-                  autoFocus
-                  required
-                  placeholder="0.00"
-                  value={loanAmount}
-                  onChange={(e) => setLoanAmount(e.target.value)}
-                  style={{ width: '100%', padding: '10px 12px', borderRadius: '6px', border: '2px solid #cbd5e1', fontSize: '18px', fontWeight: 'bold', boxSizing: 'border-box' }}
-                />
-              </div>
-
-              <div style={{ marginBottom: '18px' }}>
-                <label style={{ display: 'block', fontSize: '13px', fontWeight: 'bold', color: '#334155', marginBottom: '6px' }}>
-                  ණය ලබාදුන් හේතුව / සටහන:
-                </label>
-                <input
-                  type="text"
-                  placeholder="උදා: විශේෂ ණය මුදලක් / අත්තිකාරම්"
-                  value={loanNote}
-                  onChange={(e) => setLoanNote(e.target.value)}
-                  style={{ width: '100%', padding: '8px 12px', borderRadius: '6px', border: '1px solid #cbd5e1', fontSize: '13px', boxSizing: 'border-box' }}
-                />
-              </div>
-
-              {/* Action Buttons: Save & Print triggers InvoiceOutputManager */}
-              <div style={{ display: 'flex', gap: '10px' }}>
-                <button
-                  type="button"
-                  onClick={() => setLoanModalOpen(false)}
-                  style={{ flex: 1, padding: '11px', background: '#f1f5f9', border: '1px solid #cbd5e1', borderRadius: '6px', color: '#475569', fontWeight: 'bold', cursor: 'pointer' }}
-                >
-                  අවලංගු කරන්න
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleLoanSubmit(true)}
-                  style={{ flex: 2, padding: '11px', background: '#ea580c', border: 'none', borderRadius: '6px', color: '#fff', fontWeight: 'bold', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px', boxShadow: '0 2px 4px rgba(234, 88, 12, 0.3)' }}
-                >
-                  🖨️ සුරකින්න & Print කරන්න
-                </button>
-              </div>
-
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ======================================================== */}
-      {/* 3. DIRECT INVOICE OUTPUT MANAGER (ZERO WRAPPER CLASH)    */}
-      {/* ======================================================== */}
+    <div style={S.wrapper}>
+      {/* ── Direct InvoiceOutputManager Rendering ── */}
       {selectedPrintInvoice && (
         <InvoiceOutputManager
           invoice={selectedPrintInvoice}
@@ -1173,6 +742,547 @@ export default function CustomerDetailClient({
         />
       )}
 
+      {/* Profile Header Card */}
+      <div style={S.profileCard}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap' }}>
+          <div style={S.avatarWrapper}>
+            {customer?.profilePicture || customer?.photoUrl ? (
+              <img src={customer.profilePicture || customer.photoUrl} alt="" style={S.avatarImg} />
+            ) : (
+              <div style={S.avatarPlaceholder}>
+                {(customer?.name || '?')[0].toUpperCase()}
+              </div>
+            )}
+          </div>
+          <div style={{ flex: 1, minWidth: 200 }}>
+            <h2 style={S.customerName}>{customer?.name || 'Customer Details'}</h2>
+            <div style={S.infoGrid}>
+              <span>📞 <strong>{t.phone}:</strong> {customer?.phone || '-'}</span>
+              <span>📍 <strong>{t.address}:</strong> {customer?.address || '-'}</span>
+              {customer?.nic && <span>🆔 <strong>{t.nic}:</strong> {customer?.nic}</span>}
+            </div>
+          </div>
+          <div style={S.balBox}>
+            <div style={{ fontSize: 11, fontWeight: 700, color: '#991b1b', textTransform: 'uppercase' }}>
+              {t.balance}
+            </div>
+            <div style={{ fontSize: 24, fontWeight: 900, color: currentOutstanding > 0 ? '#dc2626' : '#16a34a', marginTop: 2 }}>
+              Rs. {fmt(currentOutstanding)}
+            </div>
+          </div>
+        </div>
+
+        {/* Action Buttons Bar */}
+        <div style={S.actionBar}>
+          <button onClick={() => setShowPayModal(true)} style={S.payBtn}>
+            {t.receivePayment}
+          </button>
+          <button onClick={() => setShowDebtModal(true)} style={S.debtBtn}>
+            {t.addDebt}
+          </button>
+          <button onClick={() => setShowEditModal(true)} style={S.editBtn}>
+            {t.editDetails}
+          </button>
+          <button onClick={loadAllCustomerData} style={S.refreshBtn}>
+            🔄 Refresh
+          </button>
+        </div>
+      </div>
+
+      {/* Tabs Bar */}
+      <div style={S.tabBar}>
+        <button
+          onClick={() => setActiveTab('invoices')}
+          style={{ ...S.tabBtn, ...(activeTab === 'invoices' ? S.tabBtnActive : {}) }}
+        >
+          {t.tabInvoices} ({invoices.length})
+        </button>
+        <button
+          onClick={() => setActiveTab('ledger')}
+          style={{ ...S.tabBtn, ...(activeTab === 'ledger' ? S.tabBtnActive : {}) }}
+        >
+          {t.tabLedger} ({transactions.length})
+        </button>
+        <button
+          onClick={() => setActiveTab('loans')}
+          style={{ ...S.tabBtn, ...(activeTab === 'loans' ? S.tabBtnActive : {}) }}
+        >
+          {t.tabLoans} ({loans.length})
+        </button>
+      </div>
+
+      {/* ── TAB 1: INVOICES (බිල්පත්) ── */}
+      {activeTab === 'invoices' && (
+        <div style={S.tableCard}>
+          <table style={S.table}>
+            <thead>
+              <tr style={S.thRow}>
+                <th style={S.th}>#</th>
+                <th style={S.th}>{t.date} & {t.time}</th>
+                <th style={S.th}>{t.invNo}</th>
+                <th style={{ ...S.th, textAlign: 'right' }}>{t.amount}</th>
+                <th style={{ ...S.th, textAlign: 'right' }}>{t.paid}</th>
+                <th style={{ ...S.th, textAlign: 'right' }}>{t.creditDue}</th>
+                <th style={{ ...S.th, textAlign: 'center' }}>{t.status}</th>
+                <th style={{ ...S.th, textAlign: 'center' }}>{t.action}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {invoices.length === 0 ? (
+                <tr><td colSpan="8" style={S.emptyTd}>{t.noInvoices}</td></tr>
+              ) : (
+                invoices.map((inv, idx) => (
+                  <tr key={inv.id || idx} style={S.tr}>
+                    <td style={S.td}>{idx + 1}</td>
+                    <td style={S.td}>
+                      <div style={{ fontWeight: 700, color: '#1e293b' }}>{inv.dateTimeInfo.date}</div>
+                      <div style={{ fontSize: 11, color: '#64748b' }}>{inv.dateTimeInfo.time}</div>
+                    </td>
+                    <td style={{ ...S.td, fontWeight: 700, color: '#2563eb' }}>
+                      #{inv.invoiceNumber}
+                    </td>
+                    <td style={{ ...S.td, textAlign: 'right', fontWeight: 800 }}>
+                      Rs.{fmt(inv.netAmount)}
+                    </td>
+                    <td style={{ ...S.td, textAlign: 'right', color: '#16a34a', fontWeight: 700 }}>
+                      Rs.{fmt(inv.payAmount)}
+                    </td>
+                    <td style={{ ...S.td, textAlign: 'right', color: inv.balance > 0 ? '#dc2626' : '#64748b', fontWeight: 800 }}>
+                      Rs.{fmt(inv.balance)}
+                    </td>
+                    <td style={{ ...S.td, textAlign: 'center' }}>
+                      {inv.balance <= 0 ? (
+                        <span style={S.settledBadge}>✅ {t.settled}</span>
+                      ) : (
+                        <span style={S.dueBadge}>⚠️ Credit</span>
+                      )}
+                    </td>
+                    <td style={{ ...S.td, textAlign: 'center' }}>
+                      <button
+                        onClick={() => handlePrintInvoice(inv)}
+                        style={S.printBtn}
+                      >
+                        {t.print}
+                      </button>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {/* ── TAB 2: TRANSACTIONS / LEDGER (ගනුදෙනු ඉතිහාසය) ── */}
+      {activeTab === 'ledger' && (
+        <div style={S.tableCard}>
+          <table style={S.table}>
+            <thead>
+              <tr style={S.thRow}>
+                <th style={S.th}>#</th>
+                <th style={S.th}>{t.date} & {t.time}</th>
+                <th style={S.th}>{t.type}</th>
+                <th style={S.th}>{t.desc}</th>
+                <th style={{ ...S.th, textAlign: 'right' }}>{t.amount}</th>
+                <th style={{ ...S.th, textAlign: 'right' }}>{t.balAfter}</th>
+                <th style={{ ...S.th, textAlign: 'center' }}>{t.action}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {transactions.length === 0 ? (
+                <tr><td colSpan="7" style={S.emptyTd}>{t.noLedger}</td></tr>
+              ) : (
+                transactions.map((tx, idx) => {
+                  const isPayment = tx.type === 'payment' || tx.type === 'in' || tx.amountReceived;
+                  return (
+                    <tr key={tx.id || idx} style={S.tr}>
+                      <td style={S.td}>{idx + 1}</td>
+                      <td style={S.td}>
+                        <div style={{ fontWeight: 700, color: '#1e293b' }}>{tx.dateTimeInfo.date}</div>
+                        <div style={{ fontSize: 11, color: '#64748b' }}>{tx.dateTimeInfo.time}</div>
+                      </td>
+                      <td style={S.td}>
+                        {isPayment ? (
+                          <span style={S.badgeGreen}>🟢 {t.paymentIn}</span>
+                        ) : (
+                          <span style={S.badgeRed}>🔴 {t.debtOut}</span>
+                        )}
+                      </td>
+                      <td style={{ ...S.td, color: '#475569', fontSize: 13 }}>
+                        {tx.note || tx.desc || tx.description || '-'}
+                      </td>
+                      <td style={{ ...S.td, textAlign: 'right', fontWeight: 900, color: isPayment ? '#16a34a' : '#dc2626', fontSize: 15 }}>
+                        {isPayment ? '-' : '+'}Rs.{fmt(tx.amount)}
+                      </td>
+                      <td style={{ ...S.td, textAlign: 'right', fontWeight: 800 }}>
+                        {tx.balanceAfter !== undefined ? `Rs.${fmt(tx.balanceAfter)}` : '-'}
+                      </td>
+                      <td style={{ ...S.td, textAlign: 'center' }}>
+                        <button
+                          onClick={() => isPayment ? handlePrintPaymentReceipt(tx) : handlePrintLoanVoucher(tx)}
+                          style={S.printBtn}
+                        >
+                          {t.printReceipt}
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {/* ── TAB 3: LOANS (ණය වාර්තා) ── */}
+      {activeTab === 'loans' && (
+        <div style={S.tableCard}>
+          <table style={S.table}>
+            <thead>
+              <tr style={S.thRow}>
+                <th style={S.th}>#</th>
+                <th style={S.th}>{t.date} & {t.time}</th>
+                <th style={S.th}>{t.desc}</th>
+                <th style={{ ...S.th, textAlign: 'right' }}>{t.amount}</th>
+                <th style={{ ...S.th, textAlign: 'center' }}>{t.action}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {loans.length === 0 ? (
+                <tr><td colSpan="5" style={S.emptyTd}>{t.noLoans}</td></tr>
+              ) : (
+                loans.map((loan, idx) => (
+                  <tr key={loan.id || idx} style={S.tr}>
+                    <td style={S.td}>{idx + 1}</td>
+                    <td style={S.td}>
+                      <div style={{ fontWeight: 700, color: '#1e293b' }}>{loan.dateTimeInfo.date}</div>
+                      <div style={{ fontSize: 11, color: '#64748b' }}>{loan.dateTimeInfo.time}</div>
+                    </td>
+                    <td style={{ ...S.td, color: '#334155' }}>
+                      {loan.note || loan.description || 'Credit Entry'}
+                    </td>
+                    <td style={{ ...S.td, textAlign: 'right', fontWeight: 900, color: '#dc2626', fontSize: 15 }}>
+                      Rs.{fmt(loan.amount)}
+                    </td>
+                    <td style={{ ...S.td, textAlign: 'center' }}>
+                      <button
+                        onClick={() => handlePrintLoanVoucher(loan)}
+                        style={S.printBtn}
+                      >
+                        {t.print}
+                      </button>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {/* ── MODAL: RECEIVE PAYMENT ── */}
+      {showPayModal && (
+        <div style={S.modalOverlay}>
+          <div style={S.modalBox}>
+            <div style={S.modalHead}>
+              <h3 style={{ margin: 0, fontSize: 18 }}>💵 {t.payModalTitle}</h3>
+              <button onClick={() => setShowPayModal(false)} style={S.closeModalBtn}>✕</button>
+            </div>
+
+            <div style={{ background: '#f8fafc', padding: 12, borderRadius: 10, marginBottom: 14 }}>
+              <div style={{ fontSize: 12, color: '#64748b' }}>වත්මන් ණය ශේෂය:</div>
+              <div style={{ fontSize: 20, fontWeight: 900, color: '#dc2626' }}>Rs. {fmt(currentOutstanding)}</div>
+            </div>
+
+            <div style={{ marginBottom: 14 }}>
+              <label style={S.label}>{t.amountLabel} *</label>
+              <input
+                type="number"
+                step="any"
+                autoFocus
+                value={payAmountInput}
+                onChange={e => setPayAmountInput(e.target.value)}
+                placeholder="0.00"
+                style={{ ...S.input, fontSize: 18, fontWeight: 800, color: '#16a34a' }}
+              />
+            </div>
+
+            {/* Live New Balance Display */}
+            {nn(payAmountInput) > 0 && (
+              <div style={{ background: '#dcfce7', border: '1px solid #86efac', padding: 10, borderRadius: 8, marginBottom: 14 }}>
+                <div style={{ fontSize: 12, color: '#166534', fontWeight: 700 }}>ගෙවීමෙන් පසු නව ශේෂය (Live Balance):</div>
+                <div style={{ fontSize: 18, fontWeight: 900, color: '#15803d' }}>
+                  Rs. {fmt(liveBalanceAfterPay)}
+                </div>
+              </div>
+            )}
+
+            <div style={{ marginBottom: 14 }}>
+              <label style={S.label}>{t.payMethod}</label>
+              <select
+                value={payMethodInput}
+                onChange={e => setPayMethodInput(e.target.value)}
+                style={S.input}
+              >
+                <option value="Cash">Cash (මුදල්)</option>
+                <option value="Card">Card / Bank Transfer</option>
+                <option value="Online">Online / QR</option>
+                <option value="Cheque">Cheque</option>
+              </select>
+            </div>
+
+            <div style={{ marginBottom: 18 }}>
+              <label style={S.label}>{t.note}</label>
+              <input
+                type="text"
+                value={payNoteInput}
+                onChange={e => setPayNoteInput(e.target.value)}
+                placeholder="සටහනක් ඇතුළත් කරන්න..."
+                style={S.input}
+              />
+            </div>
+
+            <div style={{ display: 'flex', gap: 10 }}>
+              <button
+                type="button"
+                onClick={() => setShowPayModal(false)}
+                style={S.modalCancelBtn}
+              >
+                {t.cancel}
+              </button>
+              <button
+                type="button"
+                disabled={isActionLoading}
+                onClick={() => handleSavePayment(false)}
+                style={S.modalSaveBtn}
+              >
+                {t.saveOnly}
+              </button>
+              <button
+                type="button"
+                disabled={isActionLoading}
+                onClick={() => handleSavePayment(true)}
+                style={S.modalPrintBtn}
+              >
+                {t.saveAndPrint}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── MODAL: ADD DEBT ── */}
+      {showDebtModal && (
+        <div style={S.modalOverlay}>
+          <div style={S.modalBox}>
+            <div style={S.modalHead}>
+              <h3 style={{ margin: 0, fontSize: 18 }}>➕ {t.debtModalTitle}</h3>
+              <button onClick={() => setShowDebtModal(false)} style={S.closeModalBtn}>✕</button>
+            </div>
+
+            <div style={{ background: '#f8fafc', padding: 12, borderRadius: 10, marginBottom: 14 }}>
+              <div style={{ fontSize: 12, color: '#64748b' }}>වත්මන් ණය ශේෂය:</div>
+              <div style={{ fontSize: 20, fontWeight: 900, color: '#dc2626' }}>Rs. {fmt(currentOutstanding)}</div>
+            </div>
+
+            <div style={{ marginBottom: 14 }}>
+              <label style={S.label}>{t.debtAmountLabel} *</label>
+              <input
+                type="number"
+                step="any"
+                autoFocus
+                value={debtAmountInput}
+                onChange={e => setDebtAmountInput(e.target.value)}
+                placeholder="0.00"
+                style={{ ...S.input, fontSize: 18, fontWeight: 800, color: '#dc2626' }}
+              />
+            </div>
+
+            {/* Live New Balance Display */}
+            {nn(debtAmountInput) > 0 && (
+              <div style={{ background: '#fee2e2', border: '1px solid #fca5a5', padding: 10, borderRadius: 8, marginBottom: 14 }}>
+                <div style={{ fontSize: 12, color: '#991b1b', fontWeight: 700 }}>එකතු කිරීමෙන් පසු නව ශේෂය (Live Balance):</div>
+                <div style={{ fontSize: 18, fontWeight: 900, color: '#dc2626' }}>
+                  Rs. {fmt(liveBalanceAfterDebt)}
+                </div>
+              </div>
+            )}
+
+            <div style={{ marginBottom: 18 }}>
+              <label style={S.label}>{t.note}</label>
+              <input
+                type="text"
+                value={debtNoteInput}
+                onChange={e => setDebtNoteInput(e.target.value)}
+                placeholder="ණය විස්තරය..."
+                style={S.input}
+              />
+            </div>
+
+            <div style={{ display: 'flex', gap: 10 }}>
+              <button
+                type="button"
+                onClick={() => setShowDebtModal(false)}
+                style={S.modalCancelBtn}
+              >
+                {t.cancel}
+              </button>
+              <button
+                type="button"
+                disabled={isActionLoading}
+                onClick={() => handleSaveDebt(false)}
+                style={S.modalSaveBtn}
+              >
+                {t.saveOnly}
+              </button>
+              <button
+                type="button"
+                disabled={isActionLoading}
+                onClick={() => handleSaveDebt(true)}
+                style={S.modalPrintBtn}
+              >
+                {t.saveAndPrint}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── MODAL: EDIT CUSTOMER DETAILS & PHOTO ── */}
+      {showEditModal && (
+        <div style={S.modalOverlay}>
+          <div style={S.modalBox}>
+            <div style={S.modalHead}>
+              <h3 style={{ margin: 0, fontSize: 18 }}>✏️ {t.editDetails}</h3>
+              <button onClick={() => setShowEditModal(false)} style={S.closeModalBtn}>✕</button>
+            </div>
+
+            <form onSubmit={handleSaveProfile} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              {/* Photo Upload */}
+              <div style={{ display: 'flex', alignItems: 'center', gap: 14, background: '#f8fafc', padding: 10, borderRadius: 10 }}>
+                <div style={{ width: 60, height: 60, borderRadius: '50%', overflow: 'hidden', background: '#e2e8f0', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                  {editFormData.profilePicture ? (
+                    <img src={editFormData.profilePicture} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                  ) : (
+                    <span style={{ fontSize: 24, color: '#94a3b8' }}>📷</span>
+                  )}
+                </div>
+                <div>
+                  <label style={{ padding: '6px 12px', background: '#e0e7ff', color: '#4338ca', borderRadius: 8, fontSize: 12, fontWeight: 700, cursor: 'pointer', display: 'inline-block' }}>
+                    📁 {t.uploadPhoto}
+                    <input type="file" accept="image/*" onChange={handleProfilePhotoChange} style={{ display: 'none' }} />
+                  </label>
+                  {editFormData.profilePicture && (
+                    <button
+                      type="button"
+                      onClick={() => setEditFormData(prev => ({ ...prev, profilePicture: '' }))}
+                      style={{ marginLeft: 8, padding: '6px 10px', background: '#fee2e2', color: '#dc2626', border: 'none', borderRadius: 8, fontSize: 12, fontWeight: 700, cursor: 'pointer' }}
+                    >
+                      ✕ {t.removePhoto}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div>
+                <label style={S.label}>නම *</label>
+                <input
+                  style={S.input}
+                  value={editFormData.name}
+                  onChange={e => setEditFormData({ ...editFormData, name: e.target.value })}
+                  required
+                />
+              </div>
+
+              <div>
+                <label style={S.label}>දුරකථන *</label>
+                <input
+                  style={S.input}
+                  value={editFormData.phone}
+                  onChange={e => setEditFormData({ ...editFormData, phone: e.target.value })}
+                  required
+                />
+              </div>
+
+              <div>
+                <label style={S.label}>ලිපිනය</label>
+                <input
+                  style={S.input}
+                  value={editFormData.address}
+                  onChange={e => setEditFormData({ ...editFormData, address: e.target.value })}
+                />
+              </div>
+
+              <div>
+                <label style={S.label}>NIC</label>
+                <input
+                  style={S.input}
+                  value={editFormData.nic}
+                  onChange={e => setEditFormData({ ...editFormData, nic: e.target.value })}
+                />
+              </div>
+
+              <div style={{ display: 'flex', gap: 10, marginTop: 8 }}>
+                <button type="button" onClick={() => setShowEditModal(false)} style={S.modalCancelBtn}>
+                  {t.cancel}
+                </button>
+                <button type="submit" disabled={isActionLoading} style={S.modalSaveBtn}>
+                  {isActionLoading ? t.saving : t.saveOnly}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
+
+/* ════════════════════════════════════════
+   STYLES
+════════════════════════════════════════ */
+const S = {
+  wrapper: { padding: 16, fontFamily: 'sans-serif', background: '#f8fafc', minHeight: '100%' },
+  profileCard: { background: '#ffffff', borderRadius: 14, padding: 18, border: '1px solid #e2e8f0', boxShadow: '0 4px 6px -1px rgba(0,0,0,0.05)', marginBottom: 16 },
+  avatarWrapper: { width: 70, height: 70, borderRadius: '50%', overflow: 'hidden', border: '2px solid #e2e8f0', flexShrink: 0 },
+  avatarImg: { width: '100%', height: '100%', objectFit: 'cover' },
+  avatarPlaceholder: { width: '100%', height: '100%', background: 'linear-gradient(135deg,#3b82f6,#2563eb)', color: 'white', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 26, fontWeight: 800 },
+  customerName: { margin: '0 0 6px 0', fontSize: 20, color: '#1e293b', fontWeight: 800 },
+  infoGrid: { display: 'flex', gap: 16, flexWrap: 'wrap', fontSize: 13, color: '#475569' },
+  balBox: { background: '#fef2f2', border: '2px solid #fca5a5', borderRadius: 12, padding: '10px 16px', textAlign: 'right', minWidth: 160 },
+
+  actionBar: { display: 'flex', gap: 10, marginTop: 14, paddingTop: 14, borderTop: '1px solid #f1f5f9', flexWrap: 'wrap' },
+  payBtn: { padding: '9px 18px', background: '#16a34a', color: 'white', border: 'none', borderRadius: 8, fontWeight: 700, fontSize: 13, cursor: 'pointer', boxShadow: '0 2px 4px rgba(22,163,74,0.2)' },
+  debtBtn: { padding: '9px 18px', background: '#dc2626', color: 'white', border: 'none', borderRadius: 8, fontWeight: 700, fontSize: 13, cursor: 'pointer', boxShadow: '0 2px 4px rgba(220,38,38,0.2)' },
+  editBtn: { padding: '9px 16px', background: '#f1f5f9', color: '#334155', border: '1px solid #cbd5e1', borderRadius: 8, fontWeight: 700, fontSize: 13, cursor: 'pointer' },
+  refreshBtn: { padding: '9px 14px', background: '#f8fafc', color: '#64748b', border: '1px solid #e2e8f0', borderRadius: 8, fontWeight: 600, fontSize: 13, cursor: 'pointer' },
+
+  tabBar: { display: 'flex', gap: 8, marginBottom: 12, borderBottom: '2px solid #e2e8f0', paddingBottom: 4 },
+  tabBtn: { padding: '8px 16px', background: 'transparent', border: 'none', borderBottom: '3px solid transparent', fontWeight: 700, fontSize: 14, color: '#64748b', cursor: 'pointer' },
+  tabBtnActive: { color: '#2563eb', borderBottom: '3px solid #2563eb' },
+
+  tableCard: { background: 'white', borderRadius: 12, border: '1px solid #e2e8f0', overflowX: 'auto', boxShadow: '0 2px 4px rgba(0,0,0,0.02)' },
+  table: { width: '100%', borderCollapse: 'collapse', fontSize: 13 },
+  thRow: { background: '#f8fafc' },
+  th: { padding: '12px 14px', borderBottom: '2px solid #e2e8f0', color: '#475569', fontWeight: 700, fontSize: 12, textAlign: 'left' },
+  tr: { borderBottom: '1px solid #f1f5f9' },
+  td: { padding: '12px 14px', color: '#334155', verticalAlign: 'middle' },
+  emptyTd: { padding: 40, textAlign: 'center', color: '#94a3b8', fontWeight: 600 },
+
+  printBtn: { padding: '6px 12px', background: '#2563eb', color: 'white', border: 'none', borderRadius: 6, fontWeight: 700, fontSize: 11, cursor: 'pointer', boxShadow: '0 2px 4px rgba(37,99,235,0.2)' },
+  settledBadge: { background: '#dcfce7', color: '#166534', padding: '4px 8px', borderRadius: 6, fontWeight: 700, fontSize: 11 },
+  dueBadge: { background: '#fee2e2', color: '#991b1b', padding: '4px 8px', borderRadius: 6, fontWeight: 700, fontSize: 11 },
+  badgeGreen: { background: '#dcfce7', color: '#166534', padding: '4px 8px', borderRadius: 6, fontWeight: 700, fontSize: 11, display: 'inline-block' },
+  badgeRed: { background: '#fee2e2', color: '#991b1b', padding: '4px 8px', borderRadius: 6, fontWeight: 700, fontSize: 11, display: 'inline-block' },
+
+  // Modals
+  modalOverlay: { position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.6)', backdropFilter: 'blur(3px)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 10001, padding: 16 },
+  modalBox: { background: 'white', padding: 22, borderRadius: 16, width: '100%', maxWidth: 440, boxShadow: '0 20px 40px rgba(0,0,0,0.25)' },
+  modalHead: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 },
+  closeModalBtn: { background: '#f1f5f9', border: 'none', width: 30, height: 30, borderRadius: '50%', cursor: 'pointer', fontWeight: 'bold' },
+  label: { display: 'block', marginBottom: 4, fontWeight: 700, fontSize: 12, color: '#475569' },
+  input: { width: '100%', padding: '10px 12px', borderRadius: 8, border: '2px solid #e2e8f0', fontSize: 13, boxSizing: 'border-box' },
+  modalCancelBtn: { flex: 1, padding: 11, background: '#f1f5f9', color: '#64748b', border: 'none', borderRadius: 8, fontWeight: 700, cursor: 'pointer' },
+  modalSaveBtn: { flex: 1, padding: 11, background: '#2563eb', color: 'white', border: 'none', borderRadius: 8, fontWeight: 700, cursor: 'pointer' },
+  modalPrintBtn: { flex: 1.3, padding: 11, background: 'linear-gradient(135deg,#10b981,#059669)', color: 'white', border: 'none', borderRadius: 8, fontWeight: 700, cursor: 'pointer' }
+};
