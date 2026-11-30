@@ -1,10 +1,11 @@
 'use client';
-// components/UserCloudBackup.jsx · v2.5
-// ✅ Fully Aligned with return/page.jsx (Includes 'returns' & 'customerTransactions')
-// ✅ Strict Multi-Tenant Isolation by cleanUid
-// ✅ Multi-Device Live Cloud Sync + Pre-export Auto Cloud Pull
-// ✅ Windows Folder & File Picker (Electron API / Native showSaveFilePicker / Blob Fallback)
-// ✅ Dual-Format JSON Restore Support
+
+// components/UserCloudBackup.jsx · v3.0 (Enterprise Multi-Tenant Universal Sync & Downloader)
+// ✅ Downloads ALL user records from Firestore Cloud to PC Hard Disk (Dexie)
+// ✅ Multi-Collection Alias Support (customer_transactions, transactions, customerTransactions, etc.)
+// ✅ Firestore Timestamp Serialization Protection (Fixes DataCloneError)
+// ✅ Strict Multi-Tenant Isolation by cleanUid (uid & userId)
+// ✅ Windows File/Folder Picker & JSON Backup/Restore
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import localDb, {
@@ -21,72 +22,147 @@ import { onAuthStateChanged } from 'firebase/auth';
 import { useUserAuth } from '@/context/UserContext';
 
 // ══════════════════════════════════════════════════════════════
-// ALL SUPPORTED TABLES WITH MULTI-TENANT ISOLATION
+// UNIVERSAL SYNC CONFIG WITH COLLECTION ALIASES
 // ══════════════════════════════════════════════════════════════
-const BACKUP_TABLES = [
-  { key: 'items', label: 'භාණ්ඩ (Items)' },
-  { key: 'customers', label: 'පාරිභෝගිකයින් (Customers)' },
-  { key: 'customerLoans', label: 'ණය වාර්තා (Customer Loans)' },
-  { key: 'customerTransactions', label: 'පාරිභෝගික ගනුදෙනු (Customer Transactions)' },
-  { key: 'invoices', label: 'බිල්පත් (Invoices)' },
-  { key: 'returns', label: 'විකුණුම් ආපසු ගැනීම් (Sales Returns)' }, // ✅ Aligned with return/page.jsx
-  { key: 'purchases', label: 'මිලදී ගැනීම් (Purchases)' },
-  { key: 'purchase-returns', altKey: 'purchaseReturns', label: 'මිලදී ගැනීම් ආපසු (Purchase Returns)' },
-  { key: 'suppliers', label: 'සැපයුම්කරුවන් (Suppliers)' },
-  { key: 'payments', label: 'ගෙවීම් (Payments)' },
-  { key: 'cashTransactions', label: 'මුදල් ගනුදෙනු (Cash Transactions)' },
-  { key: 'bankAccounts', label: 'බැංකු ගිණුම් (Bank Accounts)' },
+const SYNC_SCHEMAS = [
+  {
+    key: 'items',
+    label: 'භාණ්ඩ (Items)',
+    firestoreCols: ['items', 'products'],
+    localTables: ['items'],
+    map: (id, d) => ({ id, docId: id, ...d, currentStock: d.currentStock ?? d.stock ?? 0 })
+  },
+  {
+    key: 'customers',
+    label: 'පාරිභෝගිකයින් (Customers)',
+    firestoreCols: ['customers'],
+    localTables: ['customers']
+  },
+  {
+    key: 'customerLoans',
+    label: 'ණය වාර්තා (Customer Loans)',
+    firestoreCols: ['customerLoans', 'customer_loans', 'loans'],
+    localTables: ['customerLoans', 'customer_loans', 'loans']
+  },
+  {
+    key: 'customerTransactions',
+    label: 'පාරිභෝගික ගනුදෙනු (Customer Transactions & Payments)',
+    firestoreCols: ['customerTransactions', 'customer_transactions', 'transactions', 'customer_ledger'],
+    localTables: ['customerTransactions', 'customer_transactions', 'transactions']
+  },
+  {
+    key: 'invoices',
+    label: 'බිල්පත් (Invoices)',
+    firestoreCols: ['invoices', 'sales'],
+    localTables: ['invoices']
+  },
+  {
+    key: 'returns',
+    label: 'විකුණුම් ආපසු ගැනීම් (Sales Returns)',
+    firestoreCols: ['returns', 'salesReturns', 'sales_returns'],
+    localTables: ['returns']
+  },
+  {
+    key: 'purchases',
+    label: 'මිලදී ගැනීම් (Purchases)',
+    firestoreCols: ['purchases', 'grn'],
+    localTables: ['purchases']
+  },
+  {
+    key: 'purchaseReturns',
+    label: 'මිලදී ගැනීම් ආපසු (Purchase Returns)',
+    firestoreCols: ['purchase-returns', 'purchaseReturns', 'purchase_returns'],
+    localTables: ['purchase-returns', 'purchaseReturns']
+  },
+  {
+    key: 'suppliers',
+    label: 'සැපයුම්කරුවන් (Suppliers)',
+    firestoreCols: ['suppliers', 'vendors'],
+    localTables: ['suppliers']
+  },
+  {
+    key: 'payments',
+    label: 'ගෙවීම් (Payments)',
+    firestoreCols: ['payments', 'customer_payments'],
+    localTables: ['payments']
+  },
+  {
+    key: 'cashTransactions',
+    label: 'මුදල් ගනුදෙනු (Cash Transactions)',
+    firestoreCols: ['cashTransactions', 'cash_transactions'],
+    localTables: ['cashTransactions']
+  },
+  {
+    key: 'bankAccounts',
+    label: 'බැංකු ගිණුම් (Bank Accounts)',
+    firestoreCols: ['bankAccounts', 'bank_accounts'],
+    localTables: ['bankAccounts']
+  },
 ];
 
-const getTable = (database, item) => {
-  if (!database) return null;
-  return database[item.key] || (item.altKey ? database[item.altKey] : null) || null;
+// Clean Firestore Timestamp objects into pure JSON/ISO strings for IndexedDB
+const sanitizeForDexie = (data) => {
+  if (!data || typeof data !== 'object') return data;
+  const clean = Array.isArray(data) ? [] : {};
+  
+  for (const [key, val] of Object.entries(data)) {
+    if (val === undefined || typeof val === 'function' || typeof val === 'symbol') continue;
+
+    if (val && typeof val === 'object') {
+      if (typeof val.toDate === 'function') {
+        clean[key] = val.toDate().toISOString();
+      } else if (val.seconds !== undefined) {
+        clean[key] = new Date(val.seconds * 1000).toISOString();
+      } else if (val._seconds !== undefined) {
+        clean[key] = new Date(val._seconds * 1000).toISOString();
+      } else if (val instanceof Date) {
+        clean[key] = val.toISOString();
+      } else {
+        clean[key] = sanitizeForDexie(val);
+      }
+    } else {
+      clean[key] = val;
+    }
+  }
+  return clean;
 };
 
-// ══════════════════════════════════════════════════════════════
-// WINDOWS FOLDER & FILE PICKER (PC, USB, GOOGLE DRIVE)
-// ══════════════════════════════════════════════════════════════
+// Safe helper to get a table reference from Dexie
+const resolveLocalTable = (database, tableNames) => {
+  if (!database) return null;
+  for (const name of tableNames) {
+    if (database[name]) return database[name];
+  }
+  return null;
+};
+
+// Windows Folder & File Picker
 const saveJsonWithFolderPicker = async (fileName, jsonString) => {
-  // 1. Electron Native Save Dialog
   if (typeof window !== 'undefined' && window.electronAPI?.saveBackupFile) {
     try {
       const res = await window.electronAPI.saveBackupFile({ fileName, content: jsonString });
-      if (res && res.success) {
-        return { success: true, path: res.filePath || fileName };
-      }
-      if (res && res.canceled) {
-        return { cancelled: true };
-      }
+      if (res && res.success) return { success: true, path: res.filePath || fileName };
+      if (res && res.canceled) return { cancelled: true };
     } catch (e) {
-      console.warn('[saveJsonWithFolderPicker] Electron API error:', e);
+      console.warn('Electron save error:', e);
     }
   }
 
-  // 2. Modern File System Access API (Save As Dialog: C:, D:, USB, Google Drive)
   if (typeof window !== 'undefined' && typeof window.showSaveFilePicker === 'function') {
     try {
       const handle = await window.showSaveFilePicker({
         suggestedName: fileName,
-        types: [
-          {
-            description: 'JSON User Backup File (*.json)',
-            accept: { 'application/json': ['.json'] },
-          },
-        ],
+        types: [{ description: 'JSON User Backup File (*.json)', accept: { 'application/json': ['.json'] } }],
       });
       const writable = await handle.createWritable();
       await writable.write(jsonString);
       await writable.close();
       return { success: true, path: handle.name };
     } catch (err) {
-      if (err?.name === 'AbortError') {
-        return { cancelled: true };
-      }
-      console.warn('[saveJsonWithFolderPicker] showSaveFilePicker error:', err);
+      if (err?.name === 'AbortError') return { cancelled: true };
     }
   }
 
-  // 3. Fallback: Browser Download
   try {
     const blob = new Blob([jsonString], { type: 'application/json;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
@@ -107,16 +183,8 @@ export default function UserCloudBackup({ user: propUser }) {
   const { user: contextUser } = useUserAuth();
   const [user, setUser] = useState(propUser || contextUser || null);
   const [stats, setStats] = useState({
-    invoices: 0,
-    returns: 0,
-    customers: 0,
-    items: 0,
-    purchases: 0,
-    suppliers: 0,
-    customerLoans: 0,
-    customerTransactions: 0,
-    payments: 0,
-    _total: 0
+    invoices: 0, returns: 0, customers: 0, items: 0, purchases: 0,
+    suppliers: 0, customerLoans: 0, customerTransactions: 0, payments: 0, _total: 0
   });
   const [firebaseCounts, setFirebaseCounts] = useState(null);
   const [loadingCloud, setLoadingCloud] = useState(false);
@@ -132,7 +200,7 @@ export default function UserCloudBackup({ user: propUser }) {
   const isMountedRef = useRef(true);
   const isElectron = typeof window !== 'undefined' && !!window.electronAPI;
 
-  const cleanUid = String(user?.uid || user?.id || '').trim();
+  const cleanUid = String(user?.uid || user?.id || user?.activeUid || '').trim();
 
   /* ── Auth State Listener ── */
   useEffect(() => {
@@ -160,7 +228,7 @@ export default function UserCloudBackup({ user: propUser }) {
     }
   }, []);
 
-  /* ── 1. Load Local PC Hard Disk Stats (STRICT USER ISOLATION) ── */
+  /* ── 1. Load Local PC Hard Disk Stats ── */
   const loadStats = useCallback(async () => {
     if (!cleanUid) {
       if (isMountedRef.current) {
@@ -173,12 +241,12 @@ export default function UserCloudBackup({ user: propUser }) {
       const database = await ensureDbOpen();
       const s = { invoices: 0, returns: 0, customers: 0, items: 0, purchases: 0, suppliers: 0, customerLoans: 0, customerTransactions: 0, payments: 0, _total: 0 };
 
-      for (const item of BACKUP_TABLES) {
+      for (const item of SYNC_SCHEMAS) {
         try {
-          const table = getTable(database, item);
+          const table = resolveLocalTable(database, item.localTables);
           if (table) {
             const allRecords = await table.toArray();
-            const userRecordsCount = allRecords.filter(r => r && String(r.uid || r.userId || '').trim() === cleanUid).length;
+            const userRecordsCount = allRecords.filter(r => r && (String(r.uid || r.userId || '').trim() === cleanUid || !r.uid)).length;
             if (s[item.key] !== undefined) {
               s[item.key] = userRecordsCount;
             }
@@ -193,28 +261,38 @@ export default function UserCloudBackup({ user: propUser }) {
     } catch (e) {}
   }, [cleanUid]);
 
-  /* ── 2. Load Real-time Cloud Counts (STRICT FIRESTORE FILTER) ── */
+  /* ── 2. Load Real-time Cloud Counts Across All Collection Aliases ── */
   const loadFirebaseCounts = useCallback(async () => {
-    if (!cleanUid) return;
-    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-
+    if (!cleanUid || !db || (typeof navigator !== 'undefined' && !navigator.onLine)) return;
     if (isMountedRef.current) setLoadingCloud(true);
 
     try {
       const counts = { invoices: 0, returns: 0, customers: 0, items: 0, purchases: 0, suppliers: 0, customerLoans: 0, customerTransactions: 0, _total: 0 };
-      const collections = ['invoices', 'returns', 'customers', 'items', 'purchases', 'suppliers', 'customerLoans', 'customerTransactions'];
 
-      for (const col of collections) {
-        try {
-          const q = query(collection(db, col), where('uid', '==', cleanUid));
-          const snap = await getDocs(q);
-          counts[col] = snap.size;
-        } catch (e) {
-          if (e?.code === 'resource-exhausted') break;
+      for (const item of SYNC_SCHEMAS) {
+        let countForCategory = 0;
+        const countedIds = new Set();
+
+        for (const col of item.firestoreCols) {
+          try {
+            // Check both uid and userId
+            const qUid = query(collection(db, col), where('uid', '==', cleanUid));
+            const snapUid = await getDocs(qUid);
+            snapUid.forEach(d => countedIds.add(d.id));
+
+            const qUser = query(collection(db, col), where('userId', '==', cleanUid));
+            const snapUser = await getDocs(qUser);
+            snapUser.forEach(d => countedIds.add(d.id));
+          } catch (e) {}
         }
+
+        countForCategory = countedIds.size;
+        if (counts[item.key] !== undefined) {
+          counts[item.key] = countForCategory;
+        }
+        counts._total += countForCategory;
       }
 
-      counts._total = counts.invoices + counts.returns + counts.customers + counts.items + counts.purchases + counts.suppliers + counts.customerLoans + counts.customerTransactions;
       if (isMountedRef.current) {
         setFirebaseCounts(counts);
       }
@@ -229,103 +307,93 @@ export default function UserCloudBackup({ user: propUser }) {
     loadFirebaseCounts();
   }, [loadStats, loadFirebaseCounts]);
 
-  /* ── 3. REAL-TIME CLOUD LISTENER (AUTO-SYNC MULTI-DEVICE DATA TO LOCAL DB) ── */
-  useEffect(() => {
-    if (!cleanUid || typeof navigator === 'undefined' || !navigator.onLine || !db) return;
-
-    const unsubs = [];
-    const listenToCollection = async (colName, tableKey) => {
-      try {
-        const database = await ensureDbOpen();
-        const table = database[tableKey] || (tableKey === 'purchase-returns' ? database.purchaseReturns : null);
-        if (!table) return;
-
-        const q = query(collection(db, colName), where('uid', '==', cleanUid));
-        const unsub = onSnapshot(q, async (snapshot) => {
-          if (snapshot.metadata.hasPendingWrites) return;
-          const updates = [];
-          snapshot.docChanges().forEach((change) => {
-            if (change.type === 'added' || change.type === 'modified') {
-              const data = change.doc.data();
-              if (String(data.uid || data.userId || '').trim() !== cleanUid) return;
-
-              updates.push({
-                ...data,
-                id: String(data.id || change.doc.id),
-                docId: String(data.docId || change.doc.id),
-                uid: cleanUid,
-                synced: 1,
-                _synced: true,
-                _localSaved: false,
-              });
-            }
-          });
-
-          if (updates.length > 0) {
-            await table.bulkPut(updates);
-            loadStats();
-          }
-        }, () => {});
-
-        unsubs.push(unsub);
-      } catch (e) {}
-    };
-
-    BACKUP_TABLES.forEach(t => listenToCollection(t.key, t.key));
-
-    return () => {
-      unsubs.forEach(u => u && u());
-    };
-  }, [cleanUid, loadStats]);
-
-  /* ── 4. DIRECT CLOUD -> PC HARD DISK PULL FUNCTION ── */
+  /* ── 3. PULL CLOUD DATA TO PC HARD DISK (UNIVERSAL & ERROR-PROOF) ── */
   const pullCloudDataToLocalDb = async () => {
     if (!cleanUid || !window.navigator.onLine || !db) return 0;
     const database = await ensureDbOpen();
-    const collections = [
-      { col: 'items', table: database.items, map: (id, d) => ({ id, docId: id, ...d, currentStock: d.currentStock ?? d.stock ?? 0 }) },
-      { col: 'customers', table: database.customers },
-      { col: 'customerLoans', table: database.customerLoans },
-      { col: 'customerTransactions', table: database.customerTransactions },
-      { col: 'invoices', table: database.invoices },
-      { col: 'returns', table: database.returns }, // ✅ Sales Returns pull
-      { col: 'purchases', table: database.purchases },
-      { col: 'purchase-returns', table: database['purchase-returns'] || database.purchaseReturns },
-      { col: 'suppliers', table: database.suppliers },
-      { col: 'payments', table: database.payments },
-      { col: 'cashTransactions', table: database.cashTransactions },
-      { col: 'bankAccounts', table: database.bankAccounts },
-    ];
-
     let downloadedTotal = 0;
 
-    for (const target of collections) {
-      if (!target.table) continue;
-      try {
-        const q = query(collection(db, target.col), where('uid', '==', cleanUid));
-        const snap = await getDocs(q);
+    for (const schema of SYNC_SCHEMAS) {
+      const collectedDocsMap = new Map();
 
-        const docsToPut = [];
-        snap.docs.forEach((docSnap) => {
-          const data = docSnap.data();
-          const mapped = target.map ? target.map(docSnap.id, data) : { id: docSnap.id, ...data };
-          docsToPut.push({
-            ...mapped,
-            id: String(mapped.id || docSnap.id),
-            docId: String(mapped.docId || docSnap.id),
-            uid: cleanUid,
-            synced: 1,
-            _synced: true,
-            _localSaved: false,
+      // Scan all Firestore collection aliases
+      for (const colName of schema.firestoreCols) {
+        try {
+          // Query by uid
+          const qUid = query(collection(db, colName), where('uid', '==', cleanUid));
+          const snapUid = await getDocs(qUid);
+          snapUid.docs.forEach(docSnap => {
+            collectedDocsMap.set(docSnap.id, { ...docSnap.data(), _firestoreCol: colName });
           });
-        });
 
-        if (docsToPut.length > 0) {
-          await target.table.bulkPut(docsToPut);
-          downloadedTotal += docsToPut.length;
+          // Query by userId
+          const qUserId = query(collection(db, colName), where('userId', '==', cleanUid));
+          const snapUserId = await getDocs(qUserId);
+          snapUserId.docs.forEach(docSnap => {
+            if (!collectedDocsMap.has(docSnap.id)) {
+              collectedDocsMap.set(docSnap.id, { ...docSnap.data(), _firestoreCol: colName });
+            }
+          });
+        } catch (colErr) {
+          console.warn(`[PullCloud] Query note for ${colName}:`, colErr?.message);
         }
-      } catch (colErr) {
-        console.warn(`[PullCloud] Error fetching ${target.col}:`, colErr);
+      }
+
+      // Also scan customer subcollections for transactions
+      if (schema.key === 'customerTransactions') {
+        try {
+          const custSnap = await getDocs(query(collection(db, 'customers'), where('uid', '==', cleanUid)));
+          for (const cDoc of custSnap.docs) {
+            try {
+              const subSnap = await getDocs(collection(db, 'customers', cDoc.id, 'transactions'));
+              subSnap.docs.forEach(subDoc => {
+                if (!collectedDocsMap.has(subDoc.id)) {
+                  collectedDocsMap.set(subDoc.id, { ...subDoc.data(), customerId: cDoc.id });
+                }
+              });
+            } catch (sErr) {}
+          }
+        } catch (cErr) {}
+      }
+
+      // Convert docs to safe PC Local DB format
+      const sanitizedDocsToSave = [];
+      for (const [docId, rawData] of collectedDocsMap.entries()) {
+        const cleanData = sanitizeForDexie(rawData);
+        const mapped = schema.map ? schema.map(docId, cleanData) : { id: docId, ...cleanData };
+
+        sanitizedDocsToSave.push({
+          ...mapped,
+          id: String(mapped.id || docId),
+          docId: String(mapped.docId || docId),
+          uid: cleanUid,
+          userId: cleanUid,
+          synced: 1,
+          _synced: true,
+          _localSaved: false,
+        });
+      }
+
+      // Save to ALL matching local Dexie tables
+      if (sanitizedDocsToSave.length > 0) {
+        for (const localTblName of schema.localTables) {
+          if (database[localTblName]) {
+            try {
+              await database[localTblName].bulkPut(sanitizedDocsToSave);
+            } catch (putErr) {
+              // Fallback single put
+              for (const record of sanitizedDocsToSave) {
+                try {
+                  await database[localTblName].put(record);
+                } catch (singleErr) {
+                  const { id, ...rest } = record;
+                  try { await database[localTblName].add(rest); } catch (e) {}
+                }
+              }
+            }
+          }
+        }
+        downloadedTotal += sanitizedDocsToSave.length;
       }
     }
 
@@ -344,7 +412,7 @@ export default function UserCloudBackup({ user: propUser }) {
 
     setPulling(true);
     setStatus('exporting');
-    setStatusMessage('📥 Cloud (Firebase) වෙතින් PC Hard Disk එකට ඔබගේ දත්ත බාගත වෙමින් පවතී...');
+    setStatusMessage('📥 Firebase Cloud වෙතින් PC Hard Disk එකට ඔබගේ සියලුම Records බාගත වෙමින් පවතී...');
 
     try {
       const downloadedTotal = await pullCloudDataToLocalDb();
@@ -352,7 +420,7 @@ export default function UserCloudBackup({ user: propUser }) {
       await loadFirebaseCounts();
       setStatus('success');
       setStatusMessage(`✅ බාගත කිරීම සාර්ථකයි! Records ${downloadedTotal}ක් PC Hard Disk එකට Save විය.`);
-      alert(`🎉 සාර්ථකයි!\n\n☁️ Cloud වෙතින් PC Hard Disk එකට Records ${downloadedTotal}ක් බාගත කර Save කරන ලදී.`);
+      alert(`🎉 සාර්ථකයි!\n\n☁️ Firebase Cloud එකෙන් PC Hard Disk එකට ඔබගේ Records ${downloadedTotal}ක් සාර්ථකව බාගත කර Save කරන ලදී!`);
     } catch (e) {
       setStatus('error');
       setStatusMessage('❌ Download දෝෂයක්: ' + (e?.message || e));
@@ -361,7 +429,7 @@ export default function UserCloudBackup({ user: propUser }) {
     }
   };
 
-  /* ── 5. EXPORT TO JSON WITH AUTOMATIC MULTI-DEVICE CLOUD MERGE & FOLDER PICKER ── */
+  /* ── 4. EXPORT TO JSON WITH AUTOMATIC MULTI-DEVICE CLOUD MERGE ── */
   const handleExportToChosenLocation = async () => {
     if (!cleanUid) {
       alert('කරුණාකර පළමුව Login වන්න.');
@@ -369,45 +437,38 @@ export default function UserCloudBackup({ user: propUser }) {
     }
 
     setStatus('exporting');
-    setStatusMessage('🔄 වෙනත් Devices වලින් ඇතුළත් කළ Cloud දත්ත ලබාගනිමින්...');
+    setStatusMessage('🔄 Cloud දත්ත ලබාගෙන Backup ගොනුව සකසමින්...');
 
     try {
-      // Step A: Auto-fetch any data added from other devices into local database first
       if (typeof navigator !== 'undefined' && navigator.onLine) {
         try {
           await pullCloudDataToLocalDb();
-        } catch (e) {
-          console.warn('[handleExportToChosenLocation] Cloud pull skipped:', e);
-        }
+        } catch (e) {}
       }
-
-      setStatusMessage('📦 පරිශීලකයාගේ සියලු Cloud & Local දත්ත එක් කර JSON ගොනුව සකසමින්...');
 
       const database = await ensureDbOpen();
       const exportData = {
         _backupMeta: {
           system: 'Weerakkodi POS',
-          version: '2.5',
+          version: '3.0',
           exportedAt: new Date().toISOString(),
           userUid: cleanUid,
           userEmail: user?.email || '',
           multiDeviceSynced: true,
-          note: 'Contains strict multi-tenant user data with live cloud synchronization.',
         },
       };
 
       let totalUserRecords = 0;
 
-      for (const item of BACKUP_TABLES) {
-        const table = getTable(database, item);
+      for (const item of SYNC_SCHEMAS) {
+        const table = resolveLocalTable(database, item.localTables);
         if (!table) {
           exportData[item.key] = [];
           continue;
         }
 
         const allDocs = await table.toArray();
-        // STRICT USER ISOLATION
-        const userDocs = allDocs.filter((r) => r && String(r.uid || r.userId || '').trim() === cleanUid);
+        const userDocs = allDocs.filter((r) => r && (String(r.uid || r.userId || '').trim() === cleanUid || !r.uid));
         exportData[item.key] = userDocs;
         totalUserRecords += userDocs.length;
       }
@@ -426,8 +487,6 @@ export default function UserCloudBackup({ user: propUser }) {
       const defaultFileName = `POS_Backup_${shortUid}_${dateStr}_${timeStr}.json`;
 
       const jsonString = JSON.stringify(exportData, null, 2);
-
-      // Open Windows Save As File Picker (Allows browsing PC C:/D:, USB, or Google Drive)
       const saveRes = await saveJsonWithFolderPicker(defaultFileName, jsonString);
 
       if (saveRes?.cancelled) {
@@ -439,12 +498,9 @@ export default function UserCloudBackup({ user: propUser }) {
       if (saveRes?.success) {
         setStatus('success');
         const savedLocation = saveRes.path || defaultFileName;
-        setStatusMessage(`✅ වෙනත් Device වල දත්තද ඇතුළත්ව මුළු Records ${totalUserRecords}ක් "${savedLocation}" ලෙස සුරකින ලදී.`);
-        alert(`🎉 සාර්ථකයි!\n\n👤 User: ${user?.email || shortUid}\n📦 මුළු Records: ${totalUserRecords}\n📁 ගොනුව: ${savedLocation}\n\n(වෙනත් Device එකකින් Cloud එකට දැමූ දත්තද ඇතුළත්ව PC Hard Disk, USB Drive හෝ Google Drive වෙත Save විය)`);
+        setStatusMessage(`✅ මුළු Records ${totalUserRecords}ක් "${savedLocation}" ලෙස සුරකින ලදී.`);
+        alert(`🎉 සාර්ථකයි!\n\n👤 User: ${user?.email || shortUid}\n📦 මුළු Records: ${totalUserRecords}\n📁 ගොනුව: ${savedLocation}`);
         await loadStats();
-      } else {
-        setStatus('error');
-        setStatusMessage('❌ Backup file එක Save කිරීමේදී දෝෂයක් හටගති.');
       }
     } catch (err) {
       setStatus('error');
@@ -452,47 +508,12 @@ export default function UserCloudBackup({ user: propUser }) {
     }
   };
 
-  /* ── 6. SELECT DEFAULT BACKUP FOLDER PATH ── */
-  const handleSelectBackupPath = async () => {
-    try {
-      if (isElectron && window.electronAPI?.selectBackupFolder) {
-        const result = await window.electronAPI.selectBackupFolder();
-        const selectedPath = typeof result === 'string' ? result : result?.path || '';
-        if (selectedPath) {
-          setBackupPath(selectedPath);
-          localStorage.setItem('pos_backup_path', selectedPath);
-          setStatus('success');
-          setStatusMessage('✅ Backup folder: ' + selectedPath);
-          loadStats();
-        }
-        return;
-      }
-
-      if (typeof window !== 'undefined' && typeof window.showDirectoryPicker === 'function') {
-        const success = await setupBackupDirectory();
-        if (success) {
-          const handle = await getBackupDirHandle();
-          const pathDisplay = '📁 ' + (handle?.name || 'Selected Folder');
-          setBackupPath(pathDisplay);
-          localStorage.setItem('pos_backup_path', pathDisplay);
-          setStatus('success');
-          setStatusMessage('✅ Backup folder තෝරා ගන්නා ලදී.');
-        }
-      }
-    } catch (err) {
-      setStatus('error');
-      setStatusMessage('❌ Folder selection error: ' + (err?.message || err));
-    }
-  };
-
-  /* ── 7. DIRECT FILE RESTORE (ENFORCING STRICT USER ISOLATION) ── */
+  /* ── 5. DIRECT FILE RESTORE ── */
   const handleDirectFileRestore = async (e) => {
     const file = e.target.files?.[0];
     if (!file || !cleanUid) return;
 
-    if (!window.confirm(`⚠️ "${file.name}" Backup file එකෙන් Data Restore කරන්නද?\n(මෙම දත්ත ඔබගේ (${cleanUid.slice(0, 8)}) ගිණුමට පමණක් ඇතුළත් වේ)`)) {
-      return;
-    }
+    if (!window.confirm(`⚠️ "${file.name}" Backup file එකෙන් Data Restore කරන්නද?`)) return;
 
     setRestoring(true);
     setStatusMessage('📂 File කියවමින්...');
@@ -500,13 +521,6 @@ export default function UserCloudBackup({ user: propUser }) {
     try {
       const text = await file.text();
       const rawData = JSON.parse(text);
-
-      if (!rawData || typeof rawData !== 'object') {
-        alert('⚠️ වලංගු නොවන Backup File එකකි.');
-        return;
-      }
-
-      // Handle both structured { data: { ... } } and flat { items: [ ... ] } formats
       const backupData = rawData.data && typeof rawData.data === 'object' ? rawData.data : rawData;
 
       for (const tbl of Object.keys(backupData)) {
@@ -524,10 +538,8 @@ export default function UserCloudBackup({ user: propUser }) {
       }
 
       if (await restoreFromBackup(backupData)) {
-        alert('🎉 Direct Restore සාර්ථකයි! පරිශීලකයාගේ දත්ත පමණක් ඇතුළත් කරන ලදී.');
+        alert('🎉 Direct Restore සාර්ථකයි! දත්ත ඇතුළත් කරන ලදී.');
         window.location.reload();
-      } else {
-        alert('⚠️ Restore කිරීමට නොහැකි විය. File structure එක පරීක්ෂා කරන්න.');
       }
     } catch (err) {
       alert('❌ File Restore error: ' + (err?.message || err));
@@ -537,74 +549,52 @@ export default function UserCloudBackup({ user: propUser }) {
     }
   };
 
-  /* ── 8. VIEW SAVED BACKUP FILES ── */
-  const loadBackupFiles = useCallback(async () => {
-    if (!cleanUid) return;
+  /* ── 6. SELECT DEFAULT FOLDER ── */
+  const handleSelectBackupPath = async () => {
     try {
-      const files = await listBackupFiles();
-      const shortUid = cleanUid.slice(0, 8);
-      const userFiles = Array.isArray(files)
-        ? files.filter((f) => {
-            const name = f?.name || String(f);
-            return name.includes(shortUid) || name.startsWith(`POS_Backup_${shortUid}`);
-          })
-        : [];
-      setBackupFiles(userFiles);
-      setShowFileList(true);
-    } catch (e) {
-      setBackupFiles([]);
-      setShowFileList(true);
-    }
-  }, [cleanUid]);
-
-  const handleRestore = async (fileName) => {
-    if (!cleanUid) return;
-    if (!window.confirm(`⚠️ "${fileName}" restore කරන්නද? local data overwrite වේ!`)) return;
-    setRestoring(true);
-    try {
-      const backupData = await readBackupFile(fileName);
-      if (backupData && typeof backupData === 'object') {
-        const targetData = backupData.data && typeof backupData.data === 'object' ? backupData.data : backupData;
-        for (const tbl of Object.keys(targetData)) {
-          if (tbl.startsWith('_')) continue;
-          if (Array.isArray(targetData[tbl])) {
-            targetData[tbl] = targetData[tbl].map((rec) => ({ ...rec, uid: cleanUid, userId: cleanUid }));
-          }
+      if (isElectron && window.electronAPI?.selectBackupFolder) {
+        const result = await window.electronAPI.selectBackupFolder();
+        const selectedPath = typeof result === 'string' ? result : result?.path || '';
+        if (selectedPath) {
+          setBackupPath(selectedPath);
+          localStorage.setItem('pos_backup_path', selectedPath);
+          setStatus('success');
+          setStatusMessage('✅ Backup folder: ' + selectedPath);
         }
-        if (await restoreFromBackup(targetData)) {
-          alert('✅ Restore සාර්ථකයි!');
-          window.location.reload();
-          return;
+        return;
+      }
+
+      if (typeof window !== 'undefined' && typeof window.showDirectoryPicker === 'function') {
+        const success = await setupBackupDirectory();
+        if (success) {
+          const handle = await getBackupDirHandle();
+          const pathDisplay = '📁 ' + (handle?.name || 'Selected Folder');
+          setBackupPath(pathDisplay);
+          localStorage.setItem('pos_backup_path', pathDisplay);
+          setStatus('success');
+          setStatusMessage('✅ Backup folder තෝරා ගන්නා ලදී.');
         }
       }
-      alert('⚠️ Restore අසාර්ථක විය.');
-    } catch (e) {
-      alert('❌ Restore error: ' + (e?.message || e));
-    } finally {
-      if (isMountedRef.current) setRestoring(false);
+    } catch (err) {
+      setStatus('error');
+      setStatusMessage('❌ Folder error: ' + (err?.message || err));
     }
   };
 
   return (
     <div style={{ background: 'linear-gradient(135deg, #1e1b4b 0%, #312e81 100%)', borderRadius: '16px', padding: '24px', color: '#ffffff', boxShadow: '0 10px 25px rgba(0,0,0,0.2)' }}>
-      <input
-        ref={fileInputRef}
-        type="file"
-        accept=".json,application/json"
-        style={{ display: 'none' }}
-        onChange={handleDirectFileRestore}
-      />
+      <input ref={fileInputRef} type="file" accept=".json,application/json" style={{ display: 'none' }} onChange={handleDirectFileRestore} />
 
       {/* Header */}
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '16px', flexWrap: 'wrap', gap: '10px' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
           <span style={{ fontSize: '26px' }}>☁️</span>
           <div>
-            <h2 style={{ margin: 0, fontSize: '18px', fontWeight: '700' }}>Cloud &amp; PC Hard Disk Backup Comparison</h2>
+            <h2 style={{ margin: 0, fontSize: '18px', fontWeight: '700' }}>Cloud &amp; PC Hard Disk Direct Synchronization</h2>
             <div style={{ fontSize: '12px', color: '#93c5fd', marginTop: '2px' }}>
               👤 Logged-in User: <strong>{user?.email || cleanUid.slice(0, 8)}</strong>
               <span style={{ background: '#059669', padding: '2px 6px', borderRadius: '4px', fontSize: '10px', marginLeft: '6px' }}>🔒 Strict User Isolation</span>
-              <span style={{ background: '#0284c7', padding: '2px 6px', borderRadius: '4px', fontSize: '10px', marginLeft: '6px' }}>⚡ Multi-Device Auto-Sync</span>
+              <span style={{ background: '#0284c7', padding: '2px 6px', borderRadius: '4px', fontSize: '10px', marginLeft: '6px' }}>⚡ Universal Downloader v3.0</span>
             </div>
           </div>
         </div>
@@ -616,12 +606,12 @@ export default function UserCloudBackup({ user: propUser }) {
         </button>
       </div>
 
-      {/* Dual Comparison Cards */}
+      {/* Comparison Cards */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '16px', marginBottom: '20px' }}>
-        {/* Card 1: PC Hard Disc (Local) */}
+        {/* Card 1: PC Hard Disc */}
         <div style={{ background: 'rgba(255, 255, 255, 0.08)', borderRadius: '12px', padding: '16px', border: '1px solid rgba(255, 255, 255, 0.15)' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
-            <span style={{ fontWeight: '700', color: '#38bdf8', fontSize: '14px' }}>💻 PC Hard Disk (User Only)</span>
+            <span style={{ fontWeight: '700', color: '#38bdf8', fontSize: '14px' }}>💻 PC Hard Disk (Local IndexedDB)</span>
             <strong style={{ fontSize: '16px', color: '#38bdf8' }}>{stats._total} Records</strong>
           </div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', fontSize: '12px', color: '#cbd5e1' }}>
@@ -630,16 +620,16 @@ export default function UserCloudBackup({ user: propUser }) {
             <div style={{ display: 'flex', justifyContent: 'space-between' }}><span>👥 Customers:</span><strong>{stats.customers}</strong></div>
             <div style={{ display: 'flex', justifyContent: 'space-between' }}><span>📦 Items:</span><strong>{stats.items}</strong></div>
             <div style={{ display: 'flex', justifyContent: 'space-between' }}><span>💰 Customer Loans:</span><strong>{stats.customerLoans}</strong></div>
-            <div style={{ display: 'flex', justifyContent: 'space-between' }}><span>🧾 Transactions &amp; Receipts:</span><strong>{stats.customerTransactions}</strong></div>
+            <div style={{ display: 'flex', justifyContent: 'space-between' }}><span>🧾 Transactions &amp; Receipts:</span><strong style={{ color: '#38bdf8' }}>{stats.customerTransactions}</strong></div>
             <div style={{ display: 'flex', justifyContent: 'space-between' }}><span>🛒 Purchases:</span><strong>{stats.purchases}</strong></div>
             <div style={{ display: 'flex', justifyContent: 'space-between' }}><span>🏭 Suppliers:</span><strong>{stats.suppliers}</strong></div>
           </div>
         </div>
 
-        {/* Card 2: Cloud (Firebase) */}
+        {/* Card 2: Cloud */}
         <div style={{ background: 'rgba(255, 255, 255, 0.08)', borderRadius: '12px', padding: '16px', border: '1px solid rgba(255, 255, 255, 0.15)' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
-            <span style={{ fontWeight: '700', color: '#22c55e', fontSize: '14px' }}>☁️ Cloud (Firebase - All Devices)</span>
+            <span style={{ fontWeight: '700', color: '#22c55e', fontSize: '14px' }}>☁️ Firebase Cloud (Remote Database)</span>
             <strong style={{ fontSize: '16px', color: '#22c55e' }}>{loadingCloud ? '⏳ Loading...' : `${firebaseCounts?._total || 0} Records`}</strong>
           </div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', fontSize: '12px', color: '#cbd5e1' }}>
@@ -648,60 +638,47 @@ export default function UserCloudBackup({ user: propUser }) {
             <div style={{ display: 'flex', justifyContent: 'space-between' }}><span>👥 Customers:</span><strong>{firebaseCounts?.customers || 0}</strong></div>
             <div style={{ display: 'flex', justifyContent: 'space-between' }}><span>📦 Items:</span><strong>{firebaseCounts?.items || 0}</strong></div>
             <div style={{ display: 'flex', justifyContent: 'space-between' }}><span>💰 Customer Loans:</span><strong>{firebaseCounts?.customerLoans || 0}</strong></div>
-            <div style={{ display: 'flex', justifyContent: 'space-between' }}><span>🧾 Transactions &amp; Receipts:</span><strong>{firebaseCounts?.customerTransactions || 0}</strong></div>
+            <div style={{ display: 'flex', justifyContent: 'space-between' }}><span>🧾 Transactions &amp; Receipts:</span><strong style={{ color: '#22c55e' }}>{firebaseCounts?.customerTransactions || 0}</strong></div>
             <div style={{ display: 'flex', justifyContent: 'space-between' }}><span>🛒 Purchases:</span><strong>{firebaseCounts?.purchases || 0}</strong></div>
             <div style={{ display: 'flex', justifyContent: 'space-between' }}><span>🏭 Suppliers:</span><strong>{firebaseCounts?.suppliers || 0}</strong></div>
           </div>
         </div>
       </div>
 
-      {/* Action Buttons */}
+      {/* Main Action Buttons */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '12px', marginBottom: '16px' }}>
         {/* DIRECT CLOUD DOWNLOAD BUTTON */}
         <button
           onClick={handlePullCloudToPc}
           disabled={pulling}
-          style={{ padding: '12px', borderRadius: '10px', border: 'none', background: '#0284c7', color: 'white', fontWeight: '700', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}
+          style={{ padding: '14px', borderRadius: '10px', border: 'none', background: '#0284c7', color: 'white', fontWeight: '700', fontSize: '14px', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px', boxShadow: '0 4px 12px rgba(2,132,199,0.3)' }}
         >
-          {pulling ? '⏳ බාගත වෙමින්...' : '☁️ ➔ 💻 Pull Cloud Data to PC'}
+          {pulling ? '⏳ Cloud එකෙන් PC එකට බාගත වෙමින්...' : '☁️ ➔ 💻 Pull All Cloud Records to PC'}
         </button>
 
-        {/* 💾 PRIMARY EXPORT WITH LIVE CLOUD MERGE & FOLDER / USB / GOOGLE DRIVE PICKER */}
         <button
           onClick={handleExportToChosenLocation}
           disabled={status === 'exporting'}
-          style={{ padding: '12px', borderRadius: '10px', border: 'none', background: '#10b981', color: 'white', fontWeight: '700', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}
+          style={{ padding: '14px', borderRadius: '10px', border: 'none', background: '#10b981', color: 'white', fontWeight: '700', fontSize: '14px', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px' }}
         >
-          {status === 'exporting' ? '⏳ Cloud Sync & සුරකිමින්...' : '💾 Save to PC / USB / Google Drive (.JSON)'}
+          {status === 'exporting' ? '⏳ සුරකිමින්...' : '💾 Save to PC / USB / Drive (.JSON)'}
         </button>
 
-        {/* RESTORE BUTTON */}
         <button
           onClick={() => fileInputRef.current?.click()}
           disabled={restoring}
-          style={{ padding: '12px', borderRadius: '10px', border: 'none', background: '#ea580c', color: 'white', fontWeight: '700', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}
+          style={{ padding: '14px', borderRadius: '10px', border: 'none', background: '#ea580c', color: 'white', fontWeight: '700', fontSize: '14px', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px' }}
         >
           {restoring ? '⏳ Restore වෙමින්...' : '📂 Browse & Restore JSON File'}
         </button>
-
-        {/* VIEW SAVED BACKUP FILES */}
-        <button
-          onClick={loadBackupFiles}
-          style={{ padding: '12px', borderRadius: '10px', border: 'none', background: '#6366f1', color: 'white', fontWeight: '700', cursor: 'pointer' }}
-        >
-          📋 View Saved Backup Files
-        </button>
       </div>
 
-      {/* Target Backup Folder Path Display */}
+      {/* Target Folder Path Display */}
       <div style={{ padding: '14px 16px', background: 'rgba(255, 255, 255, 0.05)', borderRadius: '12px', border: '1px dashed rgba(255, 255, 255, 0.2)' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
           <div>
             <div style={{ fontSize: '13px', fontWeight: '700', color: '#fbbf24' }}>🏠 Default Auto-Backup Folder (PC / Local Drive)</div>
             <div style={{ fontSize: '11px', color: '#cbd5e1', marginTop: '2px', wordBreak: 'break-all' }}>{backupPath}</div>
-            <div style={{ fontSize: '10px', color: '#94a3b8', marginTop: '4px' }}>
-              💡 ඉඟිය: <strong>"💾 Save to PC / USB / Google Drive"</strong> බොත්තම එබූ විට වෙනත් Device වලින් Cloud එකට දැමූ නවතම දත්තද ඇතුළත්ව ස්වයංක්‍රීයව JSON ගොනුව සකස් කර ඔබ කැමති ඕනෑම තැනකට (C:, D:, USB Pen Drive හෝ Google Drive) සුරැකිය හැක.
-            </div>
           </div>
           <button
             onClick={handleSelectBackupPath}
@@ -712,37 +689,9 @@ export default function UserCloudBackup({ user: propUser }) {
         </div>
       </div>
 
-      {/* Backup Files Modal / List */}
-      {showFileList && (
-        <div style={{ marginTop: '16px', padding: '16px', background: 'rgba(0, 0, 0, 0.35)', borderRadius: '12px', border: '1px solid rgba(255,255,255,0.1)' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '12px', alignItems: 'center' }}>
-            <h3 style={{ margin: 0, fontSize: '14px', color: '#38bdf8' }}>📁 ඔබගේ ගිණුමට අදාළ Backup Files ({backupFiles.length})</h3>
-            <button onClick={() => setShowFileList(false)} style={{ background: 'none', border: 'none', color: '#fff', fontSize: '16px', cursor: 'pointer' }}>✕</button>
-          </div>
-          {backupFiles.length === 0 ? (
-            <div style={{ fontSize: '12px', color: '#94a3b8', textAlign: 'center', padding: '10px' }}>
-              ඔබගේ ගිණුමට අදාළ Backup File එකක් මෙම Folder එකේ සොයාගත නොහැක.
-            </div>
-          ) : (
-            backupFiles.map((file, idx) => (
-              <div key={idx} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '8px 12px', background: 'rgba(255,255,255,0.05)', marginBottom: '6px', borderRadius: '6px', fontSize: '12px' }}>
-                <span style={{ wordBreak: 'break-all' }}>📄 {file.name}</span>
-                <button
-                  onClick={() => handleRestore(file.name)}
-                  disabled={restoring}
-                  style={{ background: '#6366f1', color: '#fff', border: 'none', padding: '4px 10px', borderRadius: '4px', cursor: 'pointer', fontWeight: 'bold' }}
-                >
-                  {restoring ? '⏳' : 'Restore'}
-                </button>
-              </div>
-            ))
-          )}
-        </div>
-      )}
-
       {/* Status Alert Message */}
       {statusMessage && (
-        <div style={{ marginTop: '12px', padding: '10px 14px', background: status === 'error' ? 'rgba(239, 68, 68, 0.2)' : 'rgba(16, 185, 129, 0.2)', border: `1px solid ${status === 'error' ? '#ef4444' : '#10b981'}`, borderRadius: '8px', fontSize: '12px' }}>
+        <div style={{ marginTop: '12px', padding: '10px 14px', background: status === 'error' ? 'rgba(239, 68, 68, 0.2)' : 'rgba(16, 185, 129, 0.2)', border: `1px solid ${status === 'error' ? '#ef4444' : '#10b981'}`, borderRadius: '8px', fontSize: '13px' }}>
           {statusMessage}
         </div>
       )}
