@@ -4,6 +4,8 @@
 // ✅ Instant Print (< 0.05s) & Zero-Lag POS Checkout
 // ✅ UOM price calculation FIXED — supports both rate and factor fields
 // ✅ Language-aware + Quota-safe & Multi-Tenant Isolated
+// ✅ Direct Click to Customer Detail Page (/customers/[id]/CustomerDetailClient)
+
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useSearchParams } from 'next/navigation';
 import { db } from '@/shared/firebase-config';
@@ -39,6 +41,7 @@ const keyboardStyles = `
   .kb-help-bar span{font-size:10px;padding:3px 7px;border-radius:4px;font-weight:700;white-space:nowrap}
   .kb-help-key{background:#475569;color:#f1f5f9;border:1px solid #64748b}
   .kb-help-desc{color:#cbd5e1;padding:3px 2px!important}
+  .cust-link:hover{color:#1d4ed8!important; text-decoration: underline!important;}
 `;
 
 /* ══════════════════════════════════════════════════════════════
@@ -81,6 +84,7 @@ const TRANSLATIONS = {
     mixedLabel:'Mixed', selectBankPlease:'⚠️ Please select bank!',
     creditLabel:'credit', orderLabel:'Order',
     customerCreated:'✅ Customer created!', imageError:'❌ Photo error',
+    viewCustomerTip: 'පාරිභෝගික ගිණුම් විස්තර සහ ගනුදෙනු ඉතිහාසය බලන්න',
   },
   en: {
     title:'New Invoice', searchItem:'Search item...', sellingPrice:'Price (MRP)',
@@ -118,6 +122,7 @@ const TRANSLATIONS = {
     mixedLabel:'Mixed', selectBankPlease:'⚠️ Please select bank!',
     creditLabel:'credit', orderLabel:'Order',
     customerCreated:'✅ Customer created!', imageError:'❌ Photo error',
+    viewCustomerTip: 'View customer ledger and transaction history',
   },
 };
 
@@ -172,7 +177,6 @@ const getConvRate = (conv) => {
   if (!conv) return 0;
   return R2(conv.rate ?? conv.factor ?? conv.conversionRate ?? conv.ratio ?? 0);
 };
-
 const getUomFactor = (selectedUom, baseUomName, availableUnits) => {
   if (!selectedUom || !baseUomName) return 1;
   const selLower = selectedUom.toLowerCase().trim();
@@ -193,28 +197,24 @@ const getUomFactor = (selectedUom, baseUomName, availableUnits) => {
   }
   return 1;
 };
-
 const getOriginalPrice = (item, pt = 'retail') => {
   if (!item) return 0;
   if (pt === 'wholesale') return R2(item.sellingPriceWholesale || item.wholesalePrice || 0);
   if (pt === 'loose') return R2(item.sellingPriceLoose || item.loosePrice || 0);
   return R2(item.sellingPriceRetail || item.retailPrice || item.sellingPrice || item.price || item.mrp || 0);
 };
-
 const getItemDisc = (item, pt = 'retail') => {
   if (!item) return 0;
   if (pt === 'wholesale') return R2(item.wholesaleDiscount || 0);
   if (pt === 'loose') return R2(item.looseDiscount || 0);
   return R2(item.retailDiscount || item.discPercent || item.discount || 0);
 };
-
 const getYourPrice = (item, pt = 'retail') => {
   if (!item) return 0;
   if (pt === 'wholesale') return R2(item.wholesaleYourPrice || 0);
   if (pt === 'loose') return R2(item.looseYourPrice || 0);
   return R2(item.retailYourPrice || 0);
 };
-
 const calcPricesForUom = (item, priceType, uomFactor) => {
   const f = Math.max(0.0001, R2(uomFactor || 1));
   const baseMRP = getOriginalPrice(item, priceType);
@@ -252,7 +252,6 @@ const getBatchPrice = (batch, pt = 'retail') => {
   }
   return { original: o, discount: d, net: R2(o - (o * d / 100)) };
 };
-
 const getSinhala = (i) => i?.sinhalaName || i?.nameSi || '';
 const getRack = (i) => i?.rackName || i?.rack || i?.rackNo || i?.location || '';
 const getBaseUnit = (i) => i?.packSize || i?.uomName || i?.uom || '';
@@ -289,7 +288,6 @@ const getDocStock = (item) => {
   if (item.stock != null && item.stock !== '') return R2(item.stock);
   return 0;
 };
-
 const getBatchRemainingInfo = (bi) => {
   if (!bi) return { remaining: 0, isTracked: false };
   const p = R2(bi.qty || bi.quantity || 0);
@@ -300,7 +298,6 @@ const getBatchRemainingInfo = (bi) => {
 };
 const getBatchRemaining = (bi) => getBatchRemainingInfo(bi).remaining;
 const getBatchTime = (b) => b?.createdAt?.toDate?.()?.getTime?.() || new Date(b?.date || 0).getTime() || 0;
-
 const extractBatches = (itemId, sources) => {
   if (!itemId || !sources) return [];
   const batches = [];
@@ -336,7 +333,6 @@ const extractBatches = (itemId, sources) => {
   if (fi !== -1) batches[batches.length - 1 - fi].isFIFO = true;
   return batches;
 };
-
 const getLastBatchPrice = (itemId, sources, pt = 'retail') => {
   if (!itemId || !sources) return null;
   let lb = null, lt = 0;
@@ -364,7 +360,6 @@ const getLastBatchPrice = (itemId, sources, pt = 'retail') => {
   const bp = getBatchPrice(lb, pt);
   return { batch: lb, original: bp.original, discount: bp.discount, net: bp.net, buyingNet: R2(lb.buyingNetPrice) };
 };
-
 const allocateFIFO = (batches, need, preferredId = '') => {
   if (!need || need <= 0 || !Array.isArray(batches))
     return { allocations: [], allocated: 0, shortage: R2(need || 0) };
@@ -414,7 +409,6 @@ const getBalSt = (b) => {
 const isContactPickerSupported = () =>
   typeof navigator !== 'undefined' && typeof window !== 'undefined' &&
   'contacts' in navigator && 'ContactsManager' in window;
-
 const pickContactFromPhone = async () => {
   if (!isContactPickerSupported()) return null;
   try {
@@ -431,7 +425,6 @@ const pickContactFromPhone = async () => {
     return { name: c.name?.[0] || '', phone: c.tel?.[0] || '', photo };
   } catch { return null; }
 };
-
 const resizeImage = (base64, maxSize = 200) => new Promise(resolve => {
   if (!base64) { resolve(''); return; }
   const img = new Image();
@@ -446,7 +439,6 @@ const resizeImage = (base64, maxSize = 200) => new Promise(resolve => {
   img.onerror = () => resolve('');
   img.src = base64;
 });
-
 const blobToBase64 = (blob) => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(blob); });
 const deepCloneItems = (items) => { try { return JSON.parse(JSON.stringify(items)); } catch { return items.map(i => ({ ...i })); } };
 
@@ -528,7 +520,6 @@ POSBatchCard.displayName = 'POSBatchCard';
    SAVE HELPERS
    ══════════════════════════════════════════════════════════════ */
 const isPersistedCustomer = (cust) => !!cust?.id && cust.id !== 'CASH_CUSTOMER' && cust.id !== 'TEMP_ORDER_CUSTOMER';
-
 const snapshotInvoiceState = ({ safeInvoiceItems, selectedCustomer, finalNetAmount, payAmount, balance, paymentMethod, subTotal, billDiscountPercent, billDiscount, exchangeAmount, totalDiscount, invoiceRemark, selectedBankAccountId, selectedBankAccount }) => {
   const fc = selectedCustomer || { id: 'CASH_CUSTOMER', name: 'Cash Customer', phone: '', address: '' };
   return {
@@ -549,7 +540,6 @@ const snapshotInvoiceState = ({ safeInvoiceItems, selectedCustomer, finalNetAmou
     bankInfo: paymentMethod === 'etransfer' && selectedBankAccount ? { bankAccountId: selectedBankAccount.id, bankName: selectedBankAccount.bankName || '' } : {}
   };
 };
-
 const calculateCostSummary = (items) => {
   let totalCost = 0, hasCost = false;
   items.forEach(item => {
@@ -559,15 +549,12 @@ const calculateCostSummary = (items) => {
   });
   return { totalCost: R2(totalCost), hasCost };
 };
-
 const calculateSellingRevenue = (items) => R2(items.reduce((sum, i) => sum + R2(i.lineTotal || R2(i.yourPrice) * R2(i.qty)), 0));
-
 const getCreditSaleInfo = (actualCashReceived, netAmount) => {
   const isCreditSale = actualCashReceived < netAmount - 0.01;
   const creditAmount = isCreditSale ? R2(netAmount - actualCashReceived) : 0;
   return { isCreditSale, creditAmount, isFullCredit: actualCashReceived < 1 && netAmount > 0 };
 };
-
 const buildInvoicePayload = ({ user, snap, invoiceNo, actionType, mode, isFullCredit }) => ({
   uid: user.uid, customerId: snap.customer.id, customerName: snap.customer.name,
   customerPhone: snap.customer.phone || '', customerAddress: snap.customer.address || '', invoiceNo,
@@ -595,7 +582,6 @@ const buildInvoicePayload = ({ user, snap, invoiceNo, actionType, mode, isFullCr
   itemCount: snap.items.length, createdAt: serverTimestamp(), mode,
   status: actionType === 'draft' ? 'draft' : 'completed', remarks: snap.remark, ...snap.bankInfo,
 });
-
 const buildDeductionMap = (items) => {
   const d = {};
   items.forEach(i => {
@@ -604,7 +590,6 @@ const buildDeductionMap = (items) => {
   });
   return d;
 };
-
 const buildBatchUpdateMap = (items) => {
   const u = {};
   items.forEach(i => {
@@ -617,12 +602,10 @@ const buildBatchUpdateMap = (items) => {
   });
   return u;
 };
-
 // ⚡ Concurrent Batch Source Fetch to avoid sequential awaits
 const applyBatchSourceUpdates = async (fbBatch, batchUpdates) => {
   const entries = Object.entries(batchUpdates);
   if (entries.length === 0) return;
-
   const snapshots = await Promise.all(
     entries.map(([, upd]) =>
       getDoc(doc(db, upd.col, upd.docId)).catch(err => {
@@ -631,7 +614,6 @@ const applyBatchSourceUpdates = async (fbBatch, batchUpdates) => {
       })
     )
   );
-
   entries.forEach(([, upd], idx) => {
     const snap = snapshots[idx];
     if (!snap || !snap.exists()) return;
@@ -650,7 +632,6 @@ const applyBatchSourceUpdates = async (fbBatch, batchUpdates) => {
     }
   });
 };
-
 const buildCashTransactionPayload = ({ user, snap, invoiceId, invoiceNo, mode, actualCashReceived, totalSellingRevenue, totalCost, hasCost, isCreditSale, creditAmount, isFullCredit }) => {
   const now = new Date();
   return {
@@ -680,7 +661,6 @@ const buildCashTransactionPayload = ({ user, snap, invoiceId, invoiceNo, mode, a
     timestamp: serverTimestamp(), createdBy: user.email || '',
   };
 };
-
 const buildOutputInvoicePayload = ({ invoiceId, invoiceNo, user, snap, isFullCredit, actionType, custWithKey }) => ({
   id: invoiceId, invoiceNo, uid: user.uid,
   customerId: snap.customer.id, customerName: snap.customer.name,
@@ -716,7 +696,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     if (typeof window !== 'undefined') return localStorage.getItem('language') || initialLang || 'si';
     return initialLang || 'si';
   });
-
   useEffect(() => {
     const syncLang = () => { try { const s = localStorage.getItem('language'); if (s) setLangState(s); } catch {} };
     const onLangChange = (e) => setLangState(e.detail || 'si');
@@ -725,7 +704,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     window.addEventListener('storage', syncLang);
     return () => { window.removeEventListener('app-language-change', onLangChange); window.removeEventListener('storage', syncLang); };
   }, [initialLang]);
-
   const t = TRANSLATIONS[lang] || TRANSLATIONS.si;
   const { user } = useUserAuth();
   const searchParams = useSearchParams();
@@ -799,6 +777,26 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
   const [activeCustIdx, setActiveCustIdx] = useState(-1);
 
   const showToast = useCallback((msg) => { setToastMsg(msg); setTimeout(() => setToastMsg(''), 3000); }, []);
+
+  /* ── Helper to Open Customer Detail Page ── */
+  const openCustomerDetail = useCallback((customerId, e) => {
+    if (e) {
+      e.stopPropagation();
+      e.preventDefault();
+    }
+    if (!customerId || customerId === 'CASH_CUSTOMER' || customerId === 'TEMP_ORDER_CUSTOMER') return;
+    const url = `/customers/${customerId}`;
+    if (typeof window !== 'undefined') {
+      try {
+        const opened = window.open(url, '_blank');
+        if (!opened || opened.closed || typeof opened.closed === 'undefined') {
+          window.location.href = url;
+        }
+      } catch {
+        window.location.href = url;
+      }
+    }
+  }, []);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -1249,15 +1247,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     setTimeout(() => { if (itemSearchInputRef.current) itemSearchInputRef.current.focus(); }, 150);
   }, []);
 
-  /* ── Portal key ── */
-  const ensurePortalKey = useCallback(async (cust) => {
-    if (!cust || cust.id === 'CASH_CUSTOMER' || cust.id === 'TEMP_ORDER_CUSTOMER') return cust;
-    if (cust.portalAccessKey) return cust;
-    const key = `${cust.id.slice(0, 8)}_${Date.now().toString(36)}`;
-    try { await updateDoc(doc(db, 'customers', cust.id), { portalAccessKey: key }); const updated = { ...cust, portalAccessKey: key }; setSelectedCustomer(updated); return updated; }
-    catch (e) { console.warn('Portal key:', e); return cust; }
-  }, []);
-
   /* ══════════════════════════════════════════════════════════════
      ⚡ SAVE INVOICE — ULTRA FAST OPTIMISTIC DUAL-SAVE & INSTANT PRINT
      ══════════════════════════════════════════════════════════════ */
@@ -1271,7 +1260,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     if (actionType !== 'draft' && !isFullyPaid && !isPersistedCustomer(selectedCustomer)) {
       return showToast(`⚠️ ${t.customerRequired}`);
     }
-
     savingRef.current = true;
     setSaving(true);
 
@@ -1281,7 +1269,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
       balance, paymentMethod, subTotal, billDiscountPercent, billDiscount,
       exchangeAmount, totalDiscount, invoiceRemark, selectedBankAccountId, selectedBankAccount
     });
-
     const now = new Date();
     const timestampStr = now.toISOString();
     const invoiceId = `inv_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
@@ -1290,7 +1277,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     const { totalCost, hasCost } = calculateCostSummary(snap.items);
     const totalSellingRevenue = calculateSellingRevenue(snap.items);
     const { isCreditSale, creditAmount, isFullCredit } = getCreditSaleInfo(actualCashReceived, snap.netAmount);
-
     const deductions = buildDeductionMap(snap.items);
     const batchUpdates = buildBatchUpdateMap(snap.items);
 
@@ -1393,9 +1379,7 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
       try {
         const fbBatch = writeBatch(db);
         const invDocRef = doc(collection(db, actionType === 'draft' ? 'drafts' : 'invoices'), invoiceId);
-
         fbBatch.set(invDocRef, buildInvoicePayload({ user, snap, invoiceNo, actionType, mode, isFullCredit }));
-
         if (actionType !== 'draft') {
           // Cloud Stock Deductions
           Object.entries(deductions).forEach(([id, qty]) => {
@@ -1445,7 +1429,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
             );
           }
         }
-
         await fbBatch.commit();
 
         // Mark local as synced
@@ -1544,14 +1527,12 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
           {toastMsg}
         </div>
       )}
-
       {!dataReady && (
         <div style={{ textAlign: 'center', padding: 40 }}>
           <div style={{ fontSize: 32, marginBottom: 10 }}>⏳</div>
           <div style={{ color: '#64748b', fontWeight: 'bold' }}>{t.loadingItems}</div>
         </div>
       )}
-
       {outputInvoice && (
         <InvoiceOutputManager
           invoice={outputInvoice}
@@ -1681,14 +1662,12 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
                 </div>
                 <button onClick={() => removeItem(itemKey)} style={{ color: '#ef4444', background: 'none', border: 'none', fontSize: 20, cursor: 'pointer' }}>✕</button>
               </div>
-
               {/* Price type */}
               <div style={{ display: 'flex', gap: 5, marginBottom: 8 }}>
                 {['retail', 'loose', 'wholesale'].map(pt => (
                   <button key={pt} onClick={() => updateItemField(itemKey, 'priceType', pt)} style={{ flex: 1, padding: 6, fontSize: 12, fontWeight: 'bold', borderRadius: 4, border: item.priceType === pt ? '2px solid #3b82f6' : '1px solid #e2e8f0', background: item.priceType === pt ? '#eff6ff' : 'white', color: item.priceType === pt ? '#3b82f6' : '#64748b', cursor: 'pointer' }}>{t[pt]}</button>
                 ))}
               </div>
-
               {/* Unit selector */}
               {baseUomName && (
                 <div className="no-print" style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 10, background: '#f8fafc', padding: 8, borderRadius: 8, border: '1px dashed #cbd5e1' }}>
@@ -1723,7 +1702,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
                   </div>
                 </div>
               )}
-
               {/* Batches + Warranty buttons */}
               <div className="no-print" style={{ display: 'flex', gap: 6, marginBottom: 8 }}>
                 <button onClick={() => setBatchVisibility(p => ({ ...p, [itemKey]: !p[itemKey] }))} style={{ flex: 1, padding: '6px 10px', background: isBV ? '#dbeafe' : '#f8fafc', color: isBV ? '#1d4ed8' : '#64748b', border: `1px solid ${isBV ? '#93c5fd' : '#e2e8f0'}`, borderRadius: 6, fontSize: 12, fontWeight: 'bold', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
@@ -1734,7 +1712,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
                   <span>🛡️</span><span>{t.warrantyDetails}</span>
                 </button>
               </div>
-
               {/* Batches panel */}
               {isBV && (
                 <div style={{ marginBottom: 8, padding: 8, background: '#f0f9ff', borderRadius: 8, border: '1px solid #bae6fd', maxHeight: 260, overflowY: 'auto' }}>
@@ -1746,7 +1723,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
                     ))}
                 </div>
               )}
-
               {/* Warranty panel */}
               {isWV && (
                 <div style={{ marginBottom: 8, padding: 8, background: '#fffbeb', borderRadius: 6, border: '1px solid #fde68a' }}>
@@ -1757,14 +1733,12 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
                   {calcWarrantyExpiry(item.warrantyPeriod) && <div style={{ marginTop: 4, fontSize: 10, color: '#16a34a', fontWeight: 'bold', textAlign: 'center' }}>✅ {t.warrantyExpires}: {calcWarrantyExpiry(item.warrantyPeriod)}</div>}
                 </div>
               )}
-
               {/* Price inputs */}
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8, marginBottom: 8 }}>
                 <div><label style={{ fontSize: 11, color: '#64748b' }}>{t.sellingPrice}</label><input type="number" inputMode="decimal" value={item.sellingPrice} onChange={e => updateItemField(itemKey, 'sellingPrice', e.target.value)} onFocus={onFocusSel} tabIndex={-1} style={{ width: '100%', minWidth: 0, textAlign: 'right', padding: '6px 8px', borderRadius: 4, border: '1px solid #e2e8f0', fontSize: 14, boxSizing: 'border-box', fontWeight: 'bold', height: 38 }} /></div>
                 <div><label style={{ fontSize: 11, color: '#f59e0b', fontWeight: 'bold' }}>{t.discPct}</label><input type="number" inputMode="decimal" value={item.discountPercent} onChange={e => updateItemField(itemKey, 'discountPercent', e.target.value)} onFocus={onFocusSel} tabIndex={-1} style={{ width: '100%', minWidth: 0, textAlign: 'right', padding: '6px 8px', borderRadius: 4, border: '2px solid #fcd34d', fontSize: 14, boxSizing: 'border-box', fontWeight: 'bold', background: '#fffbeb', color: '#b45309', height: 38 }} /></div>
                 <div><label style={{ fontSize: 11, color: '#f59e0b', fontWeight: 'bold' }}>{t.discAmt}</label><input type="number" inputMode="decimal" value={item.discAmount} onChange={e => updateItemField(itemKey, 'discAmount', e.target.value)} onFocus={onFocusSel} tabIndex={-1} style={{ width: '100%', minWidth: 0, textAlign: 'right', padding: '6px 8px', borderRadius: 4, border: '2px solid #fcd34d', fontSize: 14, boxSizing: 'border-box', fontWeight: 'bold', background: '#fffbeb', color: '#b45309', height: 38 }} /></div>
               </div>
-
               {/* Your price + qty */}
               <div style={{ display: 'grid', gridTemplateColumns: isSmallMobile ? '1fr' : 'minmax(0,1.4fr) minmax(0,0.8fr)', gap: 8, marginBottom: 8, alignItems: 'end' }}>
                 <div style={{ minWidth: 0 }}>
@@ -1783,7 +1757,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
                   </div>
                 </div>
               </div>
-
               {/* Line total */}
               <div style={{ textAlign: 'right' }}>
                 <span style={{ fontWeight: 'bold', fontSize: 18, color: '#1e40af' }}>{t.lineTotal}: Rs. {R2(item.lineTotal).toFixed(2)}</span>
@@ -1801,18 +1774,58 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
         })}
       </div>
 
-      {/* CUSTOMER */}
+      {/* CUSTOMER SECTION WITH CLICK-TO-PROFILE */}
       <div className="no-print" style={{ background: 'white', padding: 12, borderRadius: 10, marginBottom: 15 }}>
         <div style={{ fontSize: 14, fontWeight: 'bold', color: '#64748b', marginBottom: 5 }}>{t.customer} <span className="kb-shortcut-badge">F2</span></div>
         {selectedCustomer ? (
           <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-            <img src={getCustImg(selectedCustomer)} alt="" onError={e => onImgErr(e, 'a')} onClick={() => { const img = getCustImg(selectedCustomer); if (img !== DA) setPopupImage(img); }} style={{ width: 60, height: 60, borderRadius: '50%', objectFit: 'cover', border: '3px solid #3b82f6', cursor: 'pointer' }} />
-            <div style={{ flex: 1 }}>
-              <div style={{ fontWeight: 'bold', fontSize: 16 }}>{selectedCustomer.name}</div>
+            <img src={getCustImg(selectedCustomer)} alt="" onError={e => onImgErr(e, 'a')} onClick={() => { const img = getCustImg(selectedCustomer); if (img !== DA) setPopupImage(img); }} style={{ width: 60, height: 60, borderRadius: '50%', objectFit: 'cover', border: '3px solid #3b82f6', cursor: 'pointer', flexShrink: 0 }} />
+            <div style={{ flex: 1, minWidth: 0 }}>
+              
+              {/* ✅ CLICKABLE CUSTOMER NAME THAT OPENS /customers/[id]/CustomerDetailClient.jsx */}
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <div
+                  onClick={(e) => isPersistedCustomer(selectedCustomer) && openCustomerDetail(selectedCustomer.id, e)}
+                  title={isPersistedCustomer(selectedCustomer) ? t.viewCustomerTip : ''}
+                  className={isPersistedCustomer(selectedCustomer) ? "cust-link" : ""}
+                  style={{
+                    fontWeight: 'bold',
+                    fontSize: 16,
+                    color: isPersistedCustomer(selectedCustomer) ? '#2563eb' : '#0f172a',
+                    cursor: isPersistedCustomer(selectedCustomer) ? 'pointer' : 'default',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 4
+                  }}
+                >
+                  <span>{selectedCustomer.name}</span>
+                  {isPersistedCustomer(selectedCustomer) && <span style={{ fontSize: 13 }}>↗</span>}
+                </div>
+
+                {isPersistedCustomer(selectedCustomer) && (
+                  <button
+                    type="button"
+                    onClick={(e) => openCustomerDetail(selectedCustomer.id, e)}
+                    style={{
+                      background: '#eff6ff',
+                      color: '#1d4ed8',
+                      border: '1px solid #bfdbfe',
+                      padding: '1px 7px',
+                      borderRadius: 4,
+                      fontSize: 11,
+                      fontWeight: 800,
+                      cursor: 'pointer'
+                    }}
+                  >
+                    👤 විස්තර ↗
+                  </button>
+                )}
+              </div>
+
               {selectedCustomer.phone && <div style={{ fontSize: 13, color: '#64748b' }}>📞 {selectedCustomer.phone}</div>}
               {selectedCustomer.currentBalance != null && (<div style={{ fontSize: 12, marginTop: 2 }}>{(() => { const st = getBalSt(selectedCustomer.currentBalance); return <span style={{ color: st.color, fontWeight: 'bold' }}>{st.icon} {st.text}</span>; })()}</div>)}
             </div>
-            <button onClick={() => setSelectedCustomer(null)} style={{ background: '#fee2e2', color: '#dc2626', border: 'none', padding: '6px 12px', borderRadius: 6, cursor: 'pointer', fontWeight: 'bold', fontSize: 13 }}>{t.changeCustomer} <span className="kb-shortcut-badge">F2</span></button>
+            <button onClick={() => setSelectedCustomer(null)} style={{ background: '#fee2e2', color: '#dc2626', border: 'none', padding: '6px 12px', borderRadius: 6, cursor: 'pointer', fontWeight: 'bold', fontSize: 13, flexShrink: 0 }}>{t.changeCustomer} <span className="kb-shortcut-badge">F2</span></button>
           </div>
         ) : (
           <div ref={customerSearchContainerRef} style={{ position: 'relative' }}>
@@ -1841,7 +1854,31 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
                       className={isActive ? 'kb-active-cust' : ''} style={{ ...dropdownRowStyle, background: isActive ? '#dbeafe' : 'white', borderLeft: isActive ? '4px solid #2563eb' : 'none' }}>
                       <img src={getCustImg(c)} alt="" onError={e => onImgErr(e, 'a')} style={{ width: 42, height: 42, borderRadius: '50%', objectFit: 'cover', border: '2px solid #e2e8f0', flexShrink: 0 }} />
                       <div style={{ flex: 1, minWidth: 0 }}>
-                        <div style={{ fontWeight: 600, fontSize: 15, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{isActive && <span style={{ color: '#2563eb', marginRight: 4 }}>▶</span>}{c.name}</div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <span style={{ fontWeight: 600, fontSize: 15, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {isActive && <span style={{ color: '#2563eb', marginRight: 4 }}>▶</span>}{c.name}
+                          </span>
+                          {isPersistedCustomer(c) && (
+                            <button
+                              type="button"
+                              onClick={(e) => openCustomerDetail(c.id, e)}
+                              title={t.viewCustomerTip}
+                              style={{
+                                background: '#eff6ff',
+                                color: '#1d4ed8',
+                                border: '1px solid #bfdbfe',
+                                borderRadius: 4,
+                                padding: '1px 5px',
+                                fontSize: 10,
+                                fontWeight: 800,
+                                cursor: 'pointer',
+                                flexShrink: 0
+                              }}
+                            >
+                              විස්තර ↗
+                            </button>
+                          )}
+                        </div>
                         <div style={{ fontSize: 12, color: '#64748b', display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>{c.phone && <span>📞 {c.phone}</span>}<span style={{ color: st.color, fontWeight: 'bold' }}>{st.icon} {st.text}</span></div>
                         {c.address && <div style={{ fontSize: 11, color: '#94a3b8', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>📍 {c.address}</div>}
                       </div>
@@ -1856,7 +1893,7 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
         )}
       </div>
 
-      {/* TOTALS */}
+      {/* 2 වන කොටස: TOTALS */}
       <div style={{ background: 'white', padding: 15, borderRadius: 10, boxShadow: '0 1px 3px rgba(0,0,0,0.1)' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 15, marginBottom: 6 }}><span>{t.grossTotal}</span><b>{subTotal.toFixed(2)}</b></div>
         <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 15, marginBottom: 6, color: '#ef4444' }}><span>{t.discount}</span><span>-{totalDiscount.toFixed(2)}</span></div>
