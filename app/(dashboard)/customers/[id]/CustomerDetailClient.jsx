@@ -4,7 +4,7 @@
 // ✅ 100% Exact Math Customer Ledger & Debt Reconcile Engine
 // ✅ Zero Duplicate Counting (Smart Invoice & Payment Deduplication)
 // ✅ Reconciled Balance: Opening Balance + Invoices (Net - Paid) + Added Debts - Payments - Discounts
-// ✅ 1-Click "🔄 ශේෂය නිවැරදි කරන්න" (Reconcile & Fix Sync)
+// ✅ 1-Click "🔄 ශේෂය Sync" (Reconcile & Fix Database)
 // ✅ Direct Slip / Thermal Printing via InvoiceOutputManager
 // ✅ Static Export Safe (No Suspense Prerender Errors)
 
@@ -15,13 +15,13 @@ import { useUserAuth } from '@/context/UserContext';
 import { localDb } from '@/lib/localDb';
 import {
   collection, doc, onSnapshot, query, where,
-  getDocs, getDoc, updateDoc, writeBatch, serverTimestamp, increment
+  getDocs, getDoc, updateDoc, writeBatch, serverTimestamp
 } from 'firebase/firestore';
 import InvoiceOutputManager from '@/components/InvoiceOutputManager';
 import {
   ArrowLeft, Phone, MapPin, Plus, Printer,
   Receipt, Search, DollarSign, AlertCircle, CheckCircle2,
-  RefreshCw, X, ShieldCheck
+  RefreshCw, X
 } from 'lucide-react';
 
 /* ══════════════════════════════════════════════════════════════
@@ -275,7 +275,7 @@ export default function CustomerDetailClient({ id: propId, customerId: altPropId
   const { ledgerEntries, totalPurchases, totalPaid, totalDebtAdded, reconciledDebt } = useMemo(() => {
     const rawEvents = [];
 
-    // A. Opening Balance (ආරම්භක ණය ශේෂය)
+    // A. Opening Balance
     const openingBal = safeNum(customer?.openingBalance || customer?.initialBalance || 0);
     if (openingBal > 0) {
       rawEvents.push({
@@ -630,7 +630,7 @@ export default function CustomerDetailClient({ id: propId, customerId: altPropId
             date: txnRecord.date,
             description: `Payment from ${customer.name} (${receiptNo})`,
             paymentMethod: actionMethod,
-            createdAt: serverTimestamp()
+            createdAt: serverTimestamp
           });
         } else {
           const loanRef = doc(collection(db, 'customer_loans'), txnRecord.id);
@@ -1238,87 +1238,5 @@ export default function CustomerDetailClient({ id: propId, customerId: altPropId
       )}
 
     </div>
-  );
-}
-```
-
----
-
-### 📁 2. `app/(dashboard)/customers/[id]/page.jsx`
-
-**File Path:** `C:\Users\chandana\StudioProjects\weerakkodi_pos_app\app\(dashboard)\customers\[id]\page.jsx`
-
-```jsx
-import React, { Suspense } from 'react';
-import CustomerDetailClient from './CustomerDetailClient';
-import { Loader2 } from 'lucide-react';
-
-export function generateStaticParams() {
-  return [
-    { id: '1' },
-    { id: 'default' },
-    { id: 'detail' },
-    { id: 'preview' }
-  ];
-}
-
-export default function CustomerDetailPage({ params }) {
-  const rawId = params?.id;
-  const resolvedId = ['view', 'default', 'detail', 'preview', '1', '[id]'].includes(rawId) ? '' : rawId;
-
-  return (
-    <Suspense
-      fallback={
-        <div className="flex flex-col items-center justify-center min-h-[60vh] p-8 gap-3">
-          <Loader2 className="w-9 h-9 animate-spin text-emerald-600" />
-          <p className="text-sm font-semibold text-slate-600">පාරිභෝගික ගිණුම් විස්තර පූරණය වෙමින් පවතී...</p>
-        </div>
-      }
-    >
-      <div className="w-full min-h-screen bg-slate-50">
-        <CustomerDetailClient id={resolvedId} customerId={resolvedId} />
-      </div>
-    </Suspense>
-  );
-}
-```
-
----
-
-### 📁 3. `app/(dashboard)/customers/view/page.jsx`
-
-**File Path:** `C:\Users\chandana\StudioProjects\weerakkodi_pos_app\app\(dashboard)\customers\view\page.jsx`
-
-```jsx
-'use client';
-
-import React, { Suspense } from 'react';
-import { useSearchParams } from 'next/navigation';
-import CustomerDetailClient from '../[id]/CustomerDetailClient';
-import { Loader2 } from 'lucide-react';
-
-function CustomerViewContent() {
-  const searchParams = useSearchParams();
-  const customerId = searchParams.get('id') || searchParams.get('customerId') || searchParams.get('cid') || '';
-
-  return (
-    <div className="w-full min-h-screen bg-slate-50">
-      <CustomerDetailClient id={customerId} customerId={customerId} />
-    </div>
-  );
-}
-
-export default function CustomerViewPage() {
-  return (
-    <Suspense
-      fallback={
-        <div className="flex flex-col items-center justify-center min-h-[60vh] p-8 gap-3">
-          <Loader2 className="w-9 h-9 animate-spin text-emerald-600" />
-          <p className="text-sm font-semibold text-slate-600">පාරිභෝගික ගිණුම් විස්තර පූරණය වෙමින් පවතී...</p>
-        </div>
-      }
-    >
-      <CustomerViewContent />
-    </Suspense>
   );
 }
