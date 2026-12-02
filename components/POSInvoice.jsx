@@ -778,14 +778,17 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
 
   const showToast = useCallback((msg) => { setToastMsg(msg); setTimeout(() => setToastMsg(''), 3000); }, []);
 
-  /* ── Helper to Open Customer Detail Page ── */
+    /* ── Helper to Open Customer Detail Page (404 Fixed for Electron) ── */
   const openCustomerDetail = useCallback((customerId, e) => {
     if (e) {
       e.stopPropagation();
       e.preventDefault();
     }
     if (!customerId || customerId === 'CASH_CUSTOMER' || customerId === 'TEMP_ORDER_CUSTOMER') return;
-    const url = `/customers/${customerId}`;
+    
+    // ✅ Static Export Safe Route: /customers/view?id=CUSTOMER_ID
+    const url = `/customers/view?id=${encodeURIComponent(customerId)}`;
+    
     if (typeof window !== 'undefined') {
       try {
         const opened = window.open(url, '_blank');
