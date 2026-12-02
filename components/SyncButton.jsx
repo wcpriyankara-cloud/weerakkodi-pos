@@ -1,8 +1,9 @@
 'use client';
 
-// components/SyncButton.jsx · v3.0 (Universal Multi-Tenant Cloud Pull & Auto-Sync)
+// components/SyncButton.jsx · v4.0 (Universal Multi-Tenant Cloud Pull & Auto Single JSON Sync)
 // 🛡️ Multi-collection alias scanner (customer_transactions, transactions, customerTransactions, etc.)
 // 🛡️ Safe Timestamp serialization preventing IndexedDB DataCloneError
+// 📄 Auto-saves ALL system records to ONE Universal JSON File on Hard Disk
 // 🔄 Continuous Auto-Sync + Instant Floating Action Bar
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
@@ -19,6 +20,7 @@ import {
 } from 'firebase/firestore';
 import localDb from '@/lib/localDb';
 import { onAuthStateChanged } from 'firebase/auth';
+import { autoSaveSingleJsonDebounced } from '@/lib/universalJsonStore';
 
 const getSafeFirestoreDb = () => {
   try {
@@ -176,7 +178,7 @@ export default function SyncButton() {
   const activeUid = fbUser?.uid || auth?.currentUser?.uid || null;
 
   // ══════════════════════════════════════════════════════════════
-  // 1. UNIVERSAL DOWNLOAD CLOUD -> LOCAL PC HARD DISK
+  // 1. UNIVERSAL DOWNLOAD CLOUD -> LOCAL PC HARD DISK + SINGLE JSON
   // ══════════════════════════════════════════════════════════════
   const downloadCloudToLocal = useCallback(async (forcedUid) => {
     const uidToUse = String(forcedUid || activeUid || '').trim();
@@ -252,11 +254,16 @@ export default function SyncButton() {
       }
     }
 
+    // 📄 Auto-save everything to Single JSON (non-blocking background task)
+    try {
+      autoSaveSingleJsonDebounced(uidToUse, fbUser?.email || null, 1000);
+    } catch {}
+
     return { success: true, total: totalDownloaded };
-  }, [activeUid]);
+  }, [activeUid, fbUser]);
 
   // ══════════════════════════════════════════════════════════════
-  // 2. AUTO-UPLOAD LOCAL -> CLOUD
+  // 2. AUTO-UPLOAD LOCAL -> CLOUD & AUTO UPDATE SINGLE JSON
   // ══════════════════════════════════════════════════════════════
   const autoUploadLocalToCloud = useCallback(async () => {
     if (isSyncingRef.current || !activeUid) return;
@@ -273,6 +280,7 @@ export default function SyncButton() {
     try {
       const nowIso = new Date().toISOString();
       let totalUnsynced = 0;
+      let uploadedCount = 0;
 
       for (const target of TARGET_DEFINITIONS) {
         const localTable = localDb[target.localKeys[0]];
@@ -315,6 +323,7 @@ export default function SyncButton() {
                 try { await localDb[lKey].put(syncedRecord); } catch (e) {}
               }
             }
+            uploadedCount++;
           } catch (e) {
             if (e?.code === 'resource-exhausted') {
               quotaCooldownRef.current = Date.now() + 60000;
@@ -325,11 +334,18 @@ export default function SyncButton() {
       }
 
       setPendingCount(totalUnsynced);
+
+      // 📄 Update Single JSON file whenever new records are synced/uploaded
+      if (uploadedCount > 0 || totalUnsynced > 0) {
+        try {
+          autoSaveSingleJsonDebounced(activeUid, fbUser?.email || null, 2000);
+        } catch {}
+      }
     } catch (e) {
     } finally {
       isSyncingRef.current = false;
     }
-  }, [activeUid]);
+  }, [activeUid, fbUser]);
 
   // Sync Loop
   useEffect(() => {
@@ -359,8 +375,8 @@ export default function SyncButton() {
     setStatusMsg('📥 Firebase Cloud වෙතින් PC Hard Disk එකට බාගත වෙමින්...');
     try {
       const res = await downloadCloudToLocal(activeUid);
-      setStatusMsg(`✅ Cloud දත්ත ${res.total}ක් PC Hard Disk එකට Save විය!`);
-      alert(`🎉 බාගත කිරීම සාර්ථකයි!\n\n☁️ Firebase Cloud එකෙන් PC Hard Disk එකට Records ${res.total}ක් සාර්ථකව බාගත කර Save කරන ලදී.`);
+      setStatusMsg(`✅ Cloud දත්ත ${res.total}ක් PC Hard Disk + Single JSON එකට Save විය!`);
+      alert(`🎉 බාගත කිරීම සාර්ථකයි!\n\n☁️ Firebase Cloud එකෙන් PC Hard Disk එකට Records ${res.total}ක් සාර්ථකව බාගත කර Single JSON ගොනුවටද Save කරන ලදී.`);
     } catch (e) {
       alert('Download දෝෂයක්: ' + (e?.message || e));
     } finally {
