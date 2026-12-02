@@ -2,7 +2,8 @@
 
 import React, { Suspense } from 'react';
 import { useSearchParams } from 'next/navigation';
-import CustomerDetailClient from '@/components/CustomerDetailClient';
+// ✅ [id] ෆෝල්ඩරය තුළ ඇති CustomerDetailClient එකට නිවැරදි Import Path එක
+import CustomerDetailClient from '../[id]/CustomerDetailClient';
 import { Loader2 } from 'lucide-react';
 
 function CustomerViewContent() {
