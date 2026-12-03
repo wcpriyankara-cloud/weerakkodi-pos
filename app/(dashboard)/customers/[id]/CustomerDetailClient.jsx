@@ -1,9 +1,9 @@
 'use client';
 
 // app/(dashboard)/customers/[id]/CustomerDetailClient.jsx
-// 🛡️ Strict Active UID Protection · Multi-Table Resilient Aggregator
-// ⚡ Auto-Detects Debts & Payments across Dexie Tables, Firestore Root & Sub-collections, & Embedded Arrays
-// 🖨️ Direct Integration with components/InvoiceOutputManager.jsx
+// 🛡️ Strict Active UID Protection · Multi-Collection Resilient Ledger
+// ⚡ Auto-Detects: Invoices + Debts/Loans + Portal Payments + POS Settlements + Manual Cash Receipts
+// 🖨️ Direct Integration with components/InvoiceOutputManager.jsx for Printing & WhatsApp
 
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { db, auth } from '@/lib/firebase';
@@ -26,7 +26,7 @@ import localDb, { ensureDbOpen } from '@/lib/localDb';
 import InvoiceOutputManager from '@/components/InvoiceOutputManager';
 
 /* ════════════════════════════════════════
-   NUMBER & DATE / TIME PARSING HELPERS
+   NUMBER & UNIVERSAL DATE/TIME PARSERS
 ════════════════════════════════════════ */
 const toNum = (v) => {
   if (v === null || v === undefined) return 0;
@@ -86,26 +86,72 @@ const fmtTime = (ts) => {
   }
 };
 
+const parseRecordDateTime = (raw) => {
+  let tsMs = 0;
+
+  if (raw.timestamp && typeof raw.timestamp === 'number') {
+    tsMs = raw.timestamp;
+  }
+  if (!tsMs && raw.createdAt) {
+    tsMs = getTsMs(raw.createdAt);
+  }
+  if (!tsMs && raw.updatedAt) tsMs = getTsMs(raw.updatedAt);
+  if (!tsMs && raw.syncedAt) tsMs = getTsMs(raw.syncedAt);
+  if (!tsMs && raw.transDate) tsMs = getTsMs(raw.transDate);
+
+  if (!tsMs && raw.date) {
+    const dStr = String(raw.date).trim();
+    const tStr = String(raw.time || '00:00').trim();
+    const combined = new Date(`${dStr} ${tStr}`);
+    if (!isNaN(combined.getTime())) {
+      tsMs = combined.getTime();
+    } else {
+      const justDate = new Date(dStr);
+      if (!isNaN(justDate.getTime())) tsMs = justDate.getTime();
+    }
+  }
+
+  let dateFormatted = raw.date || '';
+  let timeFormatted = raw.time || '';
+
+  if (tsMs) {
+    dateFormatted = fmtDate(tsMs);
+    timeFormatted = timeFormatted || fmtTime(tsMs);
+  }
+
+  if (!dateFormatted) dateFormatted = '-';
+
+  return { tsMs, date: dateFormatted, time: timeFormatted };
+};
+
 const normalizePhone = (p) => String(p || '').replace(/\D/g, '').slice(-9);
 
-// Ultra-Resilient Matcher (Matches ID, Phone variants, or Name)
+// Resilient Customer Matching
 const isRecordForCustomer = (rec, idSet, phoneList, nameStr) => {
   if (!rec) return false;
 
-  // 1. Check ID
   const recCusId = String(
-    rec.customerId || rec.customer_id || rec.cusId || rec.cus_id || rec.partyId || rec.clientId || rec.customerRef || ''
+    rec.customerId ||
+    rec.customer_id ||
+    rec.cusId ||
+    rec.cus_id ||
+    rec.partyId ||
+    rec.clientId ||
+    rec.customerRef ||
+    ''
   ).trim();
+
   if (recCusId && idSet.has(recCusId)) return true;
 
-  // 2. Check Phone
-  const recPhone = normalizePhone(rec.customerPhone || rec.phone || rec.mobile || rec.partyPhone || rec.telephone || '');
-  if (recPhone && phoneList.some((p) => p && (recPhone.endsWith(p) || p.endsWith(recPhone)))) {
-    return true;
+  const rawP = rec.customerPhone || rec.phone || rec.mobile || rec.partyPhone || rec.telephone || '';
+  const recPhone = normalizePhone(rawP);
+  if (recPhone && recPhone.length >= 7) {
+    if (phoneList.some((p) => p && (recPhone.endsWith(p) || p.endsWith(recPhone)))) {
+      return true;
+    }
   }
 
-  // 3. Check Name
-  if (nameStr) {
+  if (nameStr && nameStr.length >= 3) {
     const recName = String(rec.customerName || rec.customer || rec.name || rec.partyName || '').trim().toLowerCase();
     if (recName && (recName === nameStr || recName.includes(nameStr) || nameStr.includes(recName))) {
       return true;
@@ -115,7 +161,7 @@ const isRecordForCustomer = (rec, idSet, phoneList, nameStr) => {
   return false;
 };
 
-// Safe reader for any Dexie table
+// Safe Dexie Reader
 const getSafeTableArray = async (tableName) => {
   try {
     if (localDb && localDb[tableName] && typeof localDb[tableName].toArray === 'function') {
@@ -128,17 +174,19 @@ const getSafeTableArray = async (tableName) => {
 };
 
 /* ════════════════════════════════════════
-   NORMALIZATION HELPERS
+   NORMALIZATION FOR INVOICES, LOANS & PAYMENTS
 ════════════════════════════════════════ */
 const normalizeInvoice = (raw, id) => {
   const net = toNum(raw.netAmount || raw.grandTotal || raw.total || 0);
   const pay = toNum(raw.payAmount || raw.paidAmount || raw.paid || 0);
   const gross = toNum(raw.grossTotal || raw.subTotal || raw.invoiceValue || 0);
-  const rawDate = raw.createdAt || raw.invoiceDate || raw.date || raw.timestamp || null;
+  const dt = parseRecordDateTime(raw);
+
   return {
     id: id || raw.id,
     _raw: raw,
     type: 'invoice',
+    entryType: 'invoice',
     customerName: raw.customerName || raw.customer || '',
     customerPhone: raw.customerPhone || raw.phone || '',
     customerId: raw.customerId || raw.customer_id || '',
@@ -151,10 +199,10 @@ const normalizeInvoice = (raw, id) => {
     billDiscount: toNum(raw.billDiscount || 0),
     status: raw.status || 'completed',
     paymentMethod: raw.paymentMethod || 'cash',
-    createdAt: rawDate,
-    tsMs: getTsMs(rawDate),
-    date: fmtDate(rawDate),
-    time: fmtTime(rawDate),
+    createdAt: raw.createdAt || raw.date,
+    tsMs: dt.tsMs,
+    date: dt.date,
+    time: dt.time,
     invoiceNo: raw.invoiceNo || raw.invoiceNumber || `#${String(id || '').slice(-6).toUpperCase()}`,
     invoiceCode: raw.invoiceCode || raw.invoiceNo || `INV-${String(id || '').slice(-6).toUpperCase()}`,
     items: (raw.items || []).map((it) => ({
@@ -170,19 +218,45 @@ const normalizeInvoice = (raw, id) => {
 };
 
 const normalizeLoan = (raw, id) => {
-  const amt = toNum(raw.amount || raw.loanAmount || raw.debtAmount || raw.totalAmount || raw.debit || raw.value || 0);
-  const rawDate = raw.createdAt || raw.date || raw.loanDate || raw.transDate || raw.timestamp || raw.updatedAt || null;
+  const amt = toNum(
+    raw.amount !== undefined ? raw.amount :
+    raw.loanAmount !== undefined ? raw.loanAmount :
+    raw.debtAmount !== undefined ? raw.debtAmount :
+    raw.totalAmount !== undefined ? raw.totalAmount :
+    raw.debit !== undefined ? raw.debit :
+    raw.value || 0
+  );
+
+  const dt = parseRecordDateTime(raw);
+  const refNo =
+    raw.refNo ||
+    raw.reference ||
+    raw.loanNo ||
+    raw.receiptNo ||
+    raw.voucherNo ||
+    raw.docId ||
+    (raw.id ? `#LN-${String(raw.id).slice(-6).toUpperCase()}` : `#LN-${String(id || '').slice(-6).toUpperCase()}`);
+
+  const noteStr =
+    raw.notes ||
+    raw.note ||
+    raw.reason ||
+    raw.description ||
+    raw.remark ||
+    'ණය එකතු කිරීම';
+
   return {
-    id: id || raw.id || `loan_${Date.now()}_${Math.random()}`,
+    id: id || raw.docId || raw.id || `loan_${Date.now()}_${Math.random()}`,
     _raw: raw,
     type: 'loan',
+    entryType: 'loan',
     amount: amt,
-    date: fmtDate(rawDate),
-    time: fmtTime(rawDate),
-    createdAt: rawDate,
-    tsMs: getTsMs(rawDate),
-    notes: raw.notes || raw.reason || raw.description || raw.note || raw.remark || 'ණය එකතු කිරීම',
-    refNo: raw.refNo || raw.reference || raw.loanNo || raw.receiptNo || raw.voucherNo || `#LN-${String(id || '').slice(-6).toUpperCase()}`,
+    date: dt.date,
+    time: dt.time,
+    createdAt: raw.createdAt || raw.date,
+    tsMs: dt.tsMs,
+    notes: noteStr,
+    refNo: refNo,
     customerName: raw.customerName || '',
     customerPhone: raw.customerPhone || '',
     customerId: raw.customerId || raw.customer_id || '',
@@ -191,31 +265,68 @@ const normalizeLoan = (raw, id) => {
 };
 
 const normalizePayment = (raw, id) => {
-  const amt = toNum(raw.amount || raw.paidAmount || raw.payAmount || raw.amountPaid || raw.totalPaid || raw.credit || raw.receivedAmount || 0);
+  const amt = toNum(
+    raw.amount !== undefined ? raw.amount :
+    raw.paidAmount !== undefined ? raw.paidAmount :
+    raw.newPaid !== undefined ? raw.newPaid :
+    raw.payAmount !== undefined ? raw.payAmount :
+    raw.totalPaid !== undefined ? raw.totalPaid :
+    raw.amountPaid !== undefined ? raw.amountPaid :
+    raw.credit || raw.receivedAmount || 0
+  );
+
   const disc = toNum(raw.discount || raw.settlementDiscount || raw.discountAmount || 0);
-  const rawDate = raw.createdAt || raw.date || raw.paymentDate || raw.transDate || raw.timestamp || raw.updatedAt || null;
+  const dt = parseRecordDateTime(raw);
+
+  const receiptNo =
+    raw.receiptNo ||
+    raw.receiptNumber ||
+    raw.refNo ||
+    raw.customerTxnId ||
+    raw.approvalId ||
+    raw.invoiceNo ||
+    raw.docId ||
+    (raw.id ? `#REC-${String(raw.id).slice(-6).toUpperCase()}` : `#REC-${String(id || '').slice(-6).toUpperCase()}`);
+
+  const noteStr =
+    raw.note ||
+    raw.notes ||
+    raw.balanceNote ||
+    raw.reason ||
+    raw.description ||
+    raw.remark ||
+    (raw.invoiceNo ? `බිල්පත් ගෙවීම (${raw.invoiceNo})` : 'මුදල් ලබාගැනීම');
+
+  const methodStr = raw.method || raw.paymentMethod || raw.payType || 'cash';
+  const sourceStr = raw.source || (raw.approvalId ? 'customer_portal' : 'pos');
+
   return {
-    id: id || raw.id || `pay_${Date.now()}_${Math.random()}`,
+    id: id || raw.docId || raw.id || raw.customerTxnId || `pay_${Date.now()}_${Math.random()}`,
     _raw: raw,
     type: 'payment',
+    entryType: 'payment',
     amount: amt,
     discount: disc,
     totalSettled: amt + disc,
-    paymentMethod: raw.paymentMethod || raw.method || raw.payType || 'cash',
-    date: fmtDate(rawDate),
-    time: fmtTime(rawDate),
-    createdAt: rawDate,
-    tsMs: getTsMs(rawDate),
-    notes: raw.notes || raw.note || raw.reference || raw.refNo || raw.remark || 'මුදල් ලබාගැනීම',
-    receiptNo: raw.receiptNo || raw.receiptNumber || raw.refNo || raw.voucherNo || `#REC-${String(id || '').slice(-6).toUpperCase()}`,
+    paymentMethod: methodStr,
+    source: sourceStr,
+    status: raw.status || 'confirmed',
+    date: dt.date,
+    time: dt.time,
+    createdAt: raw.createdAt || raw.date,
+    tsMs: dt.tsMs,
+    notes: noteStr,
+    receiptNo: receiptNo,
     customerName: raw.customerName || '',
     customerPhone: raw.customerPhone || '',
     customerId: raw.customerId || raw.customer_id || '',
+    invoiceNo: raw.invoiceNo || raw.refNo || '',
+    invoiceId: raw.invoiceId || raw.sourceDocId || '',
   };
 };
 
 /* ════════════════════════════════════════
-   MAIN COMPONENT
+   MAIN CLIENT COMPONENT
 ════════════════════════════════════════ */
 export default function CustomerDetailClient({
   customerId: propCustomerId,
@@ -331,7 +442,7 @@ export default function CustomerDetailClient({
         setCustomer(custObj);
       }
 
-      // Prepare target customer match criteria
+      // Customer Match Criteria
       const idSet = new Set(
         [
           String(custObj?.id || '').trim(),
@@ -352,7 +463,7 @@ export default function CustomerDetailClient({
 
       const nameStr = String(custObj?.name || '').trim().toLowerCase();
 
-      // B. Scan all possible Dexie tables
+      // B. Scan all Dexie Tables
       const [
         localInvs,
         localLns,
@@ -361,6 +472,8 @@ export default function CustomerDetailClient({
         localCusPays,
         localPays,
         localCreditPays,
+        localSettlements,
+        localCustTrans,
         localTrans,
         localCashTrans,
       ] = await Promise.all([
@@ -371,55 +484,23 @@ export default function CustomerDetailClient({
         getSafeTableArray('customerPayments'),
         getSafeTableArray('payments'),
         getSafeTableArray('creditPayments'),
+        getSafeTableArray('settlements'),
+        getSafeTableArray('customerTransactions'),
         getSafeTableArray('transactions'),
         getSafeTableArray('cashTransactions'),
       ]);
 
-      // Deduplication Maps
       const invMap = new Map();
       const loanMap = new Map();
       const payMap = new Map();
 
-      // Helper to check UID
       const checkUid = (rec) => {
         if (!activeUid) return true;
         const rUid = String(rec.uid || rec.userId || '').trim();
         return !rUid || rUid === activeUid;
       };
 
-      // 1. Process Embedded arrays inside Customer Doc
-      if (custObj) {
-        // Embedded Loans / Debts
-        const embLoans = [...(custObj.loans || []), ...(custObj.debts || []), ...(custObj.debtHistory || [])];
-        embLoans.forEach((l, idx) => {
-          const norm = normalizeLoan(l, l.id || `emb_loan_${idx}`);
-          loanMap.set(norm.id, norm);
-        });
-
-        // Embedded Payments
-        const embPays = [...(custObj.payments || []), ...(custObj.paymentHistory || []), ...(custObj.settlements || [])];
-        embPays.forEach((p, idx) => {
-          const norm = normalizePayment(p, p.id || `emb_pay_${idx}`);
-          payMap.set(norm.id, norm);
-        });
-
-        // Embedded General Ledger
-        if (Array.isArray(custObj.ledger) || Array.isArray(custObj.history)) {
-          const embLedger = [...(custObj.ledger || []), ...(custObj.history || [])];
-          embLedger.forEach((entry, idx) => {
-            const entryType = String(entry.type || '').toLowerCase();
-            if (entryType.includes('loan') || entryType.includes('debt') || entryType.includes('debit')) {
-              const norm = normalizeLoan(entry, entry.id || `emb_ledger_loan_${idx}`);
-              loanMap.set(norm.id, norm);
-            } else if (entryType.includes('pay') || entryType.includes('credit') || entryType.includes('receipt')) {
-              const norm = normalizePayment(entry, entry.id || `emb_ledger_pay_${idx}`);
-              payMap.set(norm.id, norm);
-            }
-          });
-        }
-      }
-
-      // 2. Process Invoices
+      // Process Invoices
       localInvs.forEach((inv) => {
         if (checkUid(inv) && isRecordForCustomer(inv, idSet, phoneList, nameStr)) {
           const norm = normalizeInvoice(inv, inv.id);
@@ -429,114 +510,138 @@ export default function CustomerDetailClient({
         }
       });
 
-      // 3. Process Loans & Debts Tables
-      const combinedRawLoans = [...localLns, ...localDbts, ...localCustLoans];
-      combinedRawLoans.forEach((ln) => {
+      // Process Loans & Debts Tables
+      const rawLoans = [...localLns, ...localDbts, ...localCustLoans];
+      rawLoans.forEach((ln) => {
         if (checkUid(ln) && isRecordForCustomer(ln, idSet, phoneList, nameStr)) {
           const norm = normalizeLoan(ln, ln.id);
           if (norm.amount > 0) loanMap.set(norm.id, norm);
         }
       });
 
-      // 4. Process Payments Tables
-      const combinedRawPays = [...localCusPays, ...localPays, ...localCreditPays];
-      combinedRawPays.forEach((p) => {
+      // Process Payments & Settlements Tables
+      const rawPays = [...localCusPays, ...localPays, ...localCreditPays, ...localSettlements];
+      rawPays.forEach((p) => {
         if (checkUid(p) && isRecordForCustomer(p, idSet, phoneList, nameStr)) {
-          const norm = normalizePayment(p, p.id);
+          const norm = normalizePayment(p, p.id || p.docId);
           if (norm.amount > 0 || norm.discount > 0) payMap.set(norm.id, norm);
         }
       });
 
-      // 5. Process Transactions & Cash Book Tables (find debt / payment entries)
-      const combinedTrans = [...localTrans, ...localCashTrans];
-      combinedTrans.forEach((tr) => {
+      // Process Transactions (e.g. ctxn_ items, portal payments, cash receipts)
+      const rawTrans = [...localCustTrans, ...localTrans, ...localCashTrans];
+      rawTrans.forEach((tr) => {
         if (checkUid(tr) && isRecordForCustomer(tr, idSet, phoneList, nameStr)) {
           const tType = String(tr.type || tr.transType || tr.category || '').toLowerCase();
-          if (tType.includes('loan') || tType.includes('debt') || tType.includes('add_credit')) {
-            const norm = normalizeLoan(tr, tr.id);
+          if (
+            tType.includes('loan') ||
+            tType.includes('debt') ||
+            tType.includes('add_credit') ||
+            tType.includes('credit_addition') ||
+            tType.includes('manual_debt')
+          ) {
+            const norm = normalizeLoan(tr, tr.id || tr.docId);
             if (norm.amount > 0) loanMap.set(norm.id, norm);
           } else if (
-            tType.includes('pay') ||
+            tType.includes('payment') ||
+            tType.includes('invoicepayment') ||
+            tType.includes('settlement') ||
             tType.includes('receive') ||
             tType.includes('settle') ||
-            tType.includes('customer_payment')
+            tType.includes('customer_payment') ||
+            String(tr.id || '').startsWith('ctxn_')
           ) {
-            const norm = normalizePayment(tr, tr.id);
+            const norm = normalizePayment(tr, tr.id || tr.docId);
             if (norm.amount > 0 || norm.discount > 0) payMap.set(norm.id, norm);
           }
         }
       });
 
-      // Set initial local state
       setInvoices(Array.from(invMap.values()).sort((a, b) => b.tsMs - a.tsMs));
       setLoans(Array.from(loanMap.values()).sort((a, b) => b.tsMs - a.tsMs));
       setPayments(Array.from(payMap.values()).sort((a, b) => b.tsMs - a.tsMs));
       setLoading(false);
 
-      // C. Background Cloud Firestore Sync
+      // C. Background Firestore Sync (Queries Root & Sub-collections)
       if (navigator.onLine && db && activeUid) {
         setSyncing(true);
         try {
-          // Cloud Customer & Subcollections
-          try {
-            const cSnap = await getDoc(doc(db, 'customers', cid));
-            if (cSnap.exists()) {
-              const cData = { id: cSnap.id, ...cSnap.data() };
-              setCustomer(cData);
-              await localDb.customers.put(cData);
-
-              // Check Firestore subcollections under customer
-              try {
-                const subLoansSnap = await getDocs(collection(db, 'customers', cid, 'loans'));
-                subLoansSnap.forEach((d) => {
-                  const norm = normalizeLoan(d.data(), d.id);
-                  loanMap.set(norm.id, norm);
-                });
-              } catch {}
-
-              try {
-                const subPaysSnap = await getDocs(collection(db, 'customers', cid, 'payments'));
-                subPaysSnap.forEach((d) => {
-                  const norm = normalizePayment(d.data(), d.id);
-                  payMap.set(norm.id, norm);
-                });
-              } catch {}
+          const queryColl = async (collName) => {
+            try {
+              const q = query(collection(db, collName), where('uid', '==', activeUid));
+              const snap = await getDocs(q);
+              return snap.docs.map((d) => ({ docId: d.id, id: d.id, ...d.data() }));
+            } catch {
+              return [];
             }
-          } catch {}
+          };
 
-          // Cloud Invoices
-          const invSnap = await getDocs(query(collection(db, 'invoices'), where('uid', '==', activeUid)));
-          invSnap.forEach((d) => {
-            const data = d.data();
-            if (isRecordForCustomer(data, idSet, phoneList, nameStr)) {
-              const norm = normalizeInvoice(data, d.id);
+          const [
+            cloudInvs,
+            cloudLoans,
+            cloudDebts,
+            cloudCusLoans,
+            cloudCusPays,
+            cloudPays,
+            cloudSettlements,
+            cloudCusTrans,
+            cloudTrans,
+          ] = await Promise.all([
+            queryColl('invoices'),
+            queryColl('loans'),
+            queryColl('debts'),
+            queryColl('customerLoans'),
+            queryColl('customerPayments'),
+            queryColl('payments'),
+            queryColl('settlements'),
+            queryColl('customerTransactions'),
+            queryColl('transactions'),
+          ]);
+
+          cloudInvs.forEach((inv) => {
+            if (isRecordForCustomer(inv, idSet, phoneList, nameStr)) {
+              const norm = normalizeInvoice(inv, inv.id);
               if (norm.status !== 'cancelled' && norm.status !== 'draft') {
                 invMap.set(norm.id, norm);
               }
             }
           });
 
-          // Cloud Loans
-          const loanSnap = await getDocs(query(collection(db, 'loans'), where('uid', '==', activeUid)));
-          loanSnap.forEach((d) => {
-            const data = d.data();
-            if (isRecordForCustomer(data, idSet, phoneList, nameStr)) {
-              const norm = normalizeLoan(data, d.id);
+          const cloudAllLoans = [...cloudLoans, ...cloudDebts, ...cloudCusLoans];
+          cloudAllLoans.forEach((ln) => {
+            if (isRecordForCustomer(ln, idSet, phoneList, nameStr)) {
+              const norm = normalizeLoan(ln, ln.id);
               if (norm.amount > 0) loanMap.set(norm.id, norm);
             }
           });
 
-          // Cloud Payments
-          const paySnap = await getDocs(query(collection(db, 'customerPayments'), where('uid', '==', activeUid)));
-          paySnap.forEach((d) => {
-            const data = d.data();
-            if (isRecordForCustomer(data, idSet, phoneList, nameStr)) {
-              const norm = normalizePayment(data, d.id);
+          const cloudAllPays = [...cloudCusPays, ...cloudPays, ...cloudSettlements];
+          cloudAllPays.forEach((p) => {
+            if (isRecordForCustomer(p, idSet, phoneList, nameStr)) {
+              const norm = normalizePayment(p, p.id || p.docId);
               if (norm.amount > 0 || norm.discount > 0) payMap.set(norm.id, norm);
             }
           });
 
-          // Update State with Cloud Merged Data
+          const cloudAllTrans = [...cloudCusTrans, ...cloudTrans];
+          cloudAllTrans.forEach((tr) => {
+            if (isRecordForCustomer(tr, idSet, phoneList, nameStr)) {
+              const tType = String(tr.type || '').toLowerCase();
+              if (tType.includes('loan') || tType.includes('debt') || tType.includes('credit_addition')) {
+                const norm = normalizeLoan(tr, tr.id || tr.docId);
+                if (norm.amount > 0) loanMap.set(norm.id, norm);
+              } else if (
+                tType.includes('payment') ||
+                tType.includes('invoicepayment') ||
+                tType.includes('settlement') ||
+                String(tr.id || '').startsWith('ctxn_')
+              ) {
+                const norm = normalizePayment(tr, tr.id || tr.docId);
+                if (norm.amount > 0 || norm.discount > 0) payMap.set(norm.id, norm);
+              }
+            }
+          });
+
           setInvoices(Array.from(invMap.values()).sort((a, b) => b.tsMs - a.tsMs));
           setLoans(Array.from(loanMap.values()).sort((a, b) => b.tsMs - a.tsMs));
           setPayments(Array.from(payMap.values()).sort((a, b) => b.tsMs - a.tsMs));
@@ -651,6 +756,7 @@ export default function CustomerDetailClient({
       notes: loanForm.notes.trim() || 'ණය එකතු කිරීම',
       refNo: `#LN-${loanId.slice(-6).toUpperCase()}`,
       status: 'active',
+      type: 'loan',
       date: loanForm.date || nowIso.slice(0, 10),
       createdAt: nowIso,
       updatedAt: nowIso,
@@ -710,23 +816,32 @@ export default function CustomerDetailClient({
     if (totalDeducted <= 0) return alert('කරුණාකර ගෙවීම් මුදලක් ඇතුළත් කරන්න.');
 
     setIsSavingAction(true);
-    const payId = `pay_${Date.now()}`;
+    const payId = `ctxn_${Date.now()}`;
     const nowIso = new Date().toISOString();
 
     const newPayObj = {
       id: payId,
+      docId: payId,
       uid: activeUid,
+      userId: activeUid,
       customerId: resolvedId,
       customerName: customer?.name || '',
       customerPhone: customer?.phone || '',
       amount: amt,
       discount: disc,
+      method: payForm.paymentMethod || 'cash',
       paymentMethod: payForm.paymentMethod || 'cash',
+      note: payForm.notes.trim() || 'මුදල් ලබාගැනීම',
       notes: payForm.notes.trim() || 'මුදල් ලබාගැනීම',
       receiptNo: `#REC-${payId.slice(-6).toUpperCase()}`,
+      refNo: `#REC-${payId.slice(-6).toUpperCase()}`,
+      type: 'payment',
+      source: 'manual',
+      status: 'confirmed',
       date: payForm.date || nowIso.slice(0, 10),
       createdAt: nowIso,
       updatedAt: nowIso,
+      timestamp: Date.now(),
       synced: 0,
     };
 
@@ -908,7 +1023,7 @@ export default function CustomerDetailClient({
   };
 
   /* ════════════════════════════════════════
-     7. COMBINED TIMELINE (ALL TRANSACTIONS)
+     7. COMBINED TIMELINE
   ════════════════════════════════════════ */
   const combinedTimeline = useMemo(() => {
     const list = [
@@ -1323,7 +1438,7 @@ export default function CustomerDetailClient({
               <tr style={S.thRow}>
                 <th style={S.th}>දිනය & වේලාව</th>
                 <th style={S.th}>රිසිට්පත් අංකය</th>
-                <th style={S.th}>ක්‍රමය</th>
+                <th style={S.th}>ක්‍රමය / මාර්ගය</th>
                 <th style={S.th}>සටහන</th>
                 <th style={{ ...S.th, textAlign: 'right' }}>ලැබුණු මුදල</th>
                 <th style={{ ...S.th, textAlign: 'right' }}>වට්ටම</th>
@@ -1345,7 +1460,9 @@ export default function CustomerDetailClient({
                       <div style={{ fontSize: 11, color: '#64748b' }}>{py.time}</div>
                     </td>
                     <td style={{ ...S.td, fontWeight: 800, color: '#16a34a' }}>{py.receiptNo}</td>
-                    <td style={{ ...S.td, textTransform: 'uppercase', fontWeight: 700 }}>{py.paymentMethod}</td>
+                    <td style={{ ...S.td, textTransform: 'uppercase', fontWeight: 700 }}>
+                      {py.paymentMethod} {py.source === 'customer_portal' ? '🌐 Portal' : ''}
+                    </td>
                     <td style={S.td}>{py.notes}</td>
                     <td style={{ ...S.td, textAlign: 'right', fontWeight: 900, color: '#16a34a', fontSize: 15 }}>
                       Rs. {fmt(py.amount)}
@@ -1472,7 +1589,7 @@ export default function CustomerDetailClient({
                   >
                     <option value="cash">💵 Cash (මුදල්)</option>
                     <option value="card">💳 Card (කාඩ්පත්)</option>
-                    <option value="bank">🏦 Bank Transfer</option>
+                    <option value="bank_transfer">🏦 Bank Transfer</option>
                     <option value="cheque">📝 Cheque (චෙක්පත්)</option>
                   </select>
                 </div>
