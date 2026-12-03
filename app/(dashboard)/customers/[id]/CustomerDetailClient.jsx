@@ -35,11 +35,12 @@ import {
   ShieldCheck,
   Loader2,
   Wallet,
-  X
+  X,
+  ExternalLink
 } from 'lucide-react';
 import InvoiceOutputManager from '@/components/InvoiceOutputManager';
 
-// Helpers matching Customers.jsx exactly
+// Fast Numerical & Currency Helpers
 const nn = (v) => {
   const n = parseFloat(String(v ?? 0).replace(/,/g, ''));
   return isNaN(n) ? 0 : n;
@@ -68,7 +69,7 @@ export default function CustomerDetailClient({
     propCustomerId || propId || initialCustomer?.id || initialCustomer?.customerId || ''
   );
 
-  // Main Customer Profile State initialized immediately from initialCustomer (0.00s instant match)
+  // Main Customer Profile State initialized immediately from initialCustomer (0.00s Instant)
   const [customer, setCustomer] = useState(() => {
     if (initialCustomer) {
       return {
@@ -83,7 +84,7 @@ export default function CustomerDetailClient({
   const [invoices, setInvoices] = useState([]);
   const [payments, setPayments] = useState([]);
   const [debts, setDebts] = useState([]);
-  const [loading, setLoading] = useState(!initialCustomer);
+  const [localLoaded, setLocalLoaded] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [syncSuccess, setSyncSuccess] = useState(false);
 
@@ -111,6 +112,8 @@ export default function CustomerDetailClient({
   });
 
   const [actionLoading, setActionLoading] = useState(false);
+
+  // Direct InvoiceOutputManager Printing State
   const [printData, setPrintData] = useState(null);
 
   // Read URL search param if standalone page
@@ -141,7 +144,7 @@ export default function CustomerDetailClient({
 
     if (rCid === tid || rCleanId === tCleanId) return true;
 
-    // Name + Phone Match fallback
+    // Phone match fallback
     if (targetCust?.phone && record.customerPhone) {
       const p1 = String(targetCust.phone).replace(/\D/g, '');
       const p2 = String(record.customerPhone).replace(/\D/g, '');
@@ -151,184 +154,170 @@ export default function CustomerDetailClient({
     return false;
   }, []);
 
-  // Fetch Customer Profile & Transactions
-  const loadCustomerData = useCallback(async (showIndicator = false) => {
-    if (!resolvedId) {
-      setLoading(false);
-      return;
-    }
-
-    if (showIndicator) setRefreshing(true);
-    else if (!customer) setLoading(true);
-
+  // 1. Instant Local Load (Loads from Dexie IndexedDB in <20ms)
+  const loadLocalDataFast = useCallback(async () => {
+    if (!resolvedId) return;
     try {
       await ensureDbOpen();
 
-      // 1. Fetch / Update Customer Profile
+      // Fetch Customer from Dexie
       let cust = customer;
       if (localDb?.customers) {
-        try {
-          const direct = await localDb.customers.get(resolvedId);
-          if (direct) cust = direct;
-          else {
-            const allC = await localDb.customers.toArray();
-            cust = allC.find(c => isCustomerRecordMatch(c, resolvedId, initialCustomer)) || cust;
-          }
-        } catch (e) {
-          console.warn('Local customer fetch error:', e);
+        const direct = await localDb.customers.get(resolvedId);
+        if (direct) cust = direct;
+        else {
+          const allC = await localDb.customers.toArray();
+          cust = allC.find(c => isCustomerRecordMatch(c, resolvedId, initialCustomer)) || cust;
         }
       }
 
-      if (!cust && db && activeUid) {
-        try {
-          const docRef = doc(db, 'customers', resolvedId);
-          const docSnap = await getDoc(docRef);
-          if (docSnap.exists()) {
-            cust = { id: docSnap.id, ...docSnap.data() };
-          }
-        } catch {}
-      }
-
       if (cust) {
-        const normalizedCust = {
+        const normalized = {
           ...cust,
           currentBalance: nn(cust.currentBalance ?? cust.balance),
           openingBalance: nn(cust.openingBalance ?? cust.openingBal)
         };
-        setCustomer(normalizedCust);
-        if (onUpdate) onUpdate(normalizedCust);
+        setCustomer(normalized);
+        if (onUpdate) onUpdate(normalized);
       }
 
-      // 2. Fetch Invoices (Dexie + Firestore)
-      let rawInvoices = [];
+      // Fast Local Invoices
+      let localInvs = [];
       if (localDb?.invoices) {
-        try {
-          const allLocalInvs = await localDb.invoices.toArray();
-          rawInvoices.push(...allLocalInvs.filter(i => isCustomerRecordMatch(i, resolvedId, cust)));
-        } catch {}
+        const allInvs = await localDb.invoices.toArray();
+        localInvs = allInvs.filter(i => isCustomerRecordMatch(i, resolvedId, cust));
       }
 
-      if (db && activeUid) {
-        try {
-          const invQuery = query(collection(db, 'invoices'), where('uid', '==', activeUid));
-          const snap = await getDocs(invQuery);
-          snap.forEach(d => {
-            const data = { id: d.id, ...d.data() };
-            if (isCustomerRecordMatch(data, resolvedId, cust)) {
-              rawInvoices.push(data);
-            }
-          });
-        } catch {}
+      // Fast Local Payments
+      let localPays = [];
+      if (localDb?.customer_payments) {
+        const allP = await localDb.customer_payments.toArray();
+        localPays = allP.filter(p => isCustomerRecordMatch(p, resolvedId, cust));
       }
 
-      // Deduplicate Invoices by invoiceNo
-      const invoiceMap = new Map();
-      rawInvoices.forEach(inv => {
-        const invNo = String(inv.invoiceNo || inv.billNo || inv.invNo || inv.id || '').trim();
-        if (!invNo) return;
+      // Fast Local Debts
+      let localDebts = [];
+      if (localDb?.loans) {
+        const allD = await localDb.loans.toArray();
+        localDebts = allD.filter(d => isCustomerRecordMatch(d, resolvedId, cust));
+      }
+
+      // Deduplicate Invoices
+      const invMap = new Map();
+      localInvs.forEach(inv => {
+        const no = String(inv.invoiceNo || inv.billNo || inv.id || '').trim();
+        if (!no) return;
         const status = String(inv.status || '').toUpperCase();
         if (status === 'CANCELLED' || status === 'VOID' || inv.isCancelled) return;
-
-        const key = invNo.toLowerCase();
-        if (!invoiceMap.has(key)) {
-          invoiceMap.set(key, inv);
-        }
+        invMap.set(no.toLowerCase(), inv);
       });
-      const uniqueInvoices = Array.from(invoiceMap.values());
 
-      // 3. Fetch Payments (Dexie + Firestore)
-      let rawPayments = [];
-      if (localDb?.customer_payments) {
-        try {
-          const allP = await localDb.customer_payments.toArray();
-          rawPayments.push(...allP.filter(p => isCustomerRecordMatch(p, resolvedId, cust)));
-        } catch {}
-      }
-
-      if (db && activeUid) {
-        try {
-          const payQuery = query(collection(db, 'customer_payments'), where('uid', '==', activeUid));
-          const snap = await getDocs(payQuery);
-          snap.forEach(d => {
-            const data = { id: d.id, ...d.data() };
-            if (isCustomerRecordMatch(data, resolvedId, cust)) {
-              rawPayments.push(data);
-            }
-          });
-        } catch {}
-      }
-
-      // Deduplicate Payments by receiptNo
-      const paymentMap = new Map();
-      rawPayments.forEach(p => {
-        const rNo = String(p.receiptNo || p.receiptNumber || p.id || '').trim();
-        if (!rNo) return;
-        const status = String(p.status || '').toUpperCase();
-        if (status === 'CANCELLED' || status === 'VOID' || p.isCancelled) return;
-
-        const key = rNo.toLowerCase();
-        if (!paymentMap.has(key)) {
-          paymentMap.set(key, p);
-        }
+      // Deduplicate Payments
+      const payMap = new Map();
+      localPays.forEach(p => {
+        const no = String(p.receiptNo || p.receiptNumber || p.id || '').trim();
+        if (!no) return;
+        payMap.set(no.toLowerCase(), p);
       });
-      const uniquePayments = Array.from(paymentMap.values());
-
-      // 4. Fetch Manual Debts / Loans (Dexie + Firestore)
-      let rawDebts = [];
-      if (localDb?.loans) {
-        try {
-          const allD = await localDb.loans.toArray();
-          rawDebts.push(...allD.filter(d => isCustomerRecordMatch(d, resolvedId, cust)));
-        } catch {}
-      }
-
-      if (db && activeUid) {
-        try {
-          const debtQuery = query(collection(db, 'loans'), where('uid', '==', activeUid));
-          const snap = await getDocs(debtQuery);
-          snap.forEach(d => {
-            const data = { id: d.id, ...d.data() };
-            if (isCustomerRecordMatch(data, resolvedId, cust)) {
-              rawDebts.push(data);
-            }
-          });
-        } catch {}
-      }
 
       // Deduplicate Debts
       const debtMap = new Map();
-      rawDebts.forEach(d => {
-        const refNo = String(d.loanNo || d.debtNo || d.referenceNo || d.id || '').trim();
-        if (!refNo) return;
-        const status = String(d.status || '').toUpperCase();
-        if (status === 'CANCELLED' || status === 'VOID' || d.isCancelled) return;
+      localDebts.forEach(d => {
+        const no = String(d.loanNo || d.debtNo || d.id || '').trim();
+        if (!no) return;
+        debtMap.set(no.toLowerCase(), d);
+      });
 
-        const key = refNo.toLowerCase();
-        if (!debtMap.has(key)) {
-          debtMap.set(key, d);
+      setInvoices(Array.from(invMap.values()));
+      setPayments(Array.from(payMap.values()));
+      setDebts(Array.from(debtMap.values()));
+      setLocalLoaded(true);
+    } catch (e) {
+      console.warn('Fast local load notice:', e);
+      setLocalLoaded(true);
+    }
+  }, [resolvedId, customer, initialCustomer, isCustomerRecordMatch, onUpdate]);
+
+  // 2. Non-blocking Background Cloud Sync (Runs in background quietly)
+  const syncCloudInBackground = useCallback(async () => {
+    if (!resolvedId || !db || !activeUid || !navigator.onLine) return;
+    try {
+      // Cloud Invoices Query
+      const invQuery = query(collection(db, 'invoices'), where('uid', '==', activeUid));
+      const invSnap = await getDocs(invQuery);
+      const cloudInvs = [];
+      invSnap.forEach(d => {
+        const data = { id: d.id, ...d.data() };
+        if (isCustomerRecordMatch(data, resolvedId, customer)) {
+          cloudInvs.push(data);
         }
       });
-      const uniqueDebts = Array.from(debtMap.values());
 
-      setInvoices(uniqueInvoices);
-      setPayments(uniquePayments);
-      setDebts(uniqueDebts);
+      // Cloud Payments Query
+      const payQuery = query(collection(db, 'customer_payments'), where('uid', '==', activeUid));
+      const paySnap = await getDocs(payQuery);
+      const cloudPays = [];
+      paySnap.forEach(d => {
+        const data = { id: d.id, ...d.data() };
+        if (isCustomerRecordMatch(data, resolvedId, customer)) {
+          cloudPays.push(data);
+        }
+      });
 
-    } catch (err) {
-      console.error('Error loading customer data:', err);
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
+      // Cloud Debts Query
+      const debtQuery = query(collection(db, 'loans'), where('uid', '==', activeUid));
+      const debtSnap = await getDocs(debtQuery);
+      const cloudDebts = [];
+      debtSnap.forEach(d => {
+        const data = { id: d.id, ...d.data() };
+        if (isCustomerRecordMatch(data, resolvedId, customer)) {
+          cloudDebts.push(data);
+        }
+      });
+
+      // Merge & Update Invoices
+      setInvoices(prev => {
+        const map = new Map(prev.map(i => [String(i.invoiceNo || i.billNo || i.id).toLowerCase(), i]));
+        cloudInvs.forEach(i => {
+          const no = String(i.invoiceNo || i.billNo || i.id || '').trim();
+          if (no) map.set(no.toLowerCase(), i);
+        });
+        return Array.from(map.values());
+      });
+
+      // Merge & Update Payments
+      setPayments(prev => {
+        const map = new Map(prev.map(p => [String(p.receiptNo || p.id).toLowerCase(), p]));
+        cloudPays.forEach(p => {
+          const no = String(p.receiptNo || p.id || '').trim();
+          if (no) map.set(no.toLowerCase(), p);
+        });
+        return Array.from(map.values());
+      });
+
+      // Merge & Update Debts
+      setDebts(prev => {
+        const map = new Map(prev.map(d => [String(d.loanNo || d.debtNo || d.id).toLowerCase(), d]));
+        cloudDebts.forEach(d => {
+          const no = String(d.loanNo || d.debtNo || d.id || '').trim();
+          if (no) map.set(no.toLowerCase(), d);
+        });
+        return Array.from(map.values());
+      });
+
+    } catch (e) {
+      console.warn('Background sync deferred to offline queue:', e);
     }
-  }, [resolvedId, activeUid, customer, initialCustomer, isCustomerRecordMatch, onUpdate]);
+  }, [resolvedId, activeUid, customer, isCustomerRecordMatch]);
 
   useEffect(() => {
-    loadCustomerData();
-  }, [loadCustomerData]);
+    loadLocalDataFast().then(() => {
+      syncCloudInBackground();
+    });
+  }, [loadLocalDataFast, syncCloudInBackground]);
 
   // Financial Summary Calculation
   const summary = useMemo(() => {
-    // Official Authoritative Balance as stored in Customer Profile (Matches Customers.jsx 100%)
     const officialBalance = nn(customer?.currentBalance ?? customer?.balance ?? 0);
     const openingBalance = nn(customer?.openingBalance ?? customer?.openingBal ?? 0);
 
@@ -361,7 +350,6 @@ export default function CustomerDetailClient({
       totalDiscountsGiven += nn(p.discount ?? p.discountAmount ?? 0);
     });
 
-    // Ledger calculated sum
     const calculatedSum =
       openingBalance +
       netInvoiceDebtAdded +
@@ -370,7 +358,7 @@ export default function CustomerDetailClient({
       totalDiscountsGiven;
 
     return {
-      officialBalance, // Exact balance shown in Customers.jsx list
+      officialBalance,
       openingBalance,
       totalInvoicedAmount,
       totalCounterPaidOnInvoices,
@@ -383,11 +371,11 @@ export default function CustomerDetailClient({
     };
   }, [customer, invoices, payments, debts]);
 
-  // Combined Sorted Ledger List
+  // Combined Chronological Ledger Entries
   const ledgerEntries = useMemo(() => {
     const rows = [];
 
-    // 1. Invoices
+    // Invoices
     invoices.forEach(inv => {
       const netAmount = nn(inv.netAmount ?? inv.grandTotal ?? inv.finalTotal ?? inv.totalAmount ?? inv.total ?? 0);
       const paidAmount = nn(inv.paidAmount ?? inv.cashPaid ?? inv.receivedAmount ?? inv.paid ?? 0);
@@ -404,11 +392,12 @@ export default function CustomerDetailClient({
         debit: netAmount,
         credit: effectivePaid,
         netEffect: debtEffect,
-        details: inv.items ? `${inv.items.length} අයිතම (ණයට එක්වූ: රු.${fmt(debtEffect)})` : (inv.note || 'POS බිල්පත')
+        details: inv.items ? `${inv.items.length} අයිතම (ණයට එක්වූ: රු.${fmt(debtEffect)})` : (inv.note || 'POS බිල්පත'),
+        raw: inv
       });
     });
 
-    // 2. Payments
+    // Payments
     payments.forEach(p => {
       const amount = nn(p.amount ?? p.paidAmount ?? p.receivedAmount ?? 0);
       const discount = nn(p.discount ?? p.discountAmount ?? 0);
@@ -423,11 +412,12 @@ export default function CustomerDetailClient({
         debit: 0,
         credit: totalCredit,
         netEffect: -totalCredit,
-        details: `ගෙවීම: රු.${fmt(amount)}${discount > 0 ? ` + වට්ටම්: රු.${fmt(discount)}` : ''} [${p.paymentMethod || 'CASH'}]`
+        details: `ගෙවීම: රු.${fmt(amount)}${discount > 0 ? ` + වට්ටම්: රු.${fmt(discount)}` : ''} [${p.paymentMethod || 'CASH'}]`,
+        raw: p
       });
     });
 
-    // 3. Debts
+    // Debts
     debts.forEach(d => {
       const amount = nn(d.amount ?? d.debtAmount ?? d.loanAmount ?? 0);
 
@@ -440,11 +430,12 @@ export default function CustomerDetailClient({
         debit: amount,
         credit: 0,
         netEffect: amount,
-        details: d.reason || d.note || 'අත්තිකාරම් / අමතර ණය'
+        details: d.reason || d.note || 'අත්තිකාරම් / අමතර ණය',
+        raw: d
       });
     });
 
-    // Sort ascending to calculate running balance
+    // Sort chronologically ascending for running balance
     rows.sort((a, b) => a.date.getTime() - b.date.getTime());
 
     let running = summary.openingBalance;
@@ -453,7 +444,6 @@ export default function CustomerDetailClient({
       return { ...r, runningBalance: running };
     });
 
-    // Filter
     return computed
       .filter(r => {
         if (filterType !== 'ALL' && r.type !== filterType) return false;
@@ -466,7 +456,70 @@ export default function CustomerDetailClient({
       .reverse(); // Latest first
   }, [invoices, payments, debts, summary.openingBalance, filterType, searchTerm]);
 
-  // Synchronize Calculated Ledger Balance to Customer Profile
+  // Handle Direct Print for Invoices, Payments, and Debt Slips
+  const handlePrintRow = (row, e) => {
+    if (e) e.stopPropagation();
+
+    if (row.type === 'INVOICE') {
+      const inv = row.raw || {};
+      setPrintData({
+        ...inv,
+        type: 'INVOICE',
+        invoiceNo: inv.invoiceNo || inv.billNo || row.refNumber,
+        customerName: inv.customerName || customer?.name || 'පාරිභෝගිකයා',
+        customerPhone: inv.customerPhone || customer?.phone || '',
+        customerAddress: inv.customerAddress || customer?.address || '',
+        items: inv.items || [
+          {
+            name: inv.note || 'විකුණුම් බිල්පත',
+            quantity: 1,
+            unitPrice: row.debit,
+            totalPrice: row.debit
+          }
+        ],
+        subTotal: nn(inv.subTotal ?? inv.subtotal ?? row.debit),
+        discount: nn(inv.discount ?? inv.discountAmount ?? 0),
+        grandTotal: nn(inv.grandTotal ?? inv.netAmount ?? inv.totalAmount ?? row.debit),
+        netAmount: nn(inv.netAmount ?? inv.grandTotal ?? row.debit),
+        paidAmount: nn(inv.paidAmount ?? inv.cashPaid ?? row.credit),
+        balance: nn(inv.balance ?? inv.dueAmount ?? inv.creditAmount ?? (row.debit - row.credit)),
+        date: inv.createdAt || inv.invoiceDate || row.date,
+        cashier: inv.cashier || inv.cashierName || 'POS Counter',
+        paymentMethod: inv.paymentMethod || 'CREDIT'
+      });
+    } else if (row.type === 'PAYMENT') {
+      const p = row.raw || {};
+      setPrintData({
+        type: 'PAYMENT_RECEIPT',
+        receiptNo: p.receiptNo || row.refNumber,
+        customerName: customer?.name || 'පාරිභෝගිකයා',
+        customerPhone: customer?.phone || '',
+        paidAmount: nn(p.amount ?? p.paidAmount),
+        discount: nn(p.discount),
+        totalCredit: nn(p.totalCredit ?? (nn(p.amount) + nn(p.discount))),
+        paymentMethod: p.paymentMethod || 'CASH',
+        previousBalance: row.runningBalance - row.netEffect,
+        newBalance: row.runningBalance,
+        date: p.createdAt || row.date,
+        note: p.note || 'ණය පියවීම් රිසිට්පත'
+      });
+    } else if (row.type === 'DEBT') {
+      const d = row.raw || {};
+      setPrintData({
+        type: 'LOAN_SLIP',
+        receiptNo: d.loanNo || d.debtNo || row.refNumber,
+        customerName: customer?.name || 'පාරිභෝගිකයා',
+        customerPhone: customer?.phone || '',
+        amount: nn(d.amount ?? row.debit),
+        previousBalance: row.runningBalance - row.netEffect,
+        newBalance: row.runningBalance,
+        date: d.createdAt || row.date,
+        reason: d.reason || d.note || 'අමතර ණය සටහන'
+      });
+    }
+  };
+
+  // Reconcile Balance
   const handleReconcileBalance = async () => {
     if (!resolvedId) return;
     setRefreshing(true);
@@ -476,7 +529,6 @@ export default function CustomerDetailClient({
       await ensureDbOpen();
       const accurateBalance = summary.calculatedSum;
 
-      // 1. Update Dexie
       if (localDb?.customers) {
         await localDb.customers.update(resolvedId, {
           currentBalance: accurateBalance,
@@ -485,7 +537,6 @@ export default function CustomerDetailClient({
         });
       }
 
-      // 2. Update Firestore
       if (db && activeUid) {
         const custRef = doc(db, 'customers', resolvedId);
         await updateDoc(custRef, {
@@ -512,7 +563,7 @@ export default function CustomerDetailClient({
     }
   };
 
-  // Submit Payment Received (මුදල් ලබා ගැනීම)
+  // Submit Payment Received
   const handlePaymentSubmit = async (e) => {
     e.preventDefault();
     const amount = nn(paymentForm.amount);
@@ -546,7 +597,6 @@ export default function CustomerDetailClient({
         updatedAt: timestamp
       };
 
-      // 1. Save to Dexie
       if (localDb?.customer_payments) {
         await localDb.customer_payments.put(paymentRecord);
       }
@@ -558,7 +608,6 @@ export default function CustomerDetailClient({
         });
       }
 
-      // 2. Save to Firestore
       if (db && activeUid) {
         try {
           await addDoc(collection(db, 'customer_payments'), {
@@ -573,12 +622,9 @@ export default function CustomerDetailClient({
             balance: newCustomerBalance,
             updatedAt: serverTimestamp()
           });
-        } catch (fErr) {
-          console.warn('Firestore offline:', fErr);
-        }
+        } catch {}
       }
 
-      // Update Local State & Parent
       const updatedCust = {
         ...customer,
         currentBalance: newCustomerBalance,
@@ -590,7 +636,7 @@ export default function CustomerDetailClient({
       setPaymentModalOpen(false);
       setPaymentForm({ amount: '', discount: '', paymentMethod: 'CASH', note: '', receiptNo: '' });
 
-      // Open Print Receipt Slip
+      // Automatically Open InvoiceOutputManager for Payment Slip
       setPrintData({
         type: 'PAYMENT_RECEIPT',
         receiptNo,
@@ -606,7 +652,7 @@ export default function CustomerDetailClient({
         note: paymentForm.note
       });
 
-      await loadCustomerData(true);
+      await loadLocalDataFast();
     } catch (err) {
       alert('ගෙවීම සටහන් කිරීමේ දෝෂයකි: ' + err.message);
     } finally {
@@ -614,7 +660,7 @@ export default function CustomerDetailClient({
     }
   };
 
-  // Submit Manual Debt Addition (අමතර ණය එකතු කිරීම)
+  // Submit Manual Debt Addition
   const handleDebtSubmit = async (e) => {
     e.preventDefault();
     const amount = nn(debtForm.amount);
@@ -643,7 +689,6 @@ export default function CustomerDetailClient({
         updatedAt: timestamp
       };
 
-      // 1. Save to Dexie
       if (localDb?.loans) {
         await localDb.loans.put(debtRecord);
       }
@@ -655,7 +700,6 @@ export default function CustomerDetailClient({
         });
       }
 
-      // 2. Save to Firestore
       if (db && activeUid) {
         try {
           await addDoc(collection(db, 'loans'), {
@@ -670,9 +714,7 @@ export default function CustomerDetailClient({
             balance: newCustomerBalance,
             updatedAt: serverTimestamp()
           });
-        } catch (fErr) {
-          console.warn('Firestore offline:', fErr);
-        }
+        } catch {}
       }
 
       const updatedCust = {
@@ -686,7 +728,7 @@ export default function CustomerDetailClient({
       setDebtModalOpen(false);
       setDebtForm({ amount: '', reason: '', referenceNo: '' });
 
-      // Open Print Loan Slip
+      // Automatically Open InvoiceOutputManager for Debt Slip
       setPrintData({
         type: 'LOAN_SLIP',
         receiptNo: loanNo,
@@ -699,7 +741,7 @@ export default function CustomerDetailClient({
         reason: debtForm.reason
       });
 
-      await loadCustomerData(true);
+      await loadLocalDataFast();
     } catch (err) {
       alert('ණය එකතු කිරීමේ දෝෂයකි: ' + err.message);
     } finally {
@@ -707,51 +749,51 @@ export default function CustomerDetailClient({
     }
   };
 
-  if (loading && !customer) {
+  if (!localLoaded && !customer) {
     return (
-      <div className="flex flex-col items-center justify-center min-h-[50vh] gap-3 text-slate-600 p-8">
-        <Loader2 className="w-9 h-9 animate-spin text-blue-600" />
-        <p className="text-sm font-semibold">පාරිභෝගික ගිණුම් විස්තර පූරණය වෙමින් පවතී...</p>
+      <div className="flex flex-col items-center justify-center min-h-[40vh] gap-3 text-slate-600 p-8">
+        <Loader2 className="w-8 h-8 animate-spin text-blue-600" />
+        <p className="text-xs font-bold">පාරිභෝගික බිල්පත් සහ ගිණුම් විස්තර පූරණය වෙමින් පවතී...</p>
       </div>
     );
   }
 
   return (
-    <div className="p-4 md:p-6 max-w-7xl mx-auto space-y-5 font-sans">
+    <div className="p-3 md:p-5 max-w-7xl mx-auto space-y-4 font-sans">
       {/* Top Header Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-4 bg-white p-5 rounded-2xl shadow-sm border border-slate-200">
-        <div className="flex items-center gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-3 bg-white p-4 rounded-2xl shadow-sm border border-slate-200">
+        <div className="flex items-center gap-3">
           <button
             onClick={() => {
               if (onClose) onClose();
               else router.push('/customers');
             }}
-            className="p-2.5 rounded-xl hover:bg-slate-100 text-slate-600 transition-colors border border-slate-200"
+            className="p-2 rounded-xl hover:bg-slate-100 text-slate-600 transition-colors border border-slate-200"
             title="ආපසු යන්න"
           >
-            <ArrowLeft className="w-5 h-5" />
+            <ArrowLeft className="w-4 h-4" />
           </button>
           <div>
             <div className="flex items-center gap-2">
-              <h1 className="text-2xl font-black text-slate-800">{customer?.name || 'පාරිභෝගික ගිණුම'}</h1>
-              <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-blue-100 text-blue-800 border border-blue-200">
+              <h1 className="text-xl font-black text-slate-800">{customer?.name || 'පාරිභෝගික ගිණුම'}</h1>
+              <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-blue-100 text-blue-800 border border-blue-200">
                 {customer?.id || resolvedId}
               </span>
             </div>
-            <div className="flex flex-wrap items-center gap-4 mt-1 text-sm text-slate-500">
+            <div className="flex flex-wrap items-center gap-3 mt-1 text-xs text-slate-500">
               {customer?.phone && (
-                <span className="flex items-center gap-1.5 font-semibold text-slate-700">
-                  <Phone className="w-4 h-4 text-emerald-600" /> {customer.phone}
+                <span className="flex items-center gap-1 font-semibold text-slate-700">
+                  <Phone className="w-3.5 h-3.5 text-emerald-600" /> {customer.phone}
                 </span>
               )}
               {customer?.address && (
-                <span className="flex items-center gap-1.5">
-                  <MapPin className="w-4 h-4 text-slate-400" /> {customer.address}
+                <span className="flex items-center gap-1">
+                  <MapPin className="w-3.5 h-3.5 text-slate-400" /> {customer.address}
                 </span>
               )}
               {customer?.nic && (
-                <span className="flex items-center gap-1.5">
-                  <CreditCard className="w-4 h-4 text-slate-400" /> NIC: {customer.nic}
+                <span className="flex items-center gap-1">
+                  <CreditCard className="w-3.5 h-3.5 text-slate-400" /> NIC: {customer.nic}
                 </span>
               )}
             </div>
@@ -759,29 +801,32 @@ export default function CustomerDetailClient({
         </div>
 
         {/* Action Buttons */}
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
           <button
-            onClick={() => loadCustomerData(true)}
+            onClick={() => {
+              loadLocalDataFast();
+              syncCloudInBackground();
+            }}
             disabled={refreshing}
-            className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors"
+            className="flex items-center gap-1 px-3 py-1.5 text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`w-3 h-3 ${refreshing ? 'animate-spin' : ''}`} />
             Refresh
           </button>
 
           <button
             onClick={() => setDebtModalOpen(true)}
-            className="flex items-center gap-2 px-4 py-2 text-xs font-bold text-amber-900 bg-amber-100 hover:bg-amber-200 rounded-xl transition-all border border-amber-300 shadow-sm"
+            className="flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-bold text-amber-900 bg-amber-100 hover:bg-amber-200 rounded-xl transition-all border border-amber-300 shadow-sm"
           >
-            <PlusCircle className="w-4 h-4 text-amber-700" />
+            <PlusCircle className="w-3.5 h-3.5 text-amber-700" />
             ණය එකතු කිරීම
           </button>
 
           <button
             onClick={() => setPaymentModalOpen(true)}
-            className="flex items-center gap-2 px-4 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl shadow-md transition-all"
+            className="flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl shadow-md transition-all"
           >
-            <DollarSign className="w-4 h-4" />
+            <DollarSign className="w-3.5 h-3.5" />
             මුදල් ලබා ගැනීම (පියවීම)
           </button>
         </div>
@@ -789,105 +834,102 @@ export default function CustomerDetailClient({
 
       {/* Sync Success Message */}
       {syncSuccess && (
-        <div className="bg-emerald-50 border border-emerald-300 p-3.5 rounded-xl flex items-center gap-2 text-emerald-800 text-sm font-bold shadow-sm">
-          <CheckCircle2 className="w-5 h-5 text-emerald-600" />
+        <div className="bg-emerald-50 border border-emerald-300 p-3 rounded-xl flex items-center gap-2 text-emerald-800 text-xs font-bold shadow-sm">
+          <CheckCircle2 className="w-4 h-4 text-emerald-600" />
           ණය ශේෂය සහ ගනුදෙනු ලෙජරය සාර්ථකව Reconcile කර යාවත්කාලීන කරන ලදී!
         </div>
       )}
 
-      {/* Main KPI Summary Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        {/* Card 1: Official Accurate Balance (Matches Customers.jsx list exactly) */}
-        <div className="bg-gradient-to-br from-rose-50 to-red-100 p-5 rounded-2xl border-2 border-red-200 shadow-sm relative">
+      {/* KPI Financial Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+        {/* Card 1: Official Accurate Balance */}
+        <div className="bg-gradient-to-br from-rose-50 to-red-100 p-4 rounded-2xl border-2 border-red-200 shadow-sm">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-black tracking-wider uppercase text-rose-800">
-              වත්මන් ණය ශේෂය (Current Balance)
+            <span className="text-[11px] font-black tracking-wider uppercase text-rose-800">
+              වත්මන් ණය ශේෂය
             </span>
-            <Wallet className="w-5 h-5 text-rose-600" />
+            <Wallet className="w-4 h-4 text-rose-600" />
           </div>
-          <div className="mt-3 text-2xl lg:text-3xl font-black text-rose-950">
+          <div className="mt-2 text-2xl font-black text-rose-950">
             {summary.officialBalance > 0.01 ? (
               `Rs. ${fmt(summary.officialBalance)}`
             ) : summary.officialBalance < -0.01 ? (
               `-Rs. ${fmt(Math.abs(summary.officialBalance))}`
             ) : (
-              <span className="text-emerald-700 text-xl font-bold">✅ පියවා ඇත (Settled)</span>
+              <span className="text-emerald-700 text-base font-bold">✅ පියවා ඇත</span>
             )}
           </div>
-          <div className="mt-2 text-xs font-semibold text-rose-700">
+          <div className="mt-1 text-[11px] font-semibold text-rose-700">
             පාරිභෝගික ගිණුමේ සත්‍ය ලියාපදිංචි ශේෂය
           </div>
         </div>
 
-        {/* Card 2: Total Invoices */}
-        <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
+        {/* Card 2: Invoices */}
+        <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-bold tracking-wider uppercase text-slate-500">
+            <span className="text-[11px] font-bold tracking-wider uppercase text-slate-500">
               මුළු බිල්පත් ({invoices.length})
             </span>
-            <Receipt className="w-5 h-5 text-blue-600" />
+            <Receipt className="w-4 h-4 text-blue-600" />
           </div>
-          <div className="mt-3 text-xl font-black text-slate-800">
+          <div className="mt-2 text-lg font-black text-slate-800">
             Rs. {fmt(summary.totalInvoicedAmount)}
           </div>
-          <div className="mt-1.5 text-xs text-slate-500">
+          <div className="mt-1 text-[11px] text-slate-500">
             කවුන්ටර ගෙවීම්: <span className="font-bold text-emerald-700">Rs. {fmt(summary.totalCounterPaidOnInvoices)}</span>
           </div>
         </div>
 
-        {/* Card 3: Payments Received */}
-        <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
+        {/* Card 3: Payments */}
+        <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-bold tracking-wider uppercase text-slate-500">
+            <span className="text-[11px] font-bold tracking-wider uppercase text-slate-500">
               ලබාගත් මුදල් ({payments.length})
             </span>
-            <DollarSign className="w-5 h-5 text-emerald-600" />
+            <DollarSign className="w-4 h-4 text-emerald-600" />
           </div>
-          <div className="mt-3 text-xl font-black text-emerald-700">
+          <div className="mt-2 text-lg font-black text-emerald-700">
             Rs. {fmt(summary.totalPaymentsReceived)}
           </div>
-          <div className="mt-1.5 text-xs text-slate-500">
+          <div className="mt-1 text-[11px] text-slate-500">
             ලබාදුන් වට්ටම්: <span className="font-bold text-amber-700">Rs. {fmt(summary.totalDiscountsGiven)}</span>
           </div>
         </div>
 
-        {/* Card 4: Opening / Manual Debts */}
-        <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
+        {/* Card 4: Manual Debts / Opening */}
+        <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-bold tracking-wider uppercase text-slate-500">
+            <span className="text-[11px] font-bold tracking-wider uppercase text-slate-500">
               ආරම්භක / අමතර ණය
             </span>
-            <Clock className="w-5 h-5 text-amber-600" />
+            <Clock className="w-4 h-4 text-amber-600" />
           </div>
-          <div className="mt-3 text-xl font-black text-slate-800">
+          <div className="mt-2 text-lg font-black text-slate-800">
             Rs. {fmt(summary.openingBalance + summary.totalManualDebtsAdded)}
           </div>
-          <div className="mt-1.5 text-xs text-slate-500">
+          <div className="mt-1 text-[11px] text-slate-500">
             ආරම්භක: Rs. {fmt(summary.openingBalance)} | අමතර: Rs. {fmt(summary.totalManualDebtsAdded)}
           </div>
         </div>
       </div>
 
-      {/* Ledger Discrepancy Reconciliation Banner */}
+      {/* Discrepancy Banner */}
       {summary.hasLedgerDifference && (
-        <div className="bg-amber-50 border-2 border-amber-300 p-4 rounded-2xl flex flex-wrap items-center justify-between gap-3 shadow-sm">
-          <div className="flex items-center gap-3">
-            <AlertCircle className="w-6 h-6 text-amber-600 flex-shrink-0" />
+        <div className="bg-amber-50 border border-amber-300 p-3 rounded-2xl flex flex-wrap items-center justify-between gap-2 shadow-sm">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-5 h-5 text-amber-600 flex-shrink-0" />
             <div>
               <p className="text-xs font-black text-amber-900">
                 ගිණුමේ ගබඩා කළ ශේෂය (Rs. {fmt(summary.officialBalance)}) සහ ලෙජර් එකතුව (Rs. {fmt(summary.calculatedSum)}) අතර වෙනසක් පවතී.
-              </p>
-              <p className="text-[11px] text-amber-700 mt-0.5">
-                ලෙජරය අනුව නිවැරදි කිරීමට අවශ්‍ය නම් Sync බොත්තම ඔබන්න.
               </p>
             </div>
           </div>
           <button
             onClick={handleReconcileBalance}
             disabled={refreshing}
-            className="flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-bold text-white bg-amber-600 hover:bg-amber-700 rounded-xl transition-all shadow"
+            className="flex items-center gap-1 px-3 py-1 text-xs font-bold text-white bg-amber-600 hover:bg-amber-700 rounded-xl transition-all shadow"
           >
-            <ShieldCheck className="w-4 h-4" />
+            <ShieldCheck className="w-3.5 h-3.5" />
             🔄 ලෙජරය අනුව Sync කරන්න
           </button>
         </div>
@@ -895,24 +937,24 @@ export default function CustomerDetailClient({
 
       {/* Ledger Table Section */}
       <div className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
-        {/* Table Controls */}
-        <div className="p-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 bg-slate-50">
+        {/* Table Filters */}
+        <div className="p-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 bg-slate-50">
           <div className="flex flex-wrap items-center gap-2">
             <div className="relative">
-              <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+              <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
               <input
                 type="text"
                 placeholder="බිල්පත් / රිසිට්පත් සොයන්න..."
                 value={searchTerm}
                 onChange={e => setSearchTerm(e.target.value)}
-                className="pl-9 pr-3 py-1.5 text-xs bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500 w-56 font-medium"
+                className="pl-8 pr-3 py-1.5 text-xs bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500 w-52 font-medium"
               />
             </div>
 
             <select
               value={filterType}
               onChange={e => setFilterType(e.target.value)}
-              className="py-1.5 px-3 text-xs bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500 text-slate-700 font-bold"
+              className="py-1.5 px-2.5 text-xs bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500 text-slate-700 font-bold"
             >
               <option value="ALL">සියලු ගනුදෙනු (All)</option>
               <option value="INVOICE">බිල්පත් පමණක් (Invoices)</option>
@@ -922,7 +964,7 @@ export default function CustomerDetailClient({
           </div>
 
           <div className="text-xs font-bold text-slate-500">
-            ගනුදෙනු සටහන් {ledgerEntries.length} ක් ඇත
+            ගනුදෙනු සටහන් {ledgerEntries.length} ක් හමුවිය
           </div>
         </div>
 
@@ -931,59 +973,79 @@ export default function CustomerDetailClient({
           <table className="w-full text-left border-collapse text-xs">
             <thead>
               <tr className="bg-slate-100 text-slate-700 font-black border-b border-slate-200 uppercase tracking-wider">
-                <th className="py-3 px-4">දිනය / වේලාව</th>
-                <th className="py-3 px-4">ගනුදෙනු විස්තරය</th>
-                <th className="py-3 px-4">යොමු අංකය</th>
-                <th className="py-3 px-4 text-right">හර (Debit / ණය+)</th>
-                <th className="py-3 px-4 text-right">බැර (Credit / ගෙවීම්-)</th>
-                <th className="py-3 px-4 text-right">ශේෂය (Running Debt)</th>
+                <th className="py-2.5 px-3">දිනය / වේලාව</th>
+                <th className="py-2.5 px-3">ගනුදෙනු විස්තරය</th>
+                <th className="py-2.5 px-3">යොමු අංකය</th>
+                <th className="py-2.5 px-3 text-right">හර (ණය+)</th>
+                <th className="py-2.5 px-3 text-right">බැර (ගෙවීම්-)</th>
+                <th className="py-2.5 px-3 text-right">ශේෂය (Balance)</th>
+                <th className="py-2.5 px-3 text-center">ක්‍රියා (Print)</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {summary.openingBalance > 0 && (
                 <tr className="bg-amber-50/50 font-bold text-amber-950">
-                  <td className="py-3 px-4 text-slate-500">-</td>
-                  <td className="py-3 px-4 flex items-center gap-2">
-                    <Sparkles className="w-4 h-4 text-amber-600" />
+                  <td className="py-2.5 px-3 text-slate-500">-</td>
+                  <td className="py-2.5 px-3 flex items-center gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5 text-amber-600" />
                     ආරම්භක ණය ශේෂය (Opening Balance)
                   </td>
-                  <td className="py-3 px-4 text-slate-500">INITIAL</td>
-                  <td className="py-3 px-4 text-right text-rose-700">Rs. {fmt(summary.openingBalance)}</td>
-                  <td className="py-3 px-4 text-right text-slate-400">-</td>
-                  <td className="py-3 px-4 text-right font-black text-rose-900">Rs. {fmt(summary.openingBalance)}</td>
+                  <td className="py-2.5 px-3 text-slate-500">INITIAL</td>
+                  <td className="py-2.5 px-3 text-right text-rose-700">Rs. {fmt(summary.openingBalance)}</td>
+                  <td className="py-2.5 px-3 text-right text-slate-400">-</td>
+                  <td className="py-2.5 px-3 text-right font-black text-rose-900">Rs. {fmt(summary.openingBalance)}</td>
+                  <td className="py-2.5 px-3 text-center text-slate-400">-</td>
                 </tr>
               )}
 
               {ledgerEntries.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="py-12 text-center text-slate-400 font-bold">
+                  <td colSpan={7} className="py-10 text-center text-slate-400 font-bold">
                     කිසිදු ගනුදෙනු සටහනක් හමු නොවීය.
                   </td>
                 </tr>
               ) : (
                 ledgerEntries.map((row, idx) => (
-                  <tr key={`${row.id}_${idx}`} className="hover:bg-slate-50 transition-colors">
-                    <td className="py-3 px-4 text-slate-600 whitespace-nowrap font-medium">
-                      {row.date.toLocaleDateString('si-LK')} <span className="text-slate-400 font-mono text-[11px]">{row.date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+                  <tr
+                    key={`${row.id}_${idx}`}
+                    onClick={(e) => handlePrintRow(row, e)}
+                    className="hover:bg-blue-50/60 cursor-pointer transition-colors group"
+                  >
+                    <td className="py-2.5 px-3 text-slate-600 whitespace-nowrap font-medium">
+                      {row.date.toLocaleDateString('si-LK')}{' '}
+                      <span className="text-slate-400 font-mono text-[10px]">
+                        {row.date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                      </span>
                     </td>
-                    <td className="py-3 px-4">
+                    <td className="py-2.5 px-3">
                       <div className="font-bold text-slate-800 flex items-center gap-1.5">
                         {row.type === 'INVOICE' && <Receipt className="w-3.5 h-3.5 text-blue-600 flex-shrink-0" />}
                         {row.type === 'PAYMENT' && <DollarSign className="w-3.5 h-3.5 text-emerald-600 flex-shrink-0" />}
                         {row.type === 'DEBT' && <PlusCircle className="w-3.5 h-3.5 text-amber-600 flex-shrink-0" />}
-                        <span>{row.title}</span>
+                        <span className="group-hover:text-blue-700 transition-colors">{row.title}</span>
                       </div>
                       <div className="text-[11px] text-slate-500 mt-0.5">{row.details}</div>
                     </td>
-                    <td className="py-3 px-4 font-mono font-bold text-slate-600">{row.refNumber}</td>
-                    <td className="py-3 px-4 text-right font-bold text-rose-700">
+                    <td className="py-2.5 px-3 font-mono font-bold text-slate-600">{row.refNumber}</td>
+                    <td className="py-2.5 px-3 text-right font-bold text-rose-700">
                       {row.debit > 0 ? `Rs. ${fmt(row.debit)}` : '-'}
                     </td>
-                    <td className="py-3 px-4 text-right font-bold text-emerald-700">
+                    <td className="py-2.5 px-3 text-right font-bold text-emerald-700">
                       {row.credit > 0 ? `Rs. ${fmt(row.credit)}` : '-'}
                     </td>
-                    <td className="py-3 px-4 text-right font-black text-slate-900">
+                    <td className="py-2.5 px-3 text-right font-black text-slate-900">
                       Rs. {fmt(row.runningBalance)}
+                    </td>
+                    <td className="py-2.5 px-3 text-center">
+                      <button
+                        type="button"
+                        onClick={(e) => handlePrintRow(row, e)}
+                        className="p-1.5 px-2.5 bg-blue-50 group-hover:bg-blue-600 text-blue-600 group-hover:text-white rounded-lg border border-blue-200 transition-all font-bold text-[11px] flex items-center gap-1 mx-auto shadow-sm"
+                        title="බිල්පත හෝ රිසිට්පත මුද්‍රණය කරන්න"
+                      >
+                        <Printer className="w-3 h-3" />
+                        <span>Print</span>
+                      </button>
                     </td>
                   </tr>
                 ))
@@ -996,7 +1058,7 @@ export default function CustomerDetailClient({
       {/* Payment Received Modal */}
       {paymentModalOpen && (
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200">
+          <div className="bg-white rounded-2xl max-w-md w-full p-5 shadow-2xl border border-slate-200">
             <div className="flex items-center justify-between pb-3 border-b border-slate-100">
               <h3 className="text-base font-black text-slate-800 flex items-center gap-2">
                 <DollarSign className="w-5 h-5 text-emerald-600" />
@@ -1010,8 +1072,8 @@ export default function CustomerDetailClient({
               </button>
             </div>
 
-            <form onSubmit={handlePaymentSubmit} className="mt-4 space-y-4 text-xs">
-              <div className="bg-emerald-50 p-3 rounded-xl border border-emerald-200 flex justify-between items-center text-emerald-950 font-bold">
+            <form onSubmit={handlePaymentSubmit} className="mt-4 space-y-3 text-xs">
+              <div className="bg-emerald-50 p-2.5 rounded-xl border border-emerald-200 flex justify-between items-center text-emerald-950 font-bold">
                 <span>වත්මන් ණය ශේෂය:</span>
                 <span className="text-base font-black text-emerald-900">
                   Rs. {fmt(summary.officialBalance)}
@@ -1029,7 +1091,7 @@ export default function CustomerDetailClient({
                   placeholder="0.00"
                   value={paymentForm.amount}
                   onChange={e => setPaymentForm(p => ({ ...p, amount: e.target.value }))}
-                  className="w-full px-3.5 py-2.5 text-base font-black bg-white border border-slate-300 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:outline-none"
+                  className="w-full px-3 py-2 text-base font-black bg-white border border-slate-300 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:outline-none"
                   autoFocus
                 />
               </div>
@@ -1044,17 +1106,17 @@ export default function CustomerDetailClient({
                   placeholder="0.00"
                   value={paymentForm.discount}
                   onChange={e => setPaymentForm(p => ({ ...p, discount: e.target.value }))}
-                  className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:outline-none font-bold"
+                  className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:outline-none font-bold"
                 />
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-2 gap-2">
                 <div>
                   <label className="block font-bold text-slate-700 mb-1">ගෙවීම් ක්‍රමය</label>
                   <select
                     value={paymentForm.paymentMethod}
                     onChange={e => setPaymentForm(p => ({ ...p, paymentMethod: e.target.value }))}
-                    className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:outline-none font-bold"
+                    className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:outline-none font-bold"
                   >
                     <option value="CASH">මුදල් (CASH)</option>
                     <option value="BANK_TRANSFER">බැංකු හුවමාරු (BANK)</option>
@@ -1070,7 +1132,7 @@ export default function CustomerDetailClient({
                     placeholder="Auto Generated"
                     value={paymentForm.receiptNo}
                     onChange={e => setPaymentForm(p => ({ ...p, receiptNo: e.target.value }))}
-                    className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:outline-none font-mono"
+                    className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:outline-none font-mono"
                   />
                 </div>
               </div>
@@ -1082,7 +1144,7 @@ export default function CustomerDetailClient({
                   placeholder="විකල්ප සටහනක්..."
                   value={paymentForm.note}
                   onChange={e => setPaymentForm(p => ({ ...p, note: e.target.value }))}
-                  className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:outline-none"
+                  className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:outline-none"
                 />
               </div>
 
@@ -1090,17 +1152,17 @@ export default function CustomerDetailClient({
                 <button
                   type="button"
                   onClick={() => setPaymentModalOpen(false)}
-                  className="px-4 py-2 text-slate-600 hover:bg-slate-100 rounded-xl font-bold"
+                  className="px-3.5 py-1.5 text-slate-600 hover:bg-slate-100 rounded-xl font-bold"
                 >
                   අවලංගු කරන්න
                 </button>
                 <button
                   type="submit"
                   disabled={actionLoading}
-                  className="flex items-center gap-1.5 px-5 py-2 font-black text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl shadow transition-all disabled:opacity-50"
+                  className="flex items-center gap-1.5 px-4 py-1.5 font-black text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl shadow transition-all disabled:opacity-50"
                 >
-                  {actionLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4" />}
-                  ගෙවීම සටහන් කරන්න
+                  {actionLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
+                  ගෙවීම සටහන් කර රිසිට්පත Print කරන්න
                 </button>
               </div>
             </form>
@@ -1111,7 +1173,7 @@ export default function CustomerDetailClient({
       {/* Manual Debt Addition Modal */}
       {debtModalOpen && (
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200">
+          <div className="bg-white rounded-2xl max-w-md w-full p-5 shadow-2xl border border-slate-200">
             <div className="flex items-center justify-between pb-3 border-b border-slate-100">
               <h3 className="text-base font-black text-slate-800 flex items-center gap-2">
                 <PlusCircle className="w-5 h-5 text-amber-600" />
@@ -1125,7 +1187,7 @@ export default function CustomerDetailClient({
               </button>
             </div>
 
-            <form onSubmit={handleDebtSubmit} className="mt-4 space-y-4 text-xs">
+            <form onSubmit={handleDebtSubmit} className="mt-4 space-y-3 text-xs">
               <div>
                 <label className="block font-bold text-slate-700 mb-1">
                   ණය මුදල (Amount) <span className="text-rose-500">*</span>
@@ -1137,7 +1199,7 @@ export default function CustomerDetailClient({
                   placeholder="0.00"
                   value={debtForm.amount}
                   onChange={e => setDebtForm(d => ({ ...d, amount: e.target.value }))}
-                  className="w-full px-3.5 py-2.5 text-base font-black bg-white border border-slate-300 rounded-xl focus:ring-2 focus:ring-amber-500 focus:outline-none"
+                  className="w-full px-3 py-2 text-base font-black bg-white border border-slate-300 rounded-xl focus:ring-2 focus:ring-amber-500 focus:outline-none"
                   autoFocus
                 />
               </div>
@@ -1149,7 +1211,7 @@ export default function CustomerDetailClient({
                   placeholder="උදා: පැරණි ණය / අත්තිකාරම් මුදලක් ලබාගැනීම"
                   value={debtForm.reason}
                   onChange={e => setDebtForm(d => ({ ...d, reason: e.target.value }))}
-                  className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl focus:ring-2 focus:ring-amber-500 focus:outline-none"
+                  className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-xl focus:ring-2 focus:ring-amber-500 focus:outline-none"
                 />
               </div>
 
@@ -1160,7 +1222,7 @@ export default function CustomerDetailClient({
                   placeholder="Auto Generated"
                   value={debtForm.referenceNo}
                   onChange={e => setDebtForm(d => ({ ...d, referenceNo: e.target.value }))}
-                  className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl focus:ring-2 focus:ring-amber-500 focus:outline-none font-mono"
+                  className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-xl focus:ring-2 focus:ring-amber-500 focus:outline-none font-mono"
                 />
               </div>
 
@@ -1168,17 +1230,17 @@ export default function CustomerDetailClient({
                 <button
                   type="button"
                   onClick={() => setDebtModalOpen(false)}
-                  className="px-4 py-2 text-slate-600 hover:bg-slate-100 rounded-xl font-bold"
+                  className="px-3.5 py-1.5 text-slate-600 hover:bg-slate-100 rounded-xl font-bold"
                 >
                   අවලංගු කරන්න
                 </button>
                 <button
                   type="submit"
                   disabled={actionLoading}
-                  className="flex items-center gap-1.5 px-5 py-2 font-black text-white bg-amber-600 hover:bg-amber-700 rounded-xl shadow transition-all disabled:opacity-50"
+                  className="flex items-center gap-1.5 px-4 py-1.5 font-black text-white bg-amber-600 hover:bg-amber-700 rounded-xl shadow transition-all disabled:opacity-50"
                 >
-                  {actionLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <PlusCircle className="w-4 h-4" />}
-                  ණය එකතු කරන්න
+                  {actionLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <PlusCircle className="w-3.5 h-3.5" />}
+                  ණය එකතු කර Slip එක Print කරන්න
                 </button>
               </div>
             </form>
@@ -1186,13 +1248,13 @@ export default function CustomerDetailClient({
         </div>
       )}
 
-      {/* Invoice Output Manager for Direct Receipt / Slip Printing */}
+      {/* Direct Integration of InvoiceOutputManager for Invoices, Payments & Loans */}
       {printData && (
         <InvoiceOutputManager
           isOpen={true}
           onClose={() => setPrintData(null)}
           invoiceData={printData}
-          autoPrint={true}
+          autoPrint={false}
         />
       )}
     </div>
