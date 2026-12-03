@@ -4,7 +4,7 @@ import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
 import { useUserAuth } from '@/context/UserContext';
 import localDb, { ensureDbOpen } from '@/lib/localDb';
-import { db } from '@/lib/firebase';
+import { db } from '@/shared/firebase-config';
 import {
   doc,
   getDoc,
@@ -14,7 +14,8 @@ import {
   getDocs,
   addDoc,
   updateDoc,
-  serverTimestamp
+  serverTimestamp,
+  Timestamp
 } from 'firebase/firestore';
 import {
   ArrowLeft,
@@ -36,22 +37,117 @@ import {
   Loader2,
   Wallet,
   X,
-  ExternalLink
+  Send
 } from 'lucide-react';
 import InvoiceOutputManager from '@/components/InvoiceOutputManager';
 
-// Fast Numerical & Currency Helpers
-const nn = (v) => {
+/* ══════════════════════════════════════════════════════════════
+   EXACT DATE, TIME & CURRENCY HELPERS (From InvoiceList.jsx)
+══════════════════════════════════════════════════════════════ */
+const toNum = (v) => {
   const n = parseFloat(String(v ?? 0).replace(/,/g, ''));
   return isNaN(n) ? 0 : n;
 };
 
-const fmt = (v) =>
-  nn(v).toLocaleString('en-US', {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  });
+const R2 = (v) => {
+  const n = parseFloat(v);
+  return isNaN(n) ? 0 : Math.round(n * 100) / 100;
+};
 
+const fmt = (v) =>
+  R2(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+const getTsMs = (ts) => {
+  if (!ts) return 0;
+  try {
+    if (typeof ts === 'number') return ts;
+    if (ts.seconds) return ts.seconds * 1000;
+    if (ts.toDate && typeof ts.toDate === 'function') return ts.toDate().getTime();
+    if (ts._seconds) return ts._seconds * 1000;
+    const d = new Date(ts);
+    return isNaN(d.getTime()) ? 0 : d.getTime();
+  } catch {
+    return 0;
+  }
+};
+
+const fmtDate = (ts) => {
+  if (!ts) return '-';
+  try {
+    const ms = getTsMs(ts);
+    if (!ms) return typeof ts === 'string' && ts.length >= 8 ? ts : '-';
+    const d = new Date(ms);
+    return d.toLocaleDateString('si-LK', { year: 'numeric', month: 'short', day: 'numeric' });
+  } catch {
+    return '-';
+  }
+};
+
+const fmtTime = (ts) => {
+  if (!ts) return '';
+  try {
+    const ms = getTsMs(ts);
+    if (!ms) return '';
+    const d = new Date(ms);
+    return d.toLocaleTimeString('si-LK', { hour: '2-digit', minute: '2-digit' });
+  } catch {
+    return '';
+  }
+};
+
+const normalizeInvoice = (raw, id) => {
+  const net = toNum(raw.netAmount || raw.grandTotal || raw.total || 0);
+  const pay = toNum(raw.payAmount || raw.paidAmount || raw.paid || 0);
+  const gross = toNum(raw.grossTotal || raw.subTotal || raw.invoiceValue || 0);
+  const rawDate = raw.createdAt || raw.invoiceDate || raw.date || null;
+
+  return {
+    id: id || raw.id,
+    _raw: raw,
+    customerName: raw.customerName || raw.customer || '',
+    customerPhone: raw.customerPhone || raw.phone || '',
+    customerId: raw.customerId || '',
+    customerAddress: raw.customerAddress || '',
+    netAmount: net,
+    grossTotal: gross,
+    invoiceValue: gross,
+    payAmount: pay,
+    balance: raw.balance !== undefined ? toNum(raw.balance) : net - pay,
+    totalDiscount: toNum(raw.totalDiscount || raw.discount || 0),
+    billDiscount: toNum(raw.billDiscount || 0),
+    billDiscountPercent: toNum(raw.billDiscountPercent || 0),
+    exchangeAmount: toNum(raw.exchangeAmount || 0),
+    returnAmount: toNum(raw.returnAmount || 0),
+    status: raw.status || 'completed',
+    paymentMethod: raw.paymentMethod || 'cash',
+    createdAt: rawDate,
+    date: fmtDate(rawDate),
+    time: fmtTime(rawDate),
+    invoiceNo: raw.invoiceNo || raw.invoiceNumber || `#${String(id || '').slice(-6).toUpperCase()}`,
+    invoiceCode: raw.invoiceCode || raw.invoiceNo || `INV-${String(id || '').slice(-6).toUpperCase()}`,
+    rep: raw.rep || raw.salesRep || '-',
+    branch: raw.branch || raw.branchName || '-',
+    remarks: raw.remarks || raw.invoiceRemark || '',
+    previousOutstanding: toNum(raw.previousOutstanding || 0),
+    newOutstanding: toNum(raw.newOutstanding || 0),
+    items: (raw.items || []).map((it) => ({
+      name: it.name || '',
+      nameSi: it.nameSi || it.sinhalaName || '',
+      qty: toNum(it.qty || it.quantity || 1),
+      lineTotal: toNum(it.lineTotal || 0),
+      yourPrice: toNum(it.yourPrice || it.sellingPrice || 0),
+      sellingPrice: toNum(it.sellingPrice || it.unitPrice || 0),
+      discAmount: toNum(it.discAmount || it.discount || 0),
+      uom: it.uom || '',
+      warrantyCode: it.warrantyCode || '',
+      warrantyPeriod: it.warrantyPeriod || '',
+    })),
+  };
+};
+
+/* ══════════════════════════════════════════════════════════════
+   MAIN COMPONENT
+══════════════════════════════════════════════════════════════ */
 export default function CustomerDetailClient({
   id: propId,
   customerId: propCustomerId,
@@ -64,18 +160,17 @@ export default function CustomerDetailClient({
   const { user } = useUserAuth();
   const activeUid = String(user?.uid || user?.id || '').trim();
 
-  // Resolved Customer ID
   const [resolvedId, setResolvedId] = useState(
     propCustomerId || propId || initialCustomer?.id || initialCustomer?.customerId || ''
   );
 
-  // Main Customer Profile State initialized immediately from initialCustomer (0.00s Instant)
+  // Authoritative Customer Profile State (0.00s instant render matching Customers.jsx)
   const [customer, setCustomer] = useState(() => {
     if (initialCustomer) {
       return {
         ...initialCustomer,
-        currentBalance: nn(initialCustomer.currentBalance ?? initialCustomer.balance),
-        openingBalance: nn(initialCustomer.openingBalance ?? initialCustomer.openingBal)
+        currentBalance: toNum(initialCustomer.currentBalance ?? initialCustomer.balance),
+        openingBalance: toNum(initialCustomer.openingBalance ?? initialCustomer.openingBal)
       };
     }
     return null;
@@ -113,10 +208,9 @@ export default function CustomerDetailClient({
 
   const [actionLoading, setActionLoading] = useState(false);
 
-  // Direct InvoiceOutputManager Printing State
-  const [printData, setPrintData] = useState(null);
+  // ★ Direct InvoiceOutputManager State (Matching InvoiceList.jsx)
+  const [outputInvoice, setOutputInvoice] = useState(null);
 
-  // Read URL search param if standalone page
   useEffect(() => {
     if (typeof window !== 'undefined' && !resolvedId) {
       const params = new URLSearchParams(window.location.search);
@@ -125,7 +219,7 @@ export default function CustomerDetailClient({
     }
   }, [resolvedId]);
 
-  // Deep Matching Helper for Customer IDs across various POS schema formats
+  // Deep Matching Helper for Customer IDs across schema versions
   const isCustomerRecordMatch = useCallback((record, targetId, targetCust) => {
     if (!record || !targetId) return false;
     const tid = String(targetId).trim().toLowerCase();
@@ -144,7 +238,6 @@ export default function CustomerDetailClient({
 
     if (rCid === tid || rCleanId === tCleanId) return true;
 
-    // Phone match fallback
     if (targetCust?.phone && record.customerPhone) {
       const p1 = String(targetCust.phone).replace(/\D/g, '');
       const p2 = String(record.customerPhone).replace(/\D/g, '');
@@ -154,28 +247,28 @@ export default function CustomerDetailClient({
     return false;
   }, []);
 
-  // 1. Instant Local Load (Loads from Dexie IndexedDB in <20ms)
+  // 1. Instant Local Dexie Load (Loads in <15ms from PC Hard Disk)
   const loadLocalDataFast = useCallback(async () => {
     if (!resolvedId) return;
     try {
       await ensureDbOpen();
 
-      // Fetch Customer from Dexie
+      // Profile Fetch
       let cust = customer;
       if (localDb?.customers) {
         const direct = await localDb.customers.get(resolvedId);
         if (direct) cust = direct;
         else {
           const allC = await localDb.customers.toArray();
-          cust = allC.find(c => isCustomerRecordMatch(c, resolvedId, initialCustomer)) || cust;
+          cust = allC.find((c) => isCustomerRecordMatch(c, resolvedId, initialCustomer)) || cust;
         }
       }
 
       if (cust) {
         const normalized = {
           ...cust,
-          currentBalance: nn(cust.currentBalance ?? cust.balance),
-          openingBalance: nn(cust.openingBalance ?? cust.openingBal)
+          currentBalance: toNum(cust.currentBalance ?? cust.balance),
+          openingBalance: toNum(cust.openingBalance ?? cust.openingBal)
         };
         setCustomer(normalized);
         if (onUpdate) onUpdate(normalized);
@@ -185,44 +278,43 @@ export default function CustomerDetailClient({
       let localInvs = [];
       if (localDb?.invoices) {
         const allInvs = await localDb.invoices.toArray();
-        localInvs = allInvs.filter(i => isCustomerRecordMatch(i, resolvedId, cust));
+        localInvs = allInvs.filter((i) => isCustomerRecordMatch(i, resolvedId, cust));
       }
 
       // Fast Local Payments
       let localPays = [];
       if (localDb?.customer_payments) {
         const allP = await localDb.customer_payments.toArray();
-        localPays = allP.filter(p => isCustomerRecordMatch(p, resolvedId, cust));
+        localPays = allP.filter((p) => isCustomerRecordMatch(p, resolvedId, cust));
       }
 
       // Fast Local Debts
       let localDebts = [];
       if (localDb?.loans) {
         const allD = await localDb.loans.toArray();
-        localDebts = allD.filter(d => isCustomerRecordMatch(d, resolvedId, cust));
+        localDebts = allD.filter((d) => isCustomerRecordMatch(d, resolvedId, cust));
       }
 
-      // Deduplicate Invoices
+      // Normalize & Deduplicate Invoices
       const invMap = new Map();
-      localInvs.forEach(inv => {
-        const no = String(inv.invoiceNo || inv.billNo || inv.id || '').trim();
-        if (!no) return;
-        const status = String(inv.status || '').toUpperCase();
-        if (status === 'CANCELLED' || status === 'VOID' || inv.isCancelled) return;
-        invMap.set(no.toLowerCase(), inv);
+      localInvs.forEach((inv) => {
+        const normalized = normalizeInvoice(inv, inv.id);
+        if (normalized.status === 'draft' || normalized.status === 'cancelled') return;
+        const key = normalized.invoiceCode.toLowerCase();
+        invMap.set(key, normalized);
       });
 
-      // Deduplicate Payments
+      // Payments Deduplication
       const payMap = new Map();
-      localPays.forEach(p => {
+      localPays.forEach((p) => {
         const no = String(p.receiptNo || p.receiptNumber || p.id || '').trim();
         if (!no) return;
         payMap.set(no.toLowerCase(), p);
       });
 
-      // Deduplicate Debts
+      // Debts Deduplication
       const debtMap = new Map();
-      localDebts.forEach(d => {
+      localDebts.forEach((d) => {
         const no = String(d.loanNo || d.debtNo || d.id || '').trim();
         if (!no) return;
         debtMap.set(no.toLowerCase(), d);
@@ -233,80 +325,36 @@ export default function CustomerDetailClient({
       setDebts(Array.from(debtMap.values()));
       setLocalLoaded(true);
     } catch (e) {
-      console.warn('Fast local load notice:', e);
+      console.warn('Fast local load warning:', e);
       setLocalLoaded(true);
     }
   }, [resolvedId, customer, initialCustomer, isCustomerRecordMatch, onUpdate]);
 
-  // 2. Non-blocking Background Cloud Sync (Runs in background quietly)
+  // 2. Non-blocking Background Firebase Sync (Quiet Cloud Sync)
   const syncCloudInBackground = useCallback(async () => {
     if (!resolvedId || !db || !activeUid || !navigator.onLine) return;
     try {
-      // Cloud Invoices Query
       const invQuery = query(collection(db, 'invoices'), where('uid', '==', activeUid));
       const invSnap = await getDocs(invQuery);
       const cloudInvs = [];
-      invSnap.forEach(d => {
+      invSnap.forEach((d) => {
         const data = { id: d.id, ...d.data() };
         if (isCustomerRecordMatch(data, resolvedId, customer)) {
-          cloudInvs.push(data);
+          cloudInvs.push(normalizeInvoice(data, d.id));
         }
       });
 
-      // Cloud Payments Query
-      const payQuery = query(collection(db, 'customer_payments'), where('uid', '==', activeUid));
-      const paySnap = await getDocs(payQuery);
-      const cloudPays = [];
-      paySnap.forEach(d => {
-        const data = { id: d.id, ...d.data() };
-        if (isCustomerRecordMatch(data, resolvedId, customer)) {
-          cloudPays.push(data);
-        }
-      });
-
-      // Cloud Debts Query
-      const debtQuery = query(collection(db, 'loans'), where('uid', '==', activeUid));
-      const debtSnap = await getDocs(debtQuery);
-      const cloudDebts = [];
-      debtSnap.forEach(d => {
-        const data = { id: d.id, ...d.data() };
-        if (isCustomerRecordMatch(data, resolvedId, customer)) {
-          cloudDebts.push(data);
-        }
-      });
-
-      // Merge & Update Invoices
-      setInvoices(prev => {
-        const map = new Map(prev.map(i => [String(i.invoiceNo || i.billNo || i.id).toLowerCase(), i]));
-        cloudInvs.forEach(i => {
-          const no = String(i.invoiceNo || i.billNo || i.id || '').trim();
-          if (no) map.set(no.toLowerCase(), i);
+      setInvoices((prev) => {
+        const map = new Map(prev.map((i) => [i.invoiceCode.toLowerCase(), i]));
+        cloudInvs.forEach((i) => {
+          if (i.status !== 'draft' && i.status !== 'cancelled') {
+            map.set(i.invoiceCode.toLowerCase(), i);
+          }
         });
         return Array.from(map.values());
       });
-
-      // Merge & Update Payments
-      setPayments(prev => {
-        const map = new Map(prev.map(p => [String(p.receiptNo || p.id).toLowerCase(), p]));
-        cloudPays.forEach(p => {
-          const no = String(p.receiptNo || p.id || '').trim();
-          if (no) map.set(no.toLowerCase(), p);
-        });
-        return Array.from(map.values());
-      });
-
-      // Merge & Update Debts
-      setDebts(prev => {
-        const map = new Map(prev.map(d => [String(d.loanNo || d.debtNo || d.id).toLowerCase(), d]));
-        cloudDebts.forEach(d => {
-          const no = String(d.loanNo || d.debtNo || d.id || '').trim();
-          if (no) map.set(no.toLowerCase(), d);
-        });
-        return Array.from(map.values());
-      });
-
     } catch (e) {
-      console.warn('Background sync deferred to offline queue:', e);
+      console.warn('Cloud sync offline:', e);
     }
   }, [resolvedId, activeUid, customer, isCustomerRecordMatch]);
 
@@ -318,36 +366,34 @@ export default function CustomerDetailClient({
 
   // Financial Summary Calculation
   const summary = useMemo(() => {
-    const officialBalance = nn(customer?.currentBalance ?? customer?.balance ?? 0);
-    const openingBalance = nn(customer?.openingBalance ?? customer?.openingBal ?? 0);
+    const officialBalance = toNum(customer?.currentBalance ?? customer?.balance ?? 0);
+    const openingBalance = toNum(customer?.openingBalance ?? customer?.openingBal ?? 0);
 
     let totalInvoicedAmount = 0;
     let totalCounterPaidOnInvoices = 0;
     let netInvoiceDebtAdded = 0;
 
-    invoices.forEach(inv => {
-      const netAmount = nn(inv.netAmount ?? inv.grandTotal ?? inv.finalTotal ?? inv.totalAmount ?? inv.total ?? 0);
-      const paidAmount = nn(inv.paidAmount ?? inv.cashPaid ?? inv.receivedAmount ?? inv.paid ?? 0);
-      const explicitCredit = nn(inv.creditAmount ?? inv.dueAmount ?? inv.balance);
-      
-      const effectivePaid = Math.min(netAmount, Math.max(0, paidAmount));
-      const debtOnBill = explicitCredit > 0 ? explicitCredit : Math.max(0, netAmount - effectivePaid);
+    invoices.forEach((inv) => {
+      const netAmount = toNum(inv.netAmount);
+      const paidAmount = toNum(inv.payAmount);
+      const explicitBalance = toNum(inv.balance);
+      const debtOnBill = explicitBalance > 0 ? explicitBalance : Math.max(0, netAmount - paidAmount);
 
       totalInvoicedAmount += netAmount;
-      totalCounterPaidOnInvoices += effectivePaid;
+      totalCounterPaidOnInvoices += paidAmount;
       netInvoiceDebtAdded += debtOnBill;
     });
 
     let totalManualDebtsAdded = 0;
-    debts.forEach(d => {
-      totalManualDebtsAdded += nn(d.amount ?? d.debtAmount ?? d.loanAmount ?? 0);
+    debts.forEach((d) => {
+      totalManualDebtsAdded += toNum(d.amount ?? d.debtAmount ?? d.loanAmount ?? 0);
     });
 
     let totalPaymentsReceived = 0;
     let totalDiscountsGiven = 0;
-    payments.forEach(p => {
-      totalPaymentsReceived += nn(p.amount ?? p.paidAmount ?? p.receivedAmount ?? 0);
-      totalDiscountsGiven += nn(p.discount ?? p.discountAmount ?? 0);
+    payments.forEach((p) => {
+      totalPaymentsReceived += toNum(p.amount ?? p.paidAmount ?? p.receivedAmount ?? 0);
+      totalDiscountsGiven += toNum(p.discount ?? p.discountAmount ?? 0);
     });
 
     const calculatedSum =
@@ -376,57 +422,66 @@ export default function CustomerDetailClient({
     const rows = [];
 
     // Invoices
-    invoices.forEach(inv => {
-      const netAmount = nn(inv.netAmount ?? inv.grandTotal ?? inv.finalTotal ?? inv.totalAmount ?? inv.total ?? 0);
-      const paidAmount = nn(inv.paidAmount ?? inv.cashPaid ?? inv.receivedAmount ?? inv.paid ?? 0);
-      const explicitCredit = nn(inv.creditAmount ?? inv.dueAmount ?? inv.balance);
-      const effectivePaid = Math.min(netAmount, Math.max(0, paidAmount));
-      const debtEffect = explicitCredit > 0 ? explicitCredit : Math.max(0, netAmount - effectivePaid);
+    invoices.forEach((inv) => {
+      const netAmount = toNum(inv.netAmount);
+      const paidAmount = toNum(inv.payAmount);
+      const debtEffect = toNum(inv.balance > 0 ? inv.balance : netAmount - paidAmount);
+      const timeMs = getTsMs(inv.createdAt);
 
       rows.push({
-        id: inv.id || inv.invoiceNo,
+        id: inv.id || inv.invoiceCode,
         type: 'INVOICE',
-        title: `විකුණුම් බිල්පත #${inv.invoiceNo || inv.billNo || 'INV'}`,
-        refNumber: inv.invoiceNo || inv.billNo || '-',
-        date: new Date(inv.createdAt || inv.invoiceDate || inv.date || Date.now()),
+        title: `විකුණුම් බිල්පත #${inv.invoiceCode}`,
+        refNumber: inv.invoiceCode,
+        timeMs,
+        dateFormatted: inv.date,
+        timeFormatted: inv.time,
         debit: netAmount,
-        credit: effectivePaid,
+        credit: paidAmount,
         netEffect: debtEffect,
-        details: inv.items ? `${inv.items.length} අයිතම (ණයට එක්වූ: රු.${fmt(debtEffect)})` : (inv.note || 'POS බිල්පත'),
+        details: inv.items ? `${inv.items.length} අයිතම (ණයට එක්වූ: Rs.${fmt(debtEffect)})` : (inv.remarks || 'POS විකුණුම'),
         raw: inv
       });
     });
 
     // Payments
-    payments.forEach(p => {
-      const amount = nn(p.amount ?? p.paidAmount ?? p.receivedAmount ?? 0);
-      const discount = nn(p.discount ?? p.discountAmount ?? 0);
+    payments.forEach((p) => {
+      const amount = toNum(p.amount ?? p.paidAmount ?? p.receivedAmount ?? 0);
+      const discount = toNum(p.discount ?? p.discountAmount ?? 0);
       const totalCredit = amount + discount;
+      const rawDate = p.createdAt || p.paymentDate || p.date;
+      const timeMs = getTsMs(rawDate);
 
       rows.push({
         id: p.id || p.receiptNo,
         type: 'PAYMENT',
         title: `මුදල් පියවීම #${p.receiptNo || 'REC'}`,
         refNumber: p.receiptNo || '-',
-        date: new Date(p.createdAt || p.paymentDate || p.date || Date.now()),
+        timeMs,
+        dateFormatted: fmtDate(rawDate),
+        timeFormatted: fmtTime(rawDate),
         debit: 0,
         credit: totalCredit,
         netEffect: -totalCredit,
-        details: `ගෙවීම: රු.${fmt(amount)}${discount > 0 ? ` + වට්ටම්: රු.${fmt(discount)}` : ''} [${p.paymentMethod || 'CASH'}]`,
+        details: `ගෙවීම: Rs.${fmt(amount)}${discount > 0 ? ` + වට්ටම්: Rs.${fmt(discount)}` : ''} [${p.paymentMethod || 'CASH'}]`,
         raw: p
       });
     });
 
     // Debts
-    debts.forEach(d => {
-      const amount = nn(d.amount ?? d.debtAmount ?? d.loanAmount ?? 0);
+    debts.forEach((d) => {
+      const amount = toNum(d.amount ?? d.debtAmount ?? d.loanAmount ?? 0);
+      const rawDate = d.createdAt || d.debtDate || d.date;
+      const timeMs = getTsMs(rawDate);
 
       rows.push({
         id: d.id || d.loanNo,
         type: 'DEBT',
         title: `අමතර ණය එකතු කිරීම #${d.loanNo || d.debtNo || 'DEBT'}`,
         refNumber: d.loanNo || d.debtNo || '-',
-        date: new Date(d.createdAt || d.debtDate || d.date || Date.now()),
+        timeMs,
+        dateFormatted: fmtDate(rawDate),
+        timeFormatted: fmtTime(rawDate),
         debit: amount,
         credit: 0,
         netEffect: amount,
@@ -435,17 +490,17 @@ export default function CustomerDetailClient({
       });
     });
 
-    // Sort chronologically ascending for running balance
-    rows.sort((a, b) => a.date.getTime() - b.date.getTime());
+    // Sort chronologically ascending for running balance calculation
+    rows.sort((a, b) => a.timeMs - b.timeMs);
 
     let running = summary.openingBalance;
-    const computed = rows.map(r => {
+    const computed = rows.map((r) => {
       running += r.netEffect;
       return { ...r, runningBalance: running };
     });
 
     return computed
-      .filter(r => {
+      .filter((r) => {
         if (filterType !== 'ALL' && r.type !== filterType) return false;
         if (searchTerm) {
           const t = searchTerm.toLowerCase();
@@ -456,65 +511,106 @@ export default function CustomerDetailClient({
       .reverse(); // Latest first
   }, [invoices, payments, debts, summary.openingBalance, filterType, searchTerm]);
 
-  // Handle Direct Print for Invoices, Payments, and Debt Slips
-  const handlePrintRow = (row, e) => {
+  // ★ Open InvoiceOutputManager for Invoices, Payments, or Debts
+  const handleOpenOutput = (row, e) => {
     if (e) e.stopPropagation();
 
     if (row.type === 'INVOICE') {
       const inv = row.raw || {};
-      setPrintData({
+      const outputInv = {
         ...inv,
-        type: 'INVOICE',
-        invoiceNo: inv.invoiceNo || inv.billNo || row.refNumber,
+        customerAddress: inv.customerAddress || customer?.address || '',
         customerName: inv.customerName || customer?.name || 'පාරිභෝගිකයා',
         customerPhone: inv.customerPhone || customer?.phone || '',
-        customerAddress: inv.customerAddress || customer?.address || '',
-        items: inv.items || [
-          {
-            name: inv.note || 'විකුණුම් බිල්පත',
-            quantity: 1,
-            unitPrice: row.debit,
-            totalPrice: row.debit
-          }
-        ],
-        subTotal: nn(inv.subTotal ?? inv.subtotal ?? row.debit),
-        discount: nn(inv.discount ?? inv.discountAmount ?? 0),
-        grandTotal: nn(inv.grandTotal ?? inv.netAmount ?? inv.totalAmount ?? row.debit),
-        netAmount: nn(inv.netAmount ?? inv.grandTotal ?? row.debit),
-        paidAmount: nn(inv.paidAmount ?? inv.cashPaid ?? row.credit),
-        balance: nn(inv.balance ?? inv.dueAmount ?? inv.creditAmount ?? (row.debit - row.credit)),
-        date: inv.createdAt || inv.invoiceDate || row.date,
-        cashier: inv.cashier || inv.cashierName || 'POS Counter',
-        paymentMethod: inv.paymentMethod || 'CREDIT'
-      });
+        grossTotal: toNum(inv.grossTotal || inv.invoiceValue || row.debit),
+        totalDiscount: toNum(inv.totalDiscount || 0),
+        billDiscount: toNum(inv.billDiscount || 0),
+        billDiscountPercent: toNum(inv.billDiscountPercent || 0),
+        exchangeAmount: toNum(inv.exchangeAmount || 0),
+        netAmount: toNum(inv.netAmount || row.debit),
+        payAmount: toNum(inv.payAmount || row.credit),
+        balance: toNum(inv.balance || (row.debit - row.credit)),
+        paymentMethod: inv.paymentMethod || 'cash',
+        remarks: inv.remarks || '',
+        previousOutstanding: toNum(inv.previousOutstanding || (row.runningBalance - row.netEffect)),
+        newOutstanding: toNum(inv.newOutstanding || row.runningBalance),
+        createdAt: inv.createdAt,
+        date: row.dateFormatted,
+        time: row.timeFormatted,
+        items: (inv.items || []).map((it) => ({
+          name: it.name || '',
+          nameSi: it.nameSi || it.sinhalaName || '',
+          qty: toNum(it.qty || it.quantity || 1),
+          sellingPrice: toNum(it.sellingPrice || it.unitPrice || 0),
+          yourPrice: toNum(it.yourPrice || it.unitPrice || 0),
+          lineTotal: toNum(it.lineTotal || (toNum(it.yourPrice || it.unitPrice || 0) * toNum(it.qty || 1))),
+          uom: it.uom || '',
+          warrantyCode: it.warrantyCode || '',
+          warrantyPeriod: it.warrantyPeriod || '',
+        })),
+      };
+      setOutputInvoice(outputInv);
     } else if (row.type === 'PAYMENT') {
       const p = row.raw || {};
-      setPrintData({
+      const amount = toNum(p.amount ?? p.paidAmount);
+      const discount = toNum(p.discount);
+
+      setOutputInvoice({
         type: 'PAYMENT_RECEIPT',
-        receiptNo: p.receiptNo || row.refNumber,
+        invoiceCode: p.receiptNo || row.refNumber,
+        invoiceNo: p.receiptNo || row.refNumber,
         customerName: customer?.name || 'පාරිභෝගිකයා',
         customerPhone: customer?.phone || '',
-        paidAmount: nn(p.amount ?? p.paidAmount),
-        discount: nn(p.discount),
-        totalCredit: nn(p.totalCredit ?? (nn(p.amount) + nn(p.discount))),
-        paymentMethod: p.paymentMethod || 'CASH',
-        previousBalance: row.runningBalance - row.netEffect,
-        newBalance: row.runningBalance,
-        date: p.createdAt || row.date,
-        note: p.note || 'ණය පියවීම් රිසිට්පත'
+        customerAddress: customer?.address || '',
+        netAmount: amount,
+        payAmount: amount,
+        discount,
+        balance: row.runningBalance,
+        paymentMethod: p.paymentMethod || 'cash',
+        previousOutstanding: row.runningBalance - row.netEffect,
+        newOutstanding: row.runningBalance,
+        date: row.dateFormatted,
+        time: row.timeFormatted,
+        remarks: p.note || 'ණය පියවීම් රිසිට්පත',
+        items: [
+          {
+            name: `ණය මුදල් පියවීම (${p.paymentMethod || 'CASH'})`,
+            qty: 1,
+            sellingPrice: amount,
+            lineTotal: amount,
+            yourPrice: amount
+          }
+        ]
       });
     } else if (row.type === 'DEBT') {
       const d = row.raw || {};
-      setPrintData({
+      const amount = toNum(d.amount ?? row.debit);
+
+      setOutputInvoice({
         type: 'LOAN_SLIP',
-        receiptNo: d.loanNo || d.debtNo || row.refNumber,
+        invoiceCode: d.loanNo || row.refNumber,
+        invoiceNo: d.loanNo || row.refNumber,
         customerName: customer?.name || 'පාරිභෝගිකයා',
         customerPhone: customer?.phone || '',
-        amount: nn(d.amount ?? row.debit),
-        previousBalance: row.runningBalance - row.netEffect,
-        newBalance: row.runningBalance,
-        date: d.createdAt || row.date,
-        reason: d.reason || d.note || 'අමතර ණය සටහන'
+        customerAddress: customer?.address || '',
+        netAmount: amount,
+        payAmount: 0,
+        balance: row.runningBalance,
+        paymentMethod: 'CREDIT',
+        previousOutstanding: row.runningBalance - row.netEffect,
+        newOutstanding: row.runningBalance,
+        date: row.dateFormatted,
+        time: row.timeFormatted,
+        remarks: d.reason || 'අමතර ණය එකතු කිරීම',
+        items: [
+          {
+            name: `අමතර ණය: ${d.reason || 'අත්තිකාරම්'}`,
+            qty: 1,
+            sellingPrice: amount,
+            lineTotal: amount,
+            yourPrice: amount
+          }
+        ]
       });
     }
   };
@@ -566,8 +662,8 @@ export default function CustomerDetailClient({
   // Submit Payment Received
   const handlePaymentSubmit = async (e) => {
     e.preventDefault();
-    const amount = nn(paymentForm.amount);
-    const discount = nn(paymentForm.discount);
+    const amount = toNum(paymentForm.amount);
+    const discount = toNum(paymentForm.discount);
 
     if (amount <= 0) {
       alert('කරුණාකර වලංගු ගෙවීම් මුදලක් ඇතුළත් කරන්න.');
@@ -636,20 +732,33 @@ export default function CustomerDetailClient({
       setPaymentModalOpen(false);
       setPaymentForm({ amount: '', discount: '', paymentMethod: 'CASH', note: '', receiptNo: '' });
 
-      // Automatically Open InvoiceOutputManager for Payment Slip
-      setPrintData({
+      // Automatically Open InvoiceOutputManager for Payment Receipt
+      setOutputInvoice({
         type: 'PAYMENT_RECEIPT',
-        receiptNo,
+        invoiceCode: receiptNo,
+        invoiceNo: receiptNo,
         customerName: customer?.name || 'පාරිභෝගිකයා',
         customerPhone: customer?.phone || '',
-        paidAmount: amount,
+        customerAddress: customer?.address || '',
+        netAmount: amount,
+        payAmount: amount,
         discount,
-        totalCredit: totalReduction,
+        balance: newCustomerBalance,
         paymentMethod: paymentForm.paymentMethod,
-        previousBalance: summary.officialBalance,
-        newBalance: newCustomerBalance,
-        date: timestamp,
-        note: paymentForm.note
+        previousOutstanding: summary.officialBalance,
+        newOutstanding: newCustomerBalance,
+        date: fmtDate(timestamp),
+        time: fmtTime(timestamp),
+        remarks: paymentForm.note || 'ණය පියවීම් රිසිට්පත',
+        items: [
+          {
+            name: `ණය පියවීම (${paymentForm.paymentMethod})`,
+            qty: 1,
+            sellingPrice: amount,
+            lineTotal: amount,
+            yourPrice: amount
+          }
+        ]
       });
 
       await loadLocalDataFast();
@@ -663,7 +772,7 @@ export default function CustomerDetailClient({
   // Submit Manual Debt Addition
   const handleDebtSubmit = async (e) => {
     e.preventDefault();
-    const amount = nn(debtForm.amount);
+    const amount = toNum(debtForm.amount);
 
     if (amount <= 0) {
       alert('කරුණාකර වලංගු ණය මුදලක් ඇතුළත් කරන්න.');
@@ -729,16 +838,31 @@ export default function CustomerDetailClient({
       setDebtForm({ amount: '', reason: '', referenceNo: '' });
 
       // Automatically Open InvoiceOutputManager for Debt Slip
-      setPrintData({
+      setOutputInvoice({
         type: 'LOAN_SLIP',
-        receiptNo: loanNo,
+        invoiceCode: loanNo,
+        invoiceNo: loanNo,
         customerName: customer?.name || 'පාරිභෝගිකයා',
         customerPhone: customer?.phone || '',
-        amount,
-        previousBalance: summary.officialBalance,
-        newBalance: newCustomerBalance,
-        date: timestamp,
-        reason: debtForm.reason
+        customerAddress: customer?.address || '',
+        netAmount: amount,
+        payAmount: 0,
+        balance: newCustomerBalance,
+        paymentMethod: 'CREDIT',
+        previousOutstanding: summary.officialBalance,
+        newOutstanding: newCustomerBalance,
+        date: fmtDate(timestamp),
+        time: fmtTime(timestamp),
+        remarks: debtForm.reason || 'අමතර ණය',
+        items: [
+          {
+            name: `අමතර ණය: ${debtForm.reason || 'අත්තිකාරම්'}`,
+            qty: 1,
+            sellingPrice: amount,
+            lineTotal: amount,
+            yourPrice: amount
+          }
+        ]
       });
 
       await loadLocalDataFast();
@@ -842,7 +966,6 @@ export default function CustomerDetailClient({
 
       {/* KPI Financial Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-        {/* Card 1: Official Accurate Balance */}
         <div className="bg-gradient-to-br from-rose-50 to-red-100 p-4 rounded-2xl border-2 border-red-200 shadow-sm">
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-black tracking-wider uppercase text-rose-800">
@@ -864,7 +987,6 @@ export default function CustomerDetailClient({
           </div>
         </div>
 
-        {/* Card 2: Invoices */}
         <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-bold tracking-wider uppercase text-slate-500">
@@ -880,7 +1002,6 @@ export default function CustomerDetailClient({
           </div>
         </div>
 
-        {/* Card 3: Payments */}
         <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-bold tracking-wider uppercase text-slate-500">
@@ -896,7 +1017,6 @@ export default function CustomerDetailClient({
           </div>
         </div>
 
-        {/* Card 4: Manual Debts / Opening */}
         <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-bold tracking-wider uppercase text-slate-500">
@@ -946,14 +1066,14 @@ export default function CustomerDetailClient({
                 type="text"
                 placeholder="බිල්පත් / රිසිට්පත් සොයන්න..."
                 value={searchTerm}
-                onChange={e => setSearchTerm(e.target.value)}
+                onChange={(e) => setSearchTerm(e.target.value)}
                 className="pl-8 pr-3 py-1.5 text-xs bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500 w-52 font-medium"
               />
             </div>
 
             <select
               value={filterType}
-              onChange={e => setFilterType(e.target.value)}
+              onChange={(e) => setFilterType(e.target.value)}
               className="py-1.5 px-2.5 text-xs bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500 text-slate-700 font-bold"
             >
               <option value="ALL">සියලු ගනුදෙනු (All)</option>
@@ -979,7 +1099,7 @@ export default function CustomerDetailClient({
                 <th className="py-2.5 px-3 text-right">හර (ණය+)</th>
                 <th className="py-2.5 px-3 text-right">බැර (ගෙවීම්-)</th>
                 <th className="py-2.5 px-3 text-right">ශේෂය (Balance)</th>
-                <th className="py-2.5 px-3 text-center">ක්‍රියා (Print)</th>
+                <th className="py-2.5 px-3 text-center">ක්‍රියා (Print / Send)</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
@@ -1008,15 +1128,18 @@ export default function CustomerDetailClient({
                 ledgerEntries.map((row, idx) => (
                   <tr
                     key={`${row.id}_${idx}`}
-                    onClick={(e) => handlePrintRow(row, e)}
+                    onClick={(e) => handleOpenOutput(row, e)}
                     className="hover:bg-blue-50/60 cursor-pointer transition-colors group"
                   >
-                    <td className="py-2.5 px-3 text-slate-600 whitespace-nowrap font-medium">
-                      {row.date.toLocaleDateString('si-LK')}{' '}
-                      <span className="text-slate-400 font-mono text-[10px]">
-                        {row.date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                      </span>
+                    {/* ✅ Exactly Formatted Date and Time matching InvoiceList.jsx */}
+                    <td className="py-2.5 px-3 whitespace-nowrap">
+                      <div className="font-bold text-slate-800">{row.dateFormatted}</div>
+                      <div className="text-[11px] text-slate-400 font-mono flex items-center gap-1 mt-0.5">
+                        <Clock className="w-3 h-3 text-slate-400" />
+                        {row.timeFormatted || '--:--'}
+                      </div>
                     </td>
+
                     <td className="py-2.5 px-3">
                       <div className="font-bold text-slate-800 flex items-center gap-1.5">
                         {row.type === 'INVOICE' && <Receipt className="w-3.5 h-3.5 text-blue-600 flex-shrink-0" />}
@@ -1026,22 +1149,27 @@ export default function CustomerDetailClient({
                       </div>
                       <div className="text-[11px] text-slate-500 mt-0.5">{row.details}</div>
                     </td>
+
                     <td className="py-2.5 px-3 font-mono font-bold text-slate-600">{row.refNumber}</td>
+
                     <td className="py-2.5 px-3 text-right font-bold text-rose-700">
                       {row.debit > 0 ? `Rs. ${fmt(row.debit)}` : '-'}
                     </td>
+
                     <td className="py-2.5 px-3 text-right font-bold text-emerald-700">
                       {row.credit > 0 ? `Rs. ${fmt(row.credit)}` : '-'}
                     </td>
+
                     <td className="py-2.5 px-3 text-right font-black text-slate-900">
                       Rs. {fmt(row.runningBalance)}
                     </td>
+
                     <td className="py-2.5 px-3 text-center">
                       <button
                         type="button"
-                        onClick={(e) => handlePrintRow(row, e)}
-                        className="p-1.5 px-2.5 bg-blue-50 group-hover:bg-blue-600 text-blue-600 group-hover:text-white rounded-lg border border-blue-200 transition-all font-bold text-[11px] flex items-center gap-1 mx-auto shadow-sm"
-                        title="බිල්පත හෝ රිසිට්පත මුද්‍රණය කරන්න"
+                        onClick={(e) => handleOpenOutput(row, e)}
+                        className="p-1.5 px-3 bg-blue-50 group-hover:bg-blue-600 text-blue-600 group-hover:text-white rounded-lg border border-blue-200 transition-all font-bold text-[11px] flex items-center gap-1.5 mx-auto shadow-sm"
+                        title="බිල්පත හෝ රිසිට්පත මුද්‍රණය කර යවන්න"
                       >
                         <Printer className="w-3 h-3" />
                         <span>Print</span>
@@ -1090,7 +1218,7 @@ export default function CustomerDetailClient({
                   required
                   placeholder="0.00"
                   value={paymentForm.amount}
-                  onChange={e => setPaymentForm(p => ({ ...p, amount: e.target.value }))}
+                  onChange={(e) => setPaymentForm((p) => ({ ...p, amount: e.target.value }))}
                   className="w-full px-3 py-2 text-base font-black bg-white border border-slate-300 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:outline-none"
                   autoFocus
                 />
@@ -1105,7 +1233,7 @@ export default function CustomerDetailClient({
                   step="0.01"
                   placeholder="0.00"
                   value={paymentForm.discount}
-                  onChange={e => setPaymentForm(p => ({ ...p, discount: e.target.value }))}
+                  onChange={(e) => setPaymentForm((p) => ({ ...p, discount: e.target.value }))}
                   className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:outline-none font-bold"
                 />
               </div>
@@ -1115,7 +1243,7 @@ export default function CustomerDetailClient({
                   <label className="block font-bold text-slate-700 mb-1">ගෙවීම් ක්‍රමය</label>
                   <select
                     value={paymentForm.paymentMethod}
-                    onChange={e => setPaymentForm(p => ({ ...p, paymentMethod: e.target.value }))}
+                    onChange={(e) => setPaymentForm((p) => ({ ...p, paymentMethod: e.target.value }))}
                     className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:outline-none font-bold"
                   >
                     <option value="CASH">මුදල් (CASH)</option>
@@ -1131,7 +1259,7 @@ export default function CustomerDetailClient({
                     type="text"
                     placeholder="Auto Generated"
                     value={paymentForm.receiptNo}
-                    onChange={e => setPaymentForm(p => ({ ...p, receiptNo: e.target.value }))}
+                    onChange={(e) => setPaymentForm((p) => ({ ...p, receiptNo: e.target.value }))}
                     className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:outline-none font-mono"
                   />
                 </div>
@@ -1143,7 +1271,7 @@ export default function CustomerDetailClient({
                   type="text"
                   placeholder="විකල්ප සටහනක්..."
                   value={paymentForm.note}
-                  onChange={e => setPaymentForm(p => ({ ...p, note: e.target.value }))}
+                  onChange={(e) => setPaymentForm((p) => ({ ...p, note: e.target.value }))}
                   className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:outline-none"
                 />
               </div>
@@ -1162,7 +1290,7 @@ export default function CustomerDetailClient({
                   className="flex items-center gap-1.5 px-4 py-1.5 font-black text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl shadow transition-all disabled:opacity-50"
                 >
                   {actionLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
-                  ගෙවීම සටහන් කර රිසිට්පත Print කරන්න
+                  ගෙවීම සටහන් කර Print කරන්න
                 </button>
               </div>
             </form>
@@ -1198,7 +1326,7 @@ export default function CustomerDetailClient({
                   required
                   placeholder="0.00"
                   value={debtForm.amount}
-                  onChange={e => setDebtForm(d => ({ ...d, amount: e.target.value }))}
+                  onChange={(e) => setDebtForm((d) => ({ ...d, amount: e.target.value }))}
                   className="w-full px-3 py-2 text-base font-black bg-white border border-slate-300 rounded-xl focus:ring-2 focus:ring-amber-500 focus:outline-none"
                   autoFocus
                 />
@@ -1210,7 +1338,7 @@ export default function CustomerDetailClient({
                   type="text"
                   placeholder="උදා: පැරණි ණය / අත්තිකාරම් මුදලක් ලබාගැනීම"
                   value={debtForm.reason}
-                  onChange={e => setDebtForm(d => ({ ...d, reason: e.target.value }))}
+                  onChange={(e) => setDebtForm((d) => ({ ...d, reason: e.target.value }))}
                   className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-xl focus:ring-2 focus:ring-amber-500 focus:outline-none"
                 />
               </div>
@@ -1221,7 +1349,7 @@ export default function CustomerDetailClient({
                   type="text"
                   placeholder="Auto Generated"
                   value={debtForm.referenceNo}
-                  onChange={e => setDebtForm(d => ({ ...d, referenceNo: e.target.value }))}
+                  onChange={(e) => setDebtForm((d) => ({ ...d, referenceNo: e.target.value }))}
                   className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-xl focus:ring-2 focus:ring-amber-500 focus:outline-none font-mono"
                 />
               </div>
@@ -1248,13 +1376,14 @@ export default function CustomerDetailClient({
         </div>
       )}
 
-      {/* Direct Integration of InvoiceOutputManager for Invoices, Payments & Loans */}
-      {printData && (
+      {/* ★ EXACT INVOICE OUTPUT MANAGER INTEGRATION (As in InvoiceList.jsx) */}
+      {outputInvoice && (
         <InvoiceOutputManager
-          isOpen={true}
-          onClose={() => setPrintData(null)}
-          invoiceData={printData}
-          autoPrint={false}
+          invoice={outputInvoice}
+          invoiceData={outputInvoice}
+          isOpen={Boolean(outputInvoice)}
+          initialMode="whatsapp"
+          onClose={() => setOutputInvoice(null)}
         />
       )}
     </div>
