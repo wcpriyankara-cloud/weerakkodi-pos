@@ -1,9 +1,9 @@
 'use client';
 
 // app/(dashboard)/customers/[id]/CustomerDetailClient.jsx
-// 🛡️ Strict Active UID Protection · Dual-Save: Dexie IndexedDB + Cloud Firestore
-// ⚡ Multi-Table Ledger Sync: Invoices + Loans/Debts + Customer Payments
-// 🖨️ Direct Integration with components/InvoiceOutputManager.jsx for Receipts & Statements
+// 🛡️ Strict Active UID Protection · Multi-Table Resilient Aggregator
+// ⚡ Auto-Detects Debts & Payments across Dexie Tables, Firestore Root & Sub-collections, & Embedded Arrays
+// 🖨️ Direct Integration with components/InvoiceOutputManager.jsx
 
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { db, auth } from '@/lib/firebase';
@@ -88,27 +88,34 @@ const fmtTime = (ts) => {
 
 const normalizePhone = (p) => String(p || '').replace(/\D/g, '').slice(-9);
 
-// Check if a record belongs to this customer
-const isMatchForCustomer = (rec, targetId, targetPhone, targetName) => {
+// Ultra-Resilient Matcher (Matches ID, Phone variants, or Name)
+const isRecordForCustomer = (rec, idSet, phoneList, nameStr) => {
   if (!rec) return false;
-  const recCusId = String(rec.customerId || rec.customer_id || rec.cusId || rec.id || '').trim();
-  if (targetId && recCusId && (recCusId === String(targetId).trim())) return true;
 
-  if (targetPhone) {
-    const p1 = normalizePhone(rec.customerPhone || rec.phone || rec.mobile || '');
-    const p2 = normalizePhone(targetPhone);
-    if (p1 && p2 && p1 === p2) return true;
+  // 1. Check ID
+  const recCusId = String(
+    rec.customerId || rec.customer_id || rec.cusId || rec.cus_id || rec.partyId || rec.clientId || rec.customerRef || ''
+  ).trim();
+  if (recCusId && idSet.has(recCusId)) return true;
+
+  // 2. Check Phone
+  const recPhone = normalizePhone(rec.customerPhone || rec.phone || rec.mobile || rec.partyPhone || rec.telephone || '');
+  if (recPhone && phoneList.some((p) => p && (recPhone.endsWith(p) || p.endsWith(recPhone)))) {
+    return true;
   }
 
-  if (targetName) {
-    const n1 = String(rec.customerName || rec.customer || rec.name || '').trim().toLowerCase();
-    const n2 = String(targetName).trim().toLowerCase();
-    if (n1 && n2 && n1 === n2) return true;
+  // 3. Check Name
+  if (nameStr) {
+    const recName = String(rec.customerName || rec.customer || rec.name || rec.partyName || '').trim().toLowerCase();
+    if (recName && (recName === nameStr || recName.includes(nameStr) || nameStr.includes(recName))) {
+      return true;
+    }
   }
+
   return false;
 };
 
-// Safe reader for optional Dexie tables
+// Safe reader for any Dexie table
 const getSafeTableArray = async (tableName) => {
   try {
     if (localDb && localDb[tableName] && typeof localDb[tableName].toArray === 'function') {
@@ -121,13 +128,13 @@ const getSafeTableArray = async (tableName) => {
 };
 
 /* ════════════════════════════════════════
-   RECORD NORMALIZERS
+   NORMALIZATION HELPERS
 ════════════════════════════════════════ */
 const normalizeInvoice = (raw, id) => {
   const net = toNum(raw.netAmount || raw.grandTotal || raw.total || 0);
   const pay = toNum(raw.payAmount || raw.paidAmount || raw.paid || 0);
   const gross = toNum(raw.grossTotal || raw.subTotal || raw.invoiceValue || 0);
-  const rawDate = raw.createdAt || raw.invoiceDate || raw.date || null;
+  const rawDate = raw.createdAt || raw.invoiceDate || raw.date || raw.timestamp || null;
   return {
     id: id || raw.id,
     _raw: raw,
@@ -163,8 +170,8 @@ const normalizeInvoice = (raw, id) => {
 };
 
 const normalizeLoan = (raw, id) => {
-  const amt = toNum(raw.amount || raw.loanAmount || raw.debtAmount || raw.totalAmount || raw.value || 0);
-  const rawDate = raw.createdAt || raw.date || raw.loanDate || raw.timestamp || null;
+  const amt = toNum(raw.amount || raw.loanAmount || raw.debtAmount || raw.totalAmount || raw.debit || raw.value || 0);
+  const rawDate = raw.createdAt || raw.date || raw.loanDate || raw.transDate || raw.timestamp || raw.updatedAt || null;
   return {
     id: id || raw.id || `loan_${Date.now()}_${Math.random()}`,
     _raw: raw,
@@ -174,8 +181,8 @@ const normalizeLoan = (raw, id) => {
     time: fmtTime(rawDate),
     createdAt: rawDate,
     tsMs: getTsMs(rawDate),
-    notes: raw.notes || raw.reason || raw.description || raw.note || 'ණය එකතු කිරීම',
-    refNo: raw.refNo || raw.reference || raw.loanNo || raw.receiptNo || `#LN-${String(id || '').slice(-6).toUpperCase()}`,
+    notes: raw.notes || raw.reason || raw.description || raw.note || raw.remark || 'ණය එකතු කිරීම',
+    refNo: raw.refNo || raw.reference || raw.loanNo || raw.receiptNo || raw.voucherNo || `#LN-${String(id || '').slice(-6).toUpperCase()}`,
     customerName: raw.customerName || '',
     customerPhone: raw.customerPhone || '',
     customerId: raw.customerId || raw.customer_id || '',
@@ -184,9 +191,9 @@ const normalizeLoan = (raw, id) => {
 };
 
 const normalizePayment = (raw, id) => {
-  const amt = toNum(raw.amount || raw.paidAmount || raw.payAmount || raw.amountPaid || raw.totalPaid || 0);
+  const amt = toNum(raw.amount || raw.paidAmount || raw.payAmount || raw.amountPaid || raw.totalPaid || raw.credit || raw.receivedAmount || 0);
   const disc = toNum(raw.discount || raw.settlementDiscount || raw.discountAmount || 0);
-  const rawDate = raw.createdAt || raw.date || raw.paymentDate || raw.timestamp || null;
+  const rawDate = raw.createdAt || raw.date || raw.paymentDate || raw.transDate || raw.timestamp || raw.updatedAt || null;
   return {
     id: id || raw.id || `pay_${Date.now()}_${Math.random()}`,
     _raw: raw,
@@ -199,8 +206,8 @@ const normalizePayment = (raw, id) => {
     time: fmtTime(rawDate),
     createdAt: rawDate,
     tsMs: getTsMs(rawDate),
-    notes: raw.notes || raw.note || raw.reference || raw.refNo || 'මුදල් ලබාගැනීම',
-    receiptNo: raw.receiptNo || raw.receiptNumber || raw.refNo || `#REC-${String(id || '').slice(-6).toUpperCase()}`,
+    notes: raw.notes || raw.note || raw.reference || raw.refNo || raw.remark || 'මුදල් ලබාගැනීම',
+    receiptNo: raw.receiptNo || raw.receiptNumber || raw.refNo || raw.voucherNo || `#REC-${String(id || '').slice(-6).toUpperCase()}`,
     customerName: raw.customerName || '',
     customerPhone: raw.customerPhone || '',
     customerId: raw.customerId || raw.customer_id || '',
@@ -208,7 +215,7 @@ const normalizePayment = (raw, id) => {
 };
 
 /* ════════════════════════════════════════
-   MAIN CLIENT COMPONENT
+   MAIN COMPONENT
 ════════════════════════════════════════ */
 export default function CustomerDetailClient({
   customerId: propCustomerId,
@@ -229,7 +236,7 @@ export default function CustomerDetailClient({
   const activeUser = fbUser || contextUser || auth?.currentUser || null;
   const activeUid = String(activeUser?.uid || activeUser?.id || '').trim();
 
-  // Determine Customer ID
+  // Resolve Customer ID
   const [resolvedId, setResolvedId] = useState(propCustomerId || initialCustomer?.id || '');
   useEffect(() => {
     if (propCustomerId) {
@@ -260,15 +267,25 @@ export default function CustomerDetailClient({
   const [activeTab, setActiveTab] = useState('all'); // 'all' | 'invoices' | 'loans' | 'payments'
   const [searchTerm, setSearchTerm] = useState('');
 
-  // Print/WhatsApp manager state
+  // Invoice output manager (Printing & WhatsApp dialog)
   const [outputInvoice, setOutputInvoice] = useState(null);
 
   // Modals for Adding Loan & Receiving Payment
   const [showAddLoanModal, setShowAddLoanModal] = useState(false);
-  const [loanForm, setLoanForm] = useState({ amount: '', notes: '', date: new Date().toISOString().slice(0, 10) });
+  const [loanForm, setLoanForm] = useState({
+    amount: '',
+    notes: '',
+    date: new Date().toISOString().slice(0, 10),
+  });
 
   const [showAddPayModal, setShowAddPayModal] = useState(false);
-  const [payForm, setPayForm] = useState({ amount: '', discount: '', paymentMethod: 'cash', notes: '', date: new Date().toISOString().slice(0, 10) });
+  const [payForm, setPayForm] = useState({
+    amount: '',
+    discount: '',
+    paymentMethod: 'cash',
+    notes: '',
+    date: new Date().toISOString().slice(0, 10),
+  });
 
   const [isSavingAction, setIsSavingAction] = useState(false);
   const [toastMsg, setToastMsg] = useState('');
@@ -279,7 +296,7 @@ export default function CustomerDetailClient({
   }, []);
 
   /* ════════════════════════════════════════
-     1. FETCH ALL DATA (LOCAL FIRST + CLOUD)
+     1. COMPREHENSIVE MULTI-SOURCE DATA LOADER
   ════════════════════════════════════════ */
   const loadCustomerData = useCallback(async () => {
     if (!resolvedId) return;
@@ -291,13 +308,19 @@ export default function CustomerDetailClient({
     try {
       await ensureDbOpen();
 
-      // A. Load Customer Info
+      // A. Load Customer Object
       if (!custObj) {
         try {
           custObj = await localDb.customers.get(cid);
           if (!custObj) {
             const allCusts = await localDb.customers.toArray();
-            custObj = allCusts.find((c) => String(c.id) === cid || String(c._id) === cid || String(c.customerId) === cid);
+            custObj = allCusts.find(
+              (c) =>
+                String(c.id) === cid ||
+                String(c._id) === cid ||
+                String(c.customerId) === cid ||
+                String(c.phone || '').includes(cid)
+            );
           }
         } catch (e) {
           console.error('Dexie customer load error:', e);
@@ -308,122 +331,215 @@ export default function CustomerDetailClient({
         setCustomer(custObj);
       }
 
-      const cPhone = custObj?.phone || '';
-      const cName = custObj?.name || '';
+      // Prepare target customer match criteria
+      const idSet = new Set(
+        [
+          String(custObj?.id || '').trim(),
+          String(custObj?.customerId || '').trim(),
+          String(custObj?._id || '').trim(),
+          cid,
+        ].filter(Boolean)
+      );
 
-      // B. Load Local Records Instantly (Invoices, Loans, Payments)
-      const [localInvs, localLns, localCusPays, localPays, localDbts] = await Promise.all([
+      const phoneList = [
+        custObj?.phone,
+        custObj?.mobile,
+        custObj?.telephone,
+        cid,
+      ]
+        .map((p) => normalizePhone(p))
+        .filter((p) => p && p.length >= 7);
+
+      const nameStr = String(custObj?.name || '').trim().toLowerCase();
+
+      // B. Scan all possible Dexie tables
+      const [
+        localInvs,
+        localLns,
+        localDbts,
+        localCustLoans,
+        localCusPays,
+        localPays,
+        localCreditPays,
+        localTrans,
+        localCashTrans,
+      ] = await Promise.all([
         getSafeTableArray('invoices'),
         getSafeTableArray('loans'),
+        getSafeTableArray('debts'),
+        getSafeTableArray('customerLoans'),
         getSafeTableArray('customerPayments'),
         getSafeTableArray('payments'),
-        getSafeTableArray('debts'),
+        getSafeTableArray('creditPayments'),
+        getSafeTableArray('transactions'),
+        getSafeTableArray('cashTransactions'),
       ]);
 
-      // Match Invoices
-      const matchedInvs = localInvs
-        .filter((inv) => (!activeUid || String(inv.uid || '').trim() === activeUid) && isMatchForCustomer(inv, cid, cPhone, cName))
-        .map((inv) => normalizeInvoice(inv, inv.id))
-        .filter((inv) => inv.status !== 'cancelled' && inv.status !== 'draft')
-        .sort((a, b) => b.tsMs - a.tsMs);
-
-      // Match Loans / Debts (combine loans + debts tables)
-      const rawLoansCombined = [...localLns, ...localDbts];
+      // Deduplication Maps
+      const invMap = new Map();
       const loanMap = new Map();
-      rawLoansCombined.forEach((ln) => {
-        if ((!activeUid || String(ln.uid || '').trim() === activeUid) && isMatchForCustomer(ln, cid, cPhone, cName)) {
-          const norm = normalizeLoan(ln, ln.id);
-          loanMap.set(norm.id, norm);
-        }
-      });
-      const matchedLoans = Array.from(loanMap.values()).sort((a, b) => b.tsMs - a.tsMs);
-
-      // Match Payments (combine customerPayments + payments tables)
-      const rawPaysCombined = [...localCusPays, ...localPays];
       const payMap = new Map();
-      rawPaysCombined.forEach((p) => {
-        if ((!activeUid || String(p.uid || '').trim() === activeUid) && isMatchForCustomer(p, cid, cPhone, cName)) {
-          const norm = normalizePayment(p, p.id);
+
+      // Helper to check UID
+      const checkUid = (rec) => {
+        if (!activeUid) return true;
+        const rUid = String(rec.uid || rec.userId || '').trim();
+        return !rUid || rUid === activeUid;
+      };
+
+      // 1. Process Embedded arrays inside Customer Doc
+      if (custObj) {
+        // Embedded Loans / Debts
+        const embLoans = [...(custObj.loans || []), ...(custObj.debts || []), ...(custObj.debtHistory || [])];
+        embLoans.forEach((l, idx) => {
+          const norm = normalizeLoan(l, l.id || `emb_loan_${idx}`);
+          loanMap.set(norm.id, norm);
+        });
+
+        // Embedded Payments
+        const embPays = [...(custObj.payments || []), ...(custObj.paymentHistory || []), ...(custObj.settlements || [])];
+        embPays.forEach((p, idx) => {
+          const norm = normalizePayment(p, p.id || `emb_pay_${idx}`);
           payMap.set(norm.id, norm);
+        });
+
+        // Embedded General Ledger
+        if (Array.isArray(custObj.ledger) || Array.isArray(custObj.history)) {
+          const embLedger = [...(custObj.ledger || []), ...(custObj.history || [])];
+          embLedger.forEach((entry, idx) => {
+            const entryType = String(entry.type || '').toLowerCase();
+            if (entryType.includes('loan') || entryType.includes('debt') || entryType.includes('debit')) {
+              const norm = normalizeLoan(entry, entry.id || `emb_ledger_loan_${idx}`);
+              loanMap.set(norm.id, norm);
+            } else if (entryType.includes('pay') || entryType.includes('credit') || entryType.includes('receipt')) {
+              const norm = normalizePayment(entry, entry.id || `emb_ledger_pay_${idx}`);
+              payMap.set(norm.id, norm);
+            }
+          });
+        }
+      }
+
+      // 2. Process Invoices
+      localInvs.forEach((inv) => {
+        if (checkUid(inv) && isRecordForCustomer(inv, idSet, phoneList, nameStr)) {
+          const norm = normalizeInvoice(inv, inv.id);
+          if (norm.status !== 'cancelled' && norm.status !== 'draft') {
+            invMap.set(norm.id, norm);
+          }
         }
       });
-      const matchedPays = Array.from(payMap.values()).sort((a, b) => b.tsMs - a.tsMs);
 
-      setInvoices(matchedInvs);
-      setLoans(matchedLoans);
-      setPayments(matchedPays);
+      // 3. Process Loans & Debts Tables
+      const combinedRawLoans = [...localLns, ...localDbts, ...localCustLoans];
+      combinedRawLoans.forEach((ln) => {
+        if (checkUid(ln) && isRecordForCustomer(ln, idSet, phoneList, nameStr)) {
+          const norm = normalizeLoan(ln, ln.id);
+          if (norm.amount > 0) loanMap.set(norm.id, norm);
+        }
+      });
+
+      // 4. Process Payments Tables
+      const combinedRawPays = [...localCusPays, ...localPays, ...localCreditPays];
+      combinedRawPays.forEach((p) => {
+        if (checkUid(p) && isRecordForCustomer(p, idSet, phoneList, nameStr)) {
+          const norm = normalizePayment(p, p.id);
+          if (norm.amount > 0 || norm.discount > 0) payMap.set(norm.id, norm);
+        }
+      });
+
+      // 5. Process Transactions & Cash Book Tables (find debt / payment entries)
+      const combinedTrans = [...localTrans, ...localCashTrans];
+      combinedTrans.forEach((tr) => {
+        if (checkUid(tr) && isRecordForCustomer(tr, idSet, phoneList, nameStr)) {
+          const tType = String(tr.type || tr.transType || tr.category || '').toLowerCase();
+          if (tType.includes('loan') || tType.includes('debt') || tType.includes('add_credit')) {
+            const norm = normalizeLoan(tr, tr.id);
+            if (norm.amount > 0) loanMap.set(norm.id, norm);
+          } else if (
+            tType.includes('pay') ||
+            tType.includes('receive') ||
+            tType.includes('settle') ||
+            tType.includes('customer_payment')
+          ) {
+            const norm = normalizePayment(tr, tr.id);
+            if (norm.amount > 0 || norm.discount > 0) payMap.set(norm.id, norm);
+          }
+        }
+      });
+
+      // Set initial local state
+      setInvoices(Array.from(invMap.values()).sort((a, b) => b.tsMs - a.tsMs));
+      setLoans(Array.from(loanMap.values()).sort((a, b) => b.tsMs - a.tsMs));
+      setPayments(Array.from(payMap.values()).sort((a, b) => b.tsMs - a.tsMs));
       setLoading(false);
 
-      // C. Background Firestore Sync
+      // C. Background Cloud Firestore Sync
       if (navigator.onLine && db && activeUid) {
         setSyncing(true);
         try {
-          // Cloud Customer
-          if (!custObj) {
-            try {
-              const cSnap = await getDoc(doc(db, 'customers', cid));
-              if (cSnap.exists()) {
-                custObj = { id: cSnap.id, ...cSnap.data() };
-                setCustomer(custObj);
-                await localDb.customers.put(custObj);
-              }
-            } catch {}
-          }
+          // Cloud Customer & Subcollections
+          try {
+            const cSnap = await getDoc(doc(db, 'customers', cid));
+            if (cSnap.exists()) {
+              const cData = { id: cSnap.id, ...cSnap.data() };
+              setCustomer(cData);
+              await localDb.customers.put(cData);
+
+              // Check Firestore subcollections under customer
+              try {
+                const subLoansSnap = await getDocs(collection(db, 'customers', cid, 'loans'));
+                subLoansSnap.forEach((d) => {
+                  const norm = normalizeLoan(d.data(), d.id);
+                  loanMap.set(norm.id, norm);
+                });
+              } catch {}
+
+              try {
+                const subPaysSnap = await getDocs(collection(db, 'customers', cid, 'payments'));
+                subPaysSnap.forEach((d) => {
+                  const norm = normalizePayment(d.data(), d.id);
+                  payMap.set(norm.id, norm);
+                });
+              } catch {}
+            }
+          } catch {}
 
           // Cloud Invoices
           const invSnap = await getDocs(query(collection(db, 'invoices'), where('uid', '==', activeUid)));
-          const cloudInvs = [];
           invSnap.forEach((d) => {
             const data = d.data();
-            if (isMatchForCustomer(data, cid, cPhone, cName)) {
-              cloudInvs.push(normalizeInvoice(data, d.id));
+            if (isRecordForCustomer(data, idSet, phoneList, nameStr)) {
+              const norm = normalizeInvoice(data, d.id);
+              if (norm.status !== 'cancelled' && norm.status !== 'draft') {
+                invMap.set(norm.id, norm);
+              }
             }
           });
 
           // Cloud Loans
           const loanSnap = await getDocs(query(collection(db, 'loans'), where('uid', '==', activeUid)));
-          const cloudLoans = [];
           loanSnap.forEach((d) => {
             const data = d.data();
-            if (isMatchForCustomer(data, cid, cPhone, cName)) {
-              cloudLoans.push(normalizeLoan(data, d.id));
+            if (isRecordForCustomer(data, idSet, phoneList, nameStr)) {
+              const norm = normalizeLoan(data, d.id);
+              if (norm.amount > 0) loanMap.set(norm.id, norm);
             }
           });
 
           // Cloud Payments
           const paySnap = await getDocs(query(collection(db, 'customerPayments'), where('uid', '==', activeUid)));
-          const cloudPays = [];
           paySnap.forEach((d) => {
             const data = d.data();
-            if (isMatchForCustomer(data, cid, cPhone, cName)) {
-              cloudPays.push(normalizePayment(data, d.id));
+            if (isRecordForCustomer(data, idSet, phoneList, nameStr)) {
+              const norm = normalizePayment(data, d.id);
+              if (norm.amount > 0 || norm.discount > 0) payMap.set(norm.id, norm);
             }
           });
 
-          // Merge and Cache
-          if (cloudInvs.length > 0) {
-            setInvoices((prev) => {
-              const m = new Map(prev.map((i) => [i.id, i]));
-              cloudInvs.forEach((i) => m.set(i.id, i));
-              return Array.from(m.values()).sort((a, b) => b.tsMs - a.tsMs);
-            });
-          }
-
-          if (cloudLoans.length > 0) {
-            setLoans((prev) => {
-              const m = new Map(prev.map((l) => [l.id, l]));
-              cloudLoans.forEach((l) => m.set(l.id, l));
-              return Array.from(m.values()).sort((a, b) => b.tsMs - a.tsMs);
-            });
-          }
-
-          if (cloudPays.length > 0) {
-            setPayments((prev) => {
-              const m = new Map(prev.map((p) => [p.id, p]));
-              cloudPays.forEach((p) => m.set(p.id, p));
-              return Array.from(m.values()).sort((a, b) => b.tsMs - a.tsMs);
-            });
-          }
+          // Update State with Cloud Merged Data
+          setInvoices(Array.from(invMap.values()).sort((a, b) => b.tsMs - a.tsMs));
+          setLoans(Array.from(loanMap.values()).sort((a, b) => b.tsMs - a.tsMs));
+          setPayments(Array.from(payMap.values()).sort((a, b) => b.tsMs - a.tsMs));
         } catch (cloudErr) {
           console.warn('Background ledger sync notice:', cloudErr);
         } finally {
@@ -445,16 +561,12 @@ export default function CustomerDetailClient({
      2. ACCURATE BALANCE CALCULATION
   ════════════════════════════════════════ */
   const ledgerStats = useMemo(() => {
-    // Invoices Debt
     const totalInvoicesGross = invoices.reduce((s, i) => s + toNum(i.grossTotal || i.netAmount), 0);
     const totalInvoicesNet = invoices.reduce((s, i) => s + toNum(i.netAmount), 0);
     const totalInvoiceCounterPaid = invoices.reduce((s, i) => s + toNum(i.payAmount), 0);
     const totalInvoiceDebtAdded = Math.max(0, totalInvoicesNet - totalInvoiceCounterPaid);
 
-    // Manual Loans / Debts Added
     const totalLoansAdded = loans.reduce((s, l) => s + toNum(l.amount), 0);
-
-    // Payments Received
     const totalPaymentsReceived = payments.reduce((s, p) => s + toNum(p.amount), 0);
     const totalSettlementDiscounts = payments.reduce((s, p) => s + toNum(p.discount), 0);
 
@@ -635,7 +747,13 @@ export default function CustomerDetailClient({
       if (onUpdate) onUpdate({ currentBalance: updatedBal, balance: updatedBal });
 
       setShowAddPayModal(false);
-      setPayForm({ amount: '', discount: '', paymentMethod: 'cash', notes: '', date: new Date().toISOString().slice(0, 10) });
+      setPayForm({
+        amount: '',
+        discount: '',
+        paymentMethod: 'cash',
+        notes: '',
+        date: new Date().toISOString().slice(0, 10),
+      });
       showToast(`✅ මුදල් ලබාගැනීම සටහන් විය! Rs.${fmt(amt)}`);
 
       if (navigator.onLine && db && activeUid) {
@@ -653,7 +771,6 @@ export default function CustomerDetailClient({
         }).catch(() => {});
       }
 
-      // Automatically offer Receipt Print in InvoiceOutputManager
       handlePrintPaymentReceipt(normPay);
     } catch (err) {
       alert('මුදල් ලබාගැනීමේ දෝෂයකි: ' + err.message);
@@ -837,7 +954,13 @@ export default function CustomerDetailClient({
             <img
               src={customer.profilePicture || customer.photoUrl}
               alt=""
-              style={{ width: 64, height: 64, borderRadius: '50%', objectFit: 'cover', border: '3px solid #3b82f6' }}
+              style={{
+                width: 64,
+                height: 64,
+                borderRadius: '50%',
+                objectFit: 'cover',
+                border: '3px solid #3b82f6',
+              }}
             />
           ) : (
             <div style={S.avatarPlaceholder}>{(customer?.name || 'C')[0].toUpperCase()}</div>
@@ -849,11 +972,19 @@ export default function CustomerDetailClient({
                 {customer?.name || 'පාරිභෝගික විස්තර'}
               </h2>
               {customer?.nic && <span style={S.badge}>🆔 {customer.nic}</span>}
-              {syncing && <span style={{ ...S.badge, background: '#fef3c7', color: '#92400e' }}>🔄 Cloud Syncing...</span>}
+              {syncing && (
+                <span style={{ ...S.badge, background: '#fef3c7', color: '#92400e' }}>
+                  🔄 Cloud Syncing...
+                </span>
+              )}
             </div>
 
             <div style={{ display: 'flex', gap: 16, marginTop: 6, fontSize: 13, color: '#475569', flexWrap: 'wrap' }}>
-              {customer?.phone && <span>📞 <strong>{customer.phone}</strong></span>}
+              {customer?.phone && (
+                <span>
+                  📞 <strong>{customer.phone}</strong>
+                </span>
+              )}
               {customer?.address && <span>📍 {customer.address}</span>}
             </div>
           </div>
@@ -882,7 +1013,12 @@ export default function CustomerDetailClient({
               <button onClick={() => setShowAddLoanModal(true)} style={S.btnLoan}>
                 ➕ ණය එකතු කිරීම
               </button>
-              <button onClick={handleReconcileBalance} disabled={syncing} style={S.btnSync} title="ශේෂය නැවත ගණනය කර Sync කරන්න">
+              <button
+                onClick={handleReconcileBalance}
+                disabled={syncing}
+                style={S.btnSync}
+                title="ශේෂය නැවත ගණනය කර Sync කරන්න"
+              >
                 🔄 Sync
               </button>
               <button onClick={handlePrintFullStatement} style={S.btnStmt}>
@@ -896,7 +1032,9 @@ export default function CustomerDetailClient({
       {/* ── STATS OVERVIEW CARDS ── */}
       <div style={S.statsGrid}>
         <div style={{ ...S.statBox, background: '#eff6ff', borderColor: '#bfdbfe' }}>
-          <div style={{ fontSize: 11, fontWeight: 700, color: '#1e40af' }}>🧾 බිල්පත් ({ledgerStats.totalInvoicesCount})</div>
+          <div style={{ fontSize: 11, fontWeight: 700, color: '#1e40af' }}>
+            🧾 බිල්පත් ({ledgerStats.totalInvoicesCount})
+          </div>
           <div style={{ fontSize: 18, fontWeight: 900, color: '#2563eb', marginTop: 4 }}>
             Rs. {fmt(ledgerStats.totalInvoicesNet)}
           </div>
@@ -906,7 +1044,9 @@ export default function CustomerDetailClient({
         </div>
 
         <div style={{ ...S.statBox, background: '#fff7ed', borderColor: '#fed7aa' }}>
-          <div style={{ fontSize: 11, fontWeight: 700, color: '#9a3412' }}>➕ එකතු කළ ණය ({ledgerStats.totalLoansCount})</div>
+          <div style={{ fontSize: 11, fontWeight: 700, color: '#9a3412' }}>
+            ➕ එකතු කළ ණය ({ledgerStats.totalLoansCount})
+          </div>
           <div style={{ fontSize: 18, fontWeight: 900, color: '#ea580c', marginTop: 4 }}>
             Rs. {fmt(ledgerStats.totalLoansAdded)}
           </div>
@@ -914,7 +1054,9 @@ export default function CustomerDetailClient({
         </div>
 
         <div style={{ ...S.statBox, background: '#f0fdf4', borderColor: '#bbf7d0' }}>
-          <div style={{ fontSize: 11, fontWeight: 700, color: '#166534' }}>💵 මුදල් ලැබීම් ({ledgerStats.totalPaymentsCount})</div>
+          <div style={{ fontSize: 11, fontWeight: 700, color: '#166534' }}>
+            💵 මුදල් ලැබීම් ({ledgerStats.totalPaymentsCount})
+          </div>
           <div style={{ fontSize: 18, fontWeight: 900, color: '#16a34a', marginTop: 4 }}>
             Rs. {fmt(ledgerStats.totalPaymentsReceived)}
           </div>
@@ -988,7 +1130,9 @@ export default function CustomerDetailClient({
             <tbody>
               {filteredTimeline.length === 0 ? (
                 <tr>
-                  <td colSpan={6} style={S.emptyTd}>ගනුදෙනු කිසිවක් හමු නොවීය.</td>
+                  <td colSpan={6} style={S.emptyTd}>
+                    ගනුදෙනු කිසිවක් හමු නොවීය.
+                  </td>
                 </tr>
               ) : (
                 filteredTimeline.map((item, idx) => {
@@ -1004,9 +1148,21 @@ export default function CustomerDetailClient({
                       </td>
 
                       <td style={S.td}>
-                        {isInv && <span style={{ ...S.typeBadge, background: '#dbeafe', color: '#1e40af' }}>🧾 බිල්පත</span>}
-                        {isLoan && <span style={{ ...S.typeBadge, background: '#ffedd5', color: '#9a3412' }}>➕ ණය</span>}
-                        {isPay && <span style={{ ...S.typeBadge, background: '#dcfce7', color: '#166534' }}>💵 මුදල් ලැබීම</span>}
+                        {isInv && (
+                          <span style={{ ...S.typeBadge, background: '#dbeafe', color: '#1e40af' }}>
+                            🧾 බිල්පත
+                          </span>
+                        )}
+                        {isLoan && (
+                          <span style={{ ...S.typeBadge, background: '#ffedd5', color: '#9a3412' }}>
+                            ➕ ණය
+                          </span>
+                        )}
+                        {isPay && (
+                          <span style={{ ...S.typeBadge, background: '#dcfce7', color: '#166534' }}>
+                            💵 මුදල් ලැබීම
+                          </span>
+                        )}
                       </td>
 
                       <td style={S.td}>
@@ -1073,7 +1229,9 @@ export default function CustomerDetailClient({
             <tbody>
               {invoices.length === 0 ? (
                 <tr>
-                  <td colSpan={7} style={S.emptyTd}>බිල්පත් කිසිවක් හමු නොවීය.</td>
+                  <td colSpan={7} style={S.emptyTd}>
+                    බිල්පත් කිසිවක් හමු නොවීය.
+                  </td>
                 </tr>
               ) : (
                 invoices.map((inv, idx) => (
@@ -1084,12 +1242,27 @@ export default function CustomerDetailClient({
                     </td>
                     <td style={{ ...S.td, fontWeight: 800, color: '#2563eb' }}>{inv.invoiceNo}</td>
                     <td style={S.td}>
-                      <div style={{ fontSize: 12 }}>{inv.items?.map((it) => it.name).filter(Boolean).slice(0, 2).join(', ') || '-'}</div>
+                      <div style={{ fontSize: 12 }}>
+                        {inv.items
+                          ?.map((it) => it.name)
+                          .filter(Boolean)
+                          .slice(0, 2)
+                          .join(', ') || '-'}
+                      </div>
                       <div style={{ fontSize: 11, color: '#94a3b8' }}>{inv.items?.length || 0} අයිතම</div>
                     </td>
                     <td style={{ ...S.td, textAlign: 'right', fontWeight: 800 }}>Rs. {fmt(inv.netAmount)}</td>
-                    <td style={{ ...S.td, textAlign: 'right', color: '#16a34a', fontWeight: 700 }}>Rs. {fmt(inv.payAmount)}</td>
-                    <td style={{ ...S.td, textAlign: 'right', color: inv.balance > 0 ? '#dc2626' : '#64748b', fontWeight: 800 }}>
+                    <td style={{ ...S.td, textAlign: 'right', color: '#16a34a', fontWeight: 700 }}>
+                      Rs. {fmt(inv.payAmount)}
+                    </td>
+                    <td
+                      style={{
+                        ...S.td,
+                        textAlign: 'right',
+                        color: inv.balance > 0 ? '#dc2626' : '#64748b',
+                        fontWeight: 800,
+                      }}
+                    >
                       Rs. {fmt(inv.balance)}
                     </td>
                     <td style={{ ...S.td, textAlign: 'center' }}>
@@ -1117,7 +1290,9 @@ export default function CustomerDetailClient({
             <tbody>
               {loans.length === 0 ? (
                 <tr>
-                  <td colSpan={5} style={S.emptyTd}>ණය එකතු කිරීම් කිසිවක් හමු නොවීය.</td>
+                  <td colSpan={5} style={S.emptyTd}>
+                    ණය එකතු කිරීම් කිසිවක් හමු නොවීය.
+                  </td>
                 </tr>
               ) : (
                 loans.map((ln, idx) => (
@@ -1158,7 +1333,9 @@ export default function CustomerDetailClient({
             <tbody>
               {payments.length === 0 ? (
                 <tr>
-                  <td colSpan={7} style={S.emptyTd}>මුදල් ලබාගැනීම් කිසිවක් හමු නොවීය.</td>
+                  <td colSpan={7} style={S.emptyTd}>
+                    මුදල් ලබාගැනීම් කිසිවක් හමු නොවීය.
+                  </td>
                 </tr>
               ) : (
                 payments.map((py, idx) => (
@@ -1195,7 +1372,9 @@ export default function CustomerDetailClient({
           <div style={S.modalBox}>
             <div style={S.modalHead}>
               <h3 style={{ margin: 0, fontSize: 18, color: '#0f172a' }}>➕ ණය එකතු කිරීම (Add Debt/Loan)</h3>
-              <button onClick={() => setShowAddLoanModal(false)} style={S.closeModalBtn}>✕</button>
+              <button onClick={() => setShowAddLoanModal(false)} style={S.closeModalBtn}>
+                ✕
+              </button>
             </div>
             <form onSubmit={handleAddLoanSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
               <div>
@@ -1252,7 +1431,9 @@ export default function CustomerDetailClient({
           <div style={S.modalBox}>
             <div style={S.modalHead}>
               <h3 style={{ margin: 0, fontSize: 18, color: '#0f172a' }}>💵 මුදල් ලබාගැනීම (Receive Payment)</h3>
-              <button onClick={() => setShowAddPayModal(false)} style={S.closeModalBtn}>✕</button>
+              <button onClick={() => setShowAddPayModal(false)} style={S.closeModalBtn}>
+                ✕
+              </button>
             </div>
             <form onSubmit={handleReceivePaymentSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
               <div>
