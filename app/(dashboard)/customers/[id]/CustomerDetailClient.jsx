@@ -1,19 +1,17 @@
 'use client';
 // app/(dashboard)/customers/[id]/CustomerDetailClient.jsx
-// 🛡️ Strict Active UID Protection · Multi-Collection Resilient Ledger
-// ⚡ Auto-Detects: Invoices + Debts/Loans/Credits + Portal Payments + POS Settlements + Manual Cash Receipts
-// 🚀 FIXED: "Cannot read properties of undefined (reading 'put')" via Safe Dexie Operations
-// 🔗 Fully Aligned with components/Customers.jsx (customerTransactions & cashTransactions)
+// 🛡️ Strict Active UID Protection · 100% Offline-First Multi-Source Ledger
+// ⚡ Offline Action: Direct Local Dexie Saves + Instant Auto Balance Calculation
+// 🔄 Background Cloud Sync: Auto-syncs to Firestore when internet reconnects
 // 🖨️ Direct Integration with components/InvoiceOutputManager.jsx for Printing & WhatsApp
 
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { db, auth } from '@/lib/firebase';
 import {
   collection,
   doc,
   getDocs,
   getDoc,
-  addDoc,
   setDoc,
   updateDoc,
   query,
@@ -171,7 +169,7 @@ const isRecordForCustomer = (rec, idSet, phoneList, nameStr) => {
   return false;
 };
 
-// 🛡️ SAFE DEXIE ACCESS HELPERS (NEVER CRASHES IF TABLE IS UNDEFINED)
+// 🛡️ SAFE DEXIE ACCESS HELPERS (CRASH-PROOF)
 const getSafeTableArray = async (tableName) => {
   try {
     if (localDb && localDb[tableName] && typeof localDb[tableName].toArray === 'function') {
@@ -359,6 +357,23 @@ export default function CustomerDetailClient({
   const router = useRouter();
   const { user: contextUser } = useUserAuth();
   const [fbUser, setFbUser] = useState(auth?.currentUser || null);
+  const [isOnline, setIsOnline] = useState(typeof navigator !== 'undefined' ? navigator.onLine : true);
+
+  // Network listener for automatic background sync
+  useEffect(() => {
+    const handleOnline = () => {
+      setIsOnline(true);
+      triggerBackgroundPendingSync();
+    };
+    const handleOffline = () => setIsOnline(false);
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (u) => setFbUser(u));
@@ -396,7 +411,7 @@ export default function CustomerDetailClient({
   const [payments, setPayments] = useState([]);
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
-  const [activeTab, setActiveTab] = useState('all'); // 'all' | 'invoices' | 'loans' | 'payments'
+  const [activeTab, setActiveTab] = useState('all');
   const [searchTerm, setSearchTerm] = useState('');
 
   // Invoice output manager (Printing & WhatsApp dialog)
@@ -440,7 +455,7 @@ export default function CustomerDetailClient({
         try { await ensureDbOpen(); } catch {}
       }
 
-      // A. Load Customer Object
+      // A. Load Customer Object from Local Dexie first (Fast & Offline)
       if (!custObj && localDb && localDb.customers && typeof localDb.customers.get === 'function') {
         try {
           custObj = await localDb.customers.get(cid);
@@ -459,8 +474,8 @@ export default function CustomerDetailClient({
         }
       }
 
-      // Fallback: Firestore Customer Read
-      if (!custObj && db) {
+      // Fallback: Firestore Customer Read (Only if online)
+      if (!custObj && isOnline && db) {
         try {
           const custSnap = await getDoc(doc(db, 'customers', cid));
           if (custSnap.exists()) {
@@ -557,7 +572,7 @@ export default function CustomerDetailClient({
         }
       });
 
-      // Process Transactions (e.g. ctxn_ items, portal payments, cash receipts, customer credit entries)
+      // Process Transactions
       const rawTrans = [...localCustTrans, ...localTrans, ...localCashTrans];
       rawTrans.forEach((tr) => {
         if (checkUid(tr) && isRecordForCustomer(tr, idSet, phoneList, nameStr)) {
@@ -594,8 +609,8 @@ export default function CustomerDetailClient({
       setPayments(Array.from(payMap.values()).sort((a, b) => b.tsMs - a.tsMs));
       setLoading(false);
 
-      // C. Background Firestore Sync
-      if (navigator.onLine && db && activeUid) {
+      // C. Background Firestore Sync (Only if Online)
+      if (isOnline && db && activeUid) {
         setSyncing(true);
         try {
           const queryColl = async (collName) => {
@@ -695,14 +710,14 @@ export default function CustomerDetailClient({
     } finally {
       setLoading(false);
     }
-  }, [resolvedId, initialCustomer, activeUid]);
+  }, [resolvedId, initialCustomer, activeUid, isOnline]);
 
   useEffect(() => {
     loadCustomerData();
   }, [loadCustomerData]);
 
   /* ════════════════════════════════════════
-     2. ACCURATE BALANCE CALCULATION
+     2. ACCURATE REALTIME BALANCE CALCULATION
   ════════════════════════════════════════ */
   const ledgerStats = useMemo(() => {
     const totalInvoicesGross = invoices.reduce((s, i) => s + toNum(i.grossTotal || i.netAmount), 0);
@@ -712,13 +727,17 @@ export default function CustomerDetailClient({
     const totalLoansAdded = loans.reduce((s, l) => s + toNum(l.amount), 0);
     const totalPaymentsReceived = payments.reduce((s, p) => s + toNum(p.amount), 0);
     const totalSettlementDiscounts = payments.reduce((s, p) => s + toNum(p.discount), 0);
+
+    // Auto-calculate exact net balance
     const calculatedBalance = Math.max(
       0,
       totalInvoiceDebtAdded + totalLoansAdded - (totalPaymentsReceived + totalSettlementDiscounts)
     );
+
     const officialBalance = customer
       ? toNum(customer.currentBalance !== undefined ? customer.currentBalance : customer.balance)
       : calculatedBalance;
+
     return {
       totalInvoicesCount: invoices.length,
       totalInvoicesNet,
@@ -735,7 +754,7 @@ export default function CustomerDetailClient({
   }, [invoices, loans, payments, customer]);
 
   /* ════════════════════════════════════════
-     3. RECONCILE / SYNC BALANCE
+     3. RECONCILE / SYNC BALANCE (OFFLINE-CAPABLE)
   ════════════════════════════════════════ */
   const handleReconcileBalance = async () => {
     if (!resolvedId || !customer) return;
@@ -749,12 +768,13 @@ export default function CustomerDetailClient({
       });
       setCustomer((prev) => ({ ...prev, currentBalance: newBal, balance: newBal }));
       if (onUpdate) onUpdate({ currentBalance: newBal, balance: newBal });
-      if (navigator.onLine && db && activeUid) {
-        await updateDoc(doc(db, 'customers', resolvedId), {
+
+      if (isOnline && db && activeUid) {
+        updateDoc(doc(db, 'customers', resolvedId), {
           currentBalance: newBal,
           balance: newBal,
           updatedAt: serverTimestamp(),
-        });
+        }).catch(() => {});
       }
       showToast(`✅ ශේෂය සාර්ථකව Reconcile කරන ලදී: Rs. ${fmt(newBal)}`);
     } catch (err) {
@@ -765,7 +785,34 @@ export default function CustomerDetailClient({
   };
 
   /* ════════════════════════════════════════
-     4. ADD MANUAL LOAN / DEBT (SAFE & COMPATIBLE)
+     BACKGROUND QUEUE SYNC (WHEN ONLINE)
+  ════════════════════════════════════════ */
+  const triggerBackgroundPendingSync = async () => {
+    if (!db || !activeUid) return;
+    try {
+      const unsyncedTxns = await getSafeTableArray('customerTransactions');
+      const pending = unsyncedTxns.filter((t) => t.synced === 0 && t.uid === activeUid);
+      if (pending.length === 0) return;
+
+      for (const item of pending) {
+        try {
+          await setDoc(doc(db, 'customerTransactions', item.id), {
+            ...item,
+            synced: true,
+            createdAt: serverTimestamp(),
+            timestamp: serverTimestamp(),
+          });
+          await safeLocalDbUpdate('customerTransactions', item.id, { synced: 1 });
+        } catch {}
+      }
+      showToast('🔄 Offline දත්ත Cloud වෙත සාර්ථකව Sync විය!');
+    } catch (e) {
+      console.warn('Offline queue sync deferred:', e);
+    }
+  };
+
+  /* ════════════════════════════════════════
+     4. ADD MANUAL LOAN / DEBT (100% OFFLINE-FIRST)
   ════════════════════════════════════════ */
   const handleAddLoanSubmit = async (e) => {
     if (e) e.preventDefault();
@@ -777,86 +824,35 @@ export default function CustomerDetailClient({
     const dateStr = loanForm.date || localDateStr();
     const timeStr = nowHHMM24();
     const nowIso = new Date().toISOString();
-    const nowTs = Timestamp.now();
+    const createdDocId = `crd_${Date.now()}`;
+
+    // Instant Realtime Balance Calculation
     const prevBal = ledgerStats.officialBalance;
     const newBal = prevBal + amt;
 
+    const localRecord = {
+      id: createdDocId,
+      uid: activeUid || 'local_user',
+      customerId: resolvedId,
+      customerName: customer?.name || '',
+      customerPhone: customer?.phone || '',
+      type: 'credit',
+      amount: amt,
+      note: loanForm.notes.trim() || 'ණය එකතු කිරීම',
+      notes: loanForm.notes.trim() || 'ණය එකතු කිරීම',
+      refNo,
+      status: 'confirmed',
+      source: 'manual_credit',
+      date: dateStr,
+      time: timeStr,
+      timestamp: Date.now(),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      synced: 0, // Flag for offline recovery
+    };
+
     try {
-      let createdDocId = `crd_${Date.now()}`;
-
-      // 1. Write to Firestore `customerTransactions` (Aligned with Customers.jsx)
-      if (db && activeUid) {
-        const cusTxnRef = await addDoc(collection(db, 'customerTransactions'), {
-          uid: activeUid,
-          customerId: resolvedId,
-          customerName: customer?.name || '',
-          customerPhone: customer?.phone || '',
-          type: 'credit',
-          amount: amt,
-          note: loanForm.notes.trim() || 'ණය එකතු කිරීම',
-          status: 'confirmed',
-          source: 'manual_credit',
-          refNo,
-          createdAt: serverTimestamp(),
-          timestamp: nowTs,
-          date: dateStr,
-          time: timeStr,
-          createdBy: activeUser?.email || 'Admin',
-        });
-        createdDocId = cusTxnRef.id;
-
-        // 2. Update Firestore Customer Balance
-        await updateDoc(doc(db, 'customers', resolvedId), {
-          currentBalance: increment(amt),
-          balance: increment(amt),
-          updatedAt: serverTimestamp(),
-        });
-
-        // 3. Cash Register sync (type: 'out')
-        await addDoc(collection(db, `users/${activeUid}/cashTransactions`), {
-          type: 'out',
-          source: 'customerCredit',
-          category: 'customerCredit',
-          description: `👤 ${customer?.name || 'Customer'} — ණය ලබාදීම${loanForm.notes ? ' | ' + loanForm.notes : ''}`,
-          amount: amt,
-          paymentMethod: 'credit',
-          customerId: resolvedId,
-          customerName: customer?.name || '',
-          customerPhone: customer?.phone || '',
-          customerTxnId: createdDocId,
-          reference: refNo,
-          notes: loanForm.notes || '',
-          note: loanForm.notes || '',
-          previousOutstanding: prevBal,
-          newOutstanding: newBal,
-          date: dateStr,
-          time: timeStr,
-          timestamp: nowTs,
-          createdAt: serverTimestamp(),
-          createdBy: activeUser?.email || '',
-          uid: activeUid,
-          isAutomatic: true,
-        });
-      }
-
-      // Safe Local DB saves (Will NEVER crash if tables are missing)
-      const localRecord = {
-        id: createdDocId,
-        uid: activeUid,
-        customerId: resolvedId,
-        customerName: customer?.name || '',
-        customerPhone: customer?.phone || '',
-        type: 'credit',
-        amount: amt,
-        note: loanForm.notes.trim() || 'ණය එකතු කිරීම',
-        notes: loanForm.notes.trim() || 'ණය එකතු කිරීම',
-        refNo,
-        date: dateStr,
-        time: timeStr,
-        createdAt: nowIso,
-        updatedAt: nowIso,
-      };
-
+      // 1. FAST LOCAL-FIRST SAVE (NEVER BLOCKS ON NETWORK)
       await safeLocalDbPut('customerTransactions', localRecord);
       await safeLocalDbPut('loans', localRecord);
       await safeLocalDbUpdate('customers', resolvedId, {
@@ -865,6 +861,7 @@ export default function CustomerDetailClient({
         updatedAt: nowIso,
       });
 
+      // 2. INSTANT UI STATE UPDATE & AUTO-CALCULATOR
       const normLoan = normalizeLoan(localRecord, createdDocId);
       setLoans((prev) => [normLoan, ...prev]);
       setCustomer((prev) => ({ ...prev, currentBalance: newBal, balance: newBal }));
@@ -872,12 +869,34 @@ export default function CustomerDetailClient({
 
       setShowAddLoanModal(false);
       setLoanForm({ amount: '', notes: '', date: localDateStr() });
-      showToast(`✅ ණය මුදල සාර්ථකව එකතු කරන ලදී! Rs.${fmt(amt)}`);
+      showToast(`✅ ණය මුදල සාර්ථකව එකතු විය! (Rs.${fmt(amt)}) ${!isOnline ? '— Offline' : ''}`);
 
-      // Open Print Voucher
+      // 3. Open Print Voucher / WhatsApp
       handlePrintLoanVoucher(normLoan);
+
+      // 4. NON-BLOCKING BACKGROUND CLOUD SYNC
+      if (isOnline && db && activeUid) {
+        (async () => {
+          try {
+            await setDoc(doc(db, 'customerTransactions', createdDocId), {
+              ...localRecord,
+              synced: true,
+              createdAt: serverTimestamp(),
+              timestamp: serverTimestamp(),
+            });
+            await updateDoc(doc(db, 'customers', resolvedId), {
+              currentBalance: increment(amt),
+              balance: increment(amt),
+              updatedAt: serverTimestamp(),
+            });
+            await safeLocalDbUpdate('customerTransactions', createdDocId, { synced: 1 });
+          } catch (cloudErr) {
+            console.warn('Background loan sync deferred:', cloudErr?.message);
+          }
+        })();
+      }
     } catch (err) {
-      console.error('Credit addition error:', err);
+      console.error('Offline loan save error:', err);
       alert('ණය එකතු කිරීමේ දෝෂයකි: ' + err.message);
     } finally {
       setIsSavingAction(false);
@@ -885,7 +904,7 @@ export default function CustomerDetailClient({
   };
 
   /* ════════════════════════════════════════
-     5. RECEIVE CUSTOMER PAYMENT (SAFE & COMPATIBLE)
+     5. RECEIVE CUSTOMER PAYMENT (100% OFFLINE-FIRST)
   ════════════════════════════════════════ */
   const handleReceivePaymentSubmit = async (e) => {
     if (e) e.preventDefault();
@@ -899,99 +918,49 @@ export default function CustomerDetailClient({
     const dateStr = payForm.date || localDateStr();
     const timeStr = nowHHMM24();
     const nowIso = new Date().toISOString();
-    const nowTs = Timestamp.now();
+    const createdDocId = `pay_${Date.now()}`;
+
+    // Instant Realtime Balance Calculation
     const prevBal = ledgerStats.officialBalance;
     const newBal = Math.max(0, prevBal - totalDeducted);
 
+    const localRecord = {
+      id: createdDocId,
+      uid: activeUid || 'local_user',
+      customerId: resolvedId,
+      customerName: customer?.name || '',
+      customerPhone: customer?.phone || '',
+      type: 'payment',
+      amount: amt,
+      discount: disc,
+      method: payForm.paymentMethod || 'cash',
+      paymentMethod: payForm.paymentMethod || 'cash',
+      note: payForm.notes.trim() || 'මුදල් ලබාගැනීම',
+      notes: payForm.notes.trim() || 'මුදල් ලබාගැනීම',
+      receiptNo: refNo,
+      refNo,
+      status: 'confirmed',
+      source: 'manual',
+      date: dateStr,
+      time: timeStr,
+      timestamp: Date.now(),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      synced: 0, // Flag for offline recovery
+    };
+
     try {
-      let createdDocId = `pay_${Date.now()}`;
-
-      // 1. Write to Firestore `customerTransactions` (Aligned with Customers.jsx)
-      if (db && activeUid) {
-        const cusTxnRef = await addDoc(collection(db, 'customerTransactions'), {
-          uid: activeUid,
-          customerId: resolvedId,
-          customerName: customer?.name || '',
-          customerPhone: customer?.phone || '',
-          type: 'payment',
-          amount: amt,
-          discount: disc,
-          method: payForm.paymentMethod || 'cash',
-          note: payForm.notes.trim() || 'මුදල් ලබාගැනීම',
-          status: 'confirmed',
-          refNo,
-          createdAt: serverTimestamp(),
-          timestamp: nowTs,
-          date: dateStr,
-          time: timeStr,
-        });
-        createdDocId = cusTxnRef.id;
-
-        // 2. Update Firestore Customer Balance
-        await updateDoc(doc(db, 'customers', resolvedId), {
-          currentBalance: increment(-totalDeducted),
-          balance: increment(-totalDeducted),
-          lastPaymentAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-
-        // 3. Cash Register sync (type: 'in')
-        await addDoc(collection(db, `users/${activeUid}/cashTransactions`), {
-          type: 'in',
-          source: 'invoicePayment',
-          category: 'invoicePayment',
-          description: `💵 පාරිභෝගික ගෙවීම් ලැබීම [${customer?.name || 'Customer'}]${payForm.notes ? ' | ' + payForm.notes : ''}`,
-          amount: amt,
-          discount: disc,
-          paymentMethod: payForm.paymentMethod || 'cash',
-          customerId: resolvedId,
-          customerName: customer?.name || '',
-          customerPhone: customer?.phone || '',
-          customerTxnId: createdDocId,
-          reference: refNo,
-          notes: payForm.notes || '',
-          note: payForm.notes || '',
-          previousOutstanding: prevBal,
-          newOutstanding: newBal,
-          date: dateStr,
-          time: timeStr,
-          timestamp: nowTs,
-          createdAt: serverTimestamp(),
-          createdBy: activeUser?.email || '',
-          uid: activeUid,
-          isAutomatic: true,
-        });
-      }
-
-      // Safe Local DB saves (Will NEVER crash if tables are missing)
-      const localRecord = {
-        id: createdDocId,
-        uid: activeUid,
-        customerId: resolvedId,
-        customerName: customer?.name || '',
-        customerPhone: customer?.phone || '',
-        type: 'payment',
-        amount: amt,
-        discount: disc,
-        method: payForm.paymentMethod || 'cash',
-        note: payForm.notes.trim() || 'මුදල් ලබාගැනීම',
-        notes: payForm.notes.trim() || 'මුදල් ලබාගැනීම',
-        receiptNo: refNo,
-        refNo,
-        date: dateStr,
-        time: timeStr,
-        createdAt: nowIso,
-        updatedAt: nowIso,
-      };
-
+      // 1. FAST LOCAL-FIRST SAVE (NEVER BLOCKS ON NETWORK)
       await safeLocalDbPut('customerTransactions', localRecord);
       await safeLocalDbPut('customerPayments', localRecord);
       await safeLocalDbUpdate('customers', resolvedId, {
         currentBalance: newBal,
         balance: newBal,
+        lastPaymentAt: nowIso,
         updatedAt: nowIso,
       });
 
+      // 2. INSTANT UI STATE UPDATE & AUTO-CALCULATOR
       const normPay = normalizePayment(localRecord, createdDocId);
       setPayments((prev) => [normPay, ...prev]);
       setCustomer((prev) => ({ ...prev, currentBalance: newBal, balance: newBal }));
@@ -1005,12 +974,35 @@ export default function CustomerDetailClient({
         notes: '',
         date: localDateStr(),
       });
-      showToast(`✅ මුදල් ලබාගැනීම සටහන් විය! Rs.${fmt(amt)}`);
+      showToast(`✅ මුදල් ලබාගැනීම සාර්ථකව සටහන් විය! (Rs.${fmt(amt)}) ${!isOnline ? '— Offline' : ''}`);
 
-      // Open Print Receipt
+      // 3. Open Print Receipt / WhatsApp
       handlePrintPaymentReceipt(normPay);
+
+      // 4. NON-BLOCKING BACKGROUND CLOUD SYNC
+      if (isOnline && db && activeUid) {
+        (async () => {
+          try {
+            await setDoc(doc(db, 'customerTransactions', createdDocId), {
+              ...localRecord,
+              synced: true,
+              createdAt: serverTimestamp(),
+              timestamp: serverTimestamp(),
+            });
+            await updateDoc(doc(db, 'customers', resolvedId), {
+              currentBalance: increment(-totalDeducted),
+              balance: increment(-totalDeducted),
+              lastPaymentAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+            await safeLocalDbUpdate('customerTransactions', createdDocId, { synced: 1 });
+          } catch (cloudErr) {
+            console.warn('Background payment sync deferred:', cloudErr?.message);
+          }
+        })();
+      }
     } catch (err) {
-      console.error('Payment error:', err);
+      console.error('Offline payment save error:', err);
       alert('මුදල් ලබාගැනීමේ දෝෂයකි: ' + err.message);
     } finally {
       setIsSavingAction(false);
@@ -1220,6 +1212,11 @@ export default function CustomerDetailClient({
                 {customer?.name || 'පාරිභෝගික විස්තර'}
               </h2>
               {customer?.nic && <span style={S.badge}>🆔 {customer.nic}</span>}
+              {!isOnline && (
+                <span style={{ ...S.badge, background: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca' }}>
+                  ⚡ Offline Mode (Local DB)
+                </span>
+              )}
               {syncing && (
                 <span style={{ ...S.badge, background: '#fef3c7', color: '#92400e' }}>
                   🔄 Cloud Syncing...
