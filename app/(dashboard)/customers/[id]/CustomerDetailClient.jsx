@@ -1,7 +1,7 @@
 'use client';
-
 // app/(dashboard)/customers/[id]/CustomerDetailClient.jsx
 // 🛡️ Strict Active UID Protection · 100% Offline-First Multi-Source Ledger
+// 👤 Edit Customer Profile & Profile Picture (Instant Compressed Base64 Storage)
 // ⚡ Realtime Live Balance Preview & Accurate Current Balance Display
 // 💾 Dual Simultaneous Save: Direct PC Hard Disk (IndexedDB) & Firestore Cloud Sync
 // 🖨️ Direct Integration with components/InvoiceOutputManager.jsx for Printing & WhatsApp (Previous/New Debt 100% Guaranteed)
@@ -169,7 +169,6 @@ const isRecordForCustomer = (rec, idSet, phoneList, nameStr, resolvedCid) => {
       return true;
     }
   }
-
   return false;
 };
 
@@ -217,6 +216,49 @@ const safeLocalDbUpdate = async (tableName, id, changes) => {
   } catch (e) {
     console.warn(`Dexie update notice on ${tableName}:`, e?.message);
   }
+};
+
+/* ════════════════════════════════════════
+   IMAGE RESIZER / COMPRESSOR (OFFLINE CANVAS)
+════════════════════════════════════════ */
+const compressImageFile = (file) => {
+  return new Promise((resolve, reject) => {
+    if (!file) return resolve('');
+    const reader = new FileReader();
+    reader.readAsDataURL(file);
+    reader.onload = (event) => {
+      const img = new Image();
+      img.src = event.target.result;
+      img.onload = () => {
+        const canvas = document.createElement('canvas');
+        const maxDim = 320;
+        let width = img.width;
+        let height = img.height;
+
+        if (width > height) {
+          if (width > maxDim) {
+            height = Math.round((height * maxDim) / width);
+            width = maxDim;
+          }
+        } else {
+          if (height > maxDim) {
+            width = Math.round((width * maxDim) / height);
+            height = maxDim;
+          }
+        }
+
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, width, height);
+        // Clean compact JPEG ~20-30KB
+        const base64Str = canvas.toDataURL('image/jpeg', 0.82);
+        resolve(base64Str);
+      };
+      img.onerror = (err) => reject(err);
+    };
+    reader.onerror = (err) => reject(err);
+  });
 };
 
 /* ════════════════════════════════════════
@@ -418,6 +460,7 @@ export default function CustomerDetailClient({
 
   const [customer, setCustomer] = useState(initialCustomer);
   const initialCustomerRef = useRef(initialCustomer);
+
   const [invoices, setInvoices] = useState([]);
   const [loans, setLoans] = useState([]);
   const [payments, setPayments] = useState([]);
@@ -446,6 +489,20 @@ export default function CustomerDetailClient({
     date: localDateStr(),
   });
 
+  // Modal for Editing Customer Info & Profile Picture
+  const [showEditCustomerModal, setShowEditCustomerModal] = useState(false);
+  const [isSavingCustomer, setIsSavingCustomer] = useState(false);
+  const fileInputRef = useRef(null);
+  const [customerForm, setCustomerForm] = useState({
+    name: '',
+    phone: '',
+    nic: '',
+    address: '',
+    creditLimit: '',
+    notes: '',
+    profilePicture: '',
+  });
+
   const [isSavingAction, setIsSavingAction] = useState(false);
   const [toastMsg, setToastMsg] = useState('');
   const isSyncingInProgressRef = useRef(false);
@@ -454,6 +511,21 @@ export default function CustomerDetailClient({
     setToastMsg(msg);
     setTimeout(() => setToastMsg(''), 3500);
   }, []);
+
+  // Sync Customer Form when Customer Changes or Modal Opens
+  useEffect(() => {
+    if (customer) {
+      setCustomerForm({
+        name: customer.name || '',
+        phone: customer.phone || '',
+        nic: customer.nic || '',
+        address: customer.address || '',
+        creditLimit: customer.creditLimit !== undefined ? customer.creditLimit : '',
+        notes: customer.notes || '',
+        profilePicture: customer.profilePicture || customer.photoUrl || '',
+      });
+    }
+  }, [customer, showEditCustomerModal]);
 
   // Auth State Listener
   useEffect(() => {
@@ -503,6 +575,7 @@ export default function CustomerDetailClient({
             if (custObj && (custObj.synced === 0 || custObj._isPendingSync)) {
               custObj = {
                 ...cloudCust,
+                ...custObj,
                 currentBalance: custObj.currentBalance ?? cloudCust.currentBalance,
                 balance: custObj.balance ?? cloudCust.balance,
                 synced: 0,
@@ -815,12 +888,14 @@ export default function CustomerDetailClient({
     if (!resolvedId || !customer) return;
     setSyncing(true);
     const newBal = ledgerStats.calculatedBalance;
+
     try {
       await safeLocalDbUpdate('customers', resolvedId, {
         currentBalance: newBal,
         balance: newBal,
         updatedAt: new Date().toISOString(),
       });
+
       setCustomer((prev) => ({ ...prev, currentBalance: newBal, balance: newBal }));
       if (onUpdate) onUpdate({ currentBalance: newBal, balance: newBal });
 
@@ -831,6 +906,7 @@ export default function CustomerDetailClient({
           updatedAt: serverTimestamp(),
         }).catch(() => {});
       }
+
       showToast(`✅ ශේෂය සාර්ථකව Reconcile කරන ලදී: Rs. ${fmt(newBal)}`);
     } catch (err) {
       alert('Reconcile Error: ' + err.message);
@@ -840,11 +916,107 @@ export default function CustomerDetailClient({
   };
 
   /* ════════════════════════════════════════
+     4. EDIT CUSTOMER PROFILE & PICTURE (DUAL SIMULTANEOUS SAVE)
+  ════════════════════════════════════════ */
+  const handlePhotoSelect = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    if (!file.type.startsWith('image/')) {
+      alert('කරුණාකර වලංගු ඡායාරූපයක් (Image) තෝරන්න.');
+      return;
+    }
+
+    try {
+      const base64 = await compressImageFile(file);
+      setCustomerForm((prev) => ({ ...prev, profilePicture: base64 }));
+      showToast('📷 ඡායාරූපය සාර්ථකව යොමු විය!');
+    } catch (err) {
+      console.error('Image compression error:', err);
+      alert('ඡායාරූපය සකස් කිරීමේදී දෝෂයක් මතු විය.');
+    }
+  };
+
+  const handleRemovePhoto = () => {
+    setCustomerForm((prev) => ({ ...prev, profilePicture: '' }));
+    if (fileInputRef.current) fileInputRef.current.value = '';
+    showToast('🗑️ ඡායාරූපය ඉවත් කරන ලදී.');
+  };
+
+  const handleSaveCustomerProfile = async (e) => {
+    if (e) e.preventDefault();
+    if (!customerForm.name.trim()) return alert('කරුණාකර පාරිභෝගිකයාගේ නම ඇතුළත් කරන්න.');
+    if (!customerForm.phone.trim()) return alert('කරුණාකර දුරකථන අංකය ඇතුළත් කරන්න.');
+
+    setIsSavingCustomer(true);
+    const nowIso = new Date().toISOString();
+
+    const updatedCustomer = {
+      ...(customer || {}),
+      id: resolvedId,
+      customerId: customer?.customerId || resolvedId,
+      uid: customer?.uid || activeUid || 'local_user',
+      name: customerForm.name.trim(),
+      phone: customerForm.phone.trim(),
+      nic: customerForm.nic.trim(),
+      address: customerForm.address.trim(),
+      creditLimit: toNum(customerForm.creditLimit),
+      notes: customerForm.notes.trim(),
+      profilePicture: customerForm.profilePicture || '',
+      photoUrl: customerForm.profilePicture || '',
+      updatedAt: nowIso,
+      synced: isOnline ? 1 : 0,
+      _isPendingSync: !isOnline,
+    };
+
+    try {
+      if (typeof ensureDbOpen === 'function') {
+        try { await ensureDbOpen(); } catch {}
+      }
+
+      // 1. Save directly to PC Hard Disk (IndexedDB)
+      await safeSaveToLocalTable('customers', updatedCustomer);
+      await safeLocalDbUpdate('customers', resolvedId, updatedCustomer);
+
+      // 2. Simultaneously update Firestore Cloud if Online
+      if (isOnline && db && activeUid) {
+        try {
+          const cloudPayload = {
+            ...updatedCustomer,
+            uid: activeUid,
+            updatedAt: serverTimestamp(),
+          };
+          delete cloudPayload._isPendingSync;
+
+          await setDoc(doc(db, 'customers', resolvedId), cloudPayload, { merge: true });
+          await safeLocalDbUpdate('customers', resolvedId, { synced: 1 });
+        } catch (cloudErr) {
+          console.warn('Customer cloud update deferred:', cloudErr);
+        }
+      }
+
+      // 3. Update React states & Notify Parent
+      setCustomer(updatedCustomer);
+      initialCustomerRef.current = updatedCustomer;
+      if (onUpdate) onUpdate(updatedCustomer);
+
+      setShowEditCustomerModal(false);
+      showToast(`✅ පාරිභෝගික තොරතුරු සාර්ථකව යාවත්කාලීන විය! ${!isOnline ? '— Offline' : ''}`);
+    } catch (err) {
+      console.error('Customer profile save error:', err);
+      alert('පාරිභෝගික තොරතුරු සුරැකීමේ දෝෂයකි: ' + err.message);
+    } finally {
+      setIsSavingCustomer(false);
+    }
+  };
+
+  /* ════════════════════════════════════════
      BACKGROUND QUEUE SYNC (WHEN ONLINE)
   ════════════════════════════════════════ */
   const triggerBackgroundPendingSync = useCallback(async () => {
     if (!db || !activeUid || isSyncingInProgressRef.current) return;
     isSyncingInProgressRef.current = true;
+
     try {
       const unsyncedTxns = await getSafeTableArray('customerTransactions');
       const pending = unsyncedTxns.filter(
@@ -867,7 +1039,6 @@ export default function CustomerDetailClient({
 
             await setDoc(doc(db, 'customerTransactions', item.id), cleanPayload, { merge: true });
             await setDoc(doc(db, 'transactions', item.id), cleanPayload, { merge: true }).catch(() => {});
-
             if (item.type === 'credit' || item.type === 'loan') {
               await setDoc(doc(db, 'loans', item.id), cleanPayload, { merge: true }).catch(() => {});
             } else if (item.type === 'payment') {
@@ -935,6 +1106,7 @@ export default function CustomerDetailClient({
 
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
+
     return () => {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
@@ -942,7 +1114,7 @@ export default function CustomerDetailClient({
   }, [triggerBackgroundPendingSync, loadCustomerData]);
 
   /* ════════════════════════════════════════
-     4. ADD MANUAL LOAN / DEBT (DUAL SIMULTANEOUS SAVE)
+     5. ADD MANUAL LOAN / DEBT (DUAL SIMULTANEOUS SAVE)
   ════════════════════════════════════════ */
   const handleAddLoanSubmit = async (e) => {
     if (e) e.preventDefault();
@@ -1037,7 +1209,6 @@ export default function CustomerDetailClient({
             }),
           ]);
 
-          // Mark local records as synced
           localRecord.synced = 1;
           delete localRecord._isPendingSync;
           await safeLocalDbUpdate('customerTransactions', createdDocId, { synced: 1, _isPendingSync: false });
@@ -1052,8 +1223,8 @@ export default function CustomerDetailClient({
       const normLoan = normalizeLoan(localRecord, createdDocId);
       normLoan.balanceBefore = prevBal;
       normLoan.balanceAfter = newBal;
-
       setLoans((prev) => [normLoan, ...prev]);
+
       setCustomer((prev) => ({ ...prev, currentBalance: newBal, balance: newBal }));
       if (onUpdate) onUpdate({ currentBalance: newBal, balance: newBal });
 
@@ -1072,13 +1243,14 @@ export default function CustomerDetailClient({
   };
 
   /* ════════════════════════════════════════
-     5. RECEIVE CUSTOMER PAYMENT (DUAL SIMULTANEOUS SAVE)
+     6. RECEIVE CUSTOMER PAYMENT (DUAL SIMULTANEOUS SAVE)
   ════════════════════════════════════════ */
   const handleReceivePaymentSubmit = async (e) => {
     if (e) e.preventDefault();
     const amt = toNum(payForm.amount);
     const disc = toNum(payForm.discount);
     const totalDeducted = amt + disc;
+
     if (totalDeducted <= 0) return alert('කරුණාකර ගෙවීම් මුදලක් ඇතුළත් කරන්න.');
 
     setIsSavingAction(true);
@@ -1175,7 +1347,6 @@ export default function CustomerDetailClient({
             }),
           ]);
 
-          // Mark local records as synced
           localRecord.synced = 1;
           delete localRecord._isPendingSync;
           await safeLocalDbUpdate('customerTransactions', createdDocId, { synced: 1, _isPendingSync: false });
@@ -1190,8 +1361,8 @@ export default function CustomerDetailClient({
       const normPay = normalizePayment(localRecord, createdDocId);
       normPay.balanceBefore = prevBal;
       normPay.balanceAfter = newBal;
-
       setPayments((prev) => [normPay, ...prev]);
+
       setCustomer((prev) => ({ ...prev, currentBalance: newBal, balance: newBal }));
       if (onUpdate) onUpdate({ currentBalance: newBal, balance: newBal });
 
@@ -1216,7 +1387,7 @@ export default function CustomerDetailClient({
   };
 
   /* ════════════════════════════════════════
-     6. PRINTING & RECEIPT OUTPUT HANDLERS
+     7. PRINTING & RECEIPT OUTPUT HANDLERS
      (🎯 Bulletproof "පෙර ණය" & "නව ණය" calculation for InvoiceOutputManager)
   ════════════════════════════════════════ */
   const handlePrintInvoice = (inv) => {
@@ -1251,10 +1422,8 @@ export default function CustomerDetailClient({
     const disc = toNum(pay.discount);
     const totalDeducted = amt + disc;
 
-    // Bulletproof Calculation: Snapshot > Ledger Reconstruct
     let prevDebt = 0;
     let newDebt = 0;
-
     if (pay.balanceBefore !== undefined && pay.balanceAfter !== undefined) {
       prevDebt = toNum(pay.balanceBefore);
       newDebt = toNum(pay.balanceAfter);
@@ -1265,7 +1434,6 @@ export default function CustomerDetailClient({
       prevDebt = toNum(pay.balanceBefore);
       newDebt = Math.max(0, prevDebt - totalDeducted);
     } else {
-      // Historical fallback
       newDebt = toNum(ledgerStats.officialBalance);
       prevDebt = newDebt + totalDeducted;
     }
@@ -1296,8 +1464,6 @@ export default function CustomerDetailClient({
       paidAmount: amt,
       amountPaid: amt,
       receivedAmount: amt,
-
-      // 🎯 Exact Previous and New Balance for all InvoiceOutputManager engines
       prevBalance: prevDebt,
       previousBalance: prevDebt,
       prevDebt: prevDebt,
@@ -1307,7 +1473,6 @@ export default function CustomerDetailClient({
       customerPrevBalance: prevDebt,
       customerBalance: prevDebt,
       balanceBefore: prevDebt,
-
       balance: newDebt,
       currentBalance: newDebt,
       newBalance: newDebt,
@@ -1318,7 +1483,6 @@ export default function CustomerDetailClient({
       balanceDue: newDebt,
       dueAmount: newDebt,
       totalDue: newDebt,
-
       customer: {
         id: customer?.id || resolvedId,
         customerId: customer?.customerId || customer?.id || resolvedId,
@@ -1380,17 +1544,14 @@ export default function CustomerDetailClient({
         ? `${pay.notes}\nපෙර ණය: Rs. ${fmt(prevDebt)} | නව ණය: Rs. ${fmt(newDebt)}`
         : `පෙර ණය: Rs. ${fmt(prevDebt)} | නව ණය: Rs. ${fmt(newDebt)}`,
     };
-
     setOutputInvoice(payload);
   };
 
   const handlePrintLoanVoucher = (ln) => {
     const amt = toNum(ln.amount);
 
-    // Bulletproof Calculation: Snapshot > Ledger Reconstruct
     let prevDebt = 0;
     let newDebt = 0;
-
     if (ln.balanceBefore !== undefined && ln.balanceAfter !== undefined) {
       prevDebt = toNum(ln.balanceBefore);
       newDebt = toNum(ln.balanceAfter);
@@ -1401,7 +1562,6 @@ export default function CustomerDetailClient({
       prevDebt = toNum(ln.balanceBefore);
       newDebt = prevDebt + amt;
     } else {
-      // Historical fallback
       newDebt = toNum(ledgerStats.officialBalance);
       prevDebt = Math.max(0, newDebt - amt);
     }
@@ -1430,8 +1590,6 @@ export default function CustomerDetailClient({
       payAmount: 0,
       paidAmount: 0,
       creditAmount: amt,
-
-      // 🎯 Exact Previous and New Balance for all InvoiceOutputManager engines
       prevBalance: prevDebt,
       previousBalance: prevDebt,
       prevDebt: prevDebt,
@@ -1441,7 +1599,6 @@ export default function CustomerDetailClient({
       customerPrevBalance: prevDebt,
       customerBalance: prevDebt,
       balanceBefore: prevDebt,
-
       balance: newDebt,
       currentBalance: newDebt,
       newBalance: newDebt,
@@ -1452,7 +1609,6 @@ export default function CustomerDetailClient({
       balanceDue: newDebt,
       dueAmount: newDebt,
       totalDue: newDebt,
-
       customer: {
         id: customer?.id || resolvedId,
         customerId: customer?.customerId || customer?.id || resolvedId,
@@ -1502,7 +1658,6 @@ export default function CustomerDetailClient({
         ? `${ln.notes}\nපෙර ණය: Rs. ${fmt(prevDebt)} | නව ණය: Rs. ${fmt(newDebt)}`
         : `පෙර ණය: Rs. ${fmt(prevDebt)} | නව ණය: Rs. ${fmt(newDebt)}`,
     };
-
     setOutputInvoice(payload);
   };
 
@@ -1565,7 +1720,7 @@ export default function CustomerDetailClient({
   };
 
   /* ════════════════════════════════════════
-     7. COMBINED TIMELINE
+     8. COMBINED TIMELINE
   ════════════════════════════════════════ */
   const combinedTimeline = useMemo(() => {
     const list = [
@@ -1617,27 +1772,46 @@ export default function CustomerDetailClient({
       {/* ── TOP CUSTOMER PROFILE CARD ── */}
       <div style={S.profileCard}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap' }}>
-          {customer?.profilePicture || customer?.photoUrl ? (
-            <img
-              src={customer.profilePicture || customer.photoUrl}
-              alt=""
-              style={{
-                width: 64,
-                height: 64,
-                borderRadius: '50%',
-                objectFit: 'cover',
-                border: '3px solid #3b82f6',
-              }}
-            />
-          ) : (
-            <div style={S.avatarPlaceholder}>{(customer?.name || 'C')[0].toUpperCase()}</div>
-          )}
+          
+          {/* Avatar with Click to Change/Edit */}
+          <div
+            onClick={() => setShowEditCustomerModal(true)}
+            title="ඡායාරූපය සහ තොරතුරු සංස්කරණය කිරීමට ක්ලික් කරන්න"
+            style={{ position: 'relative', cursor: 'pointer', flexShrink: 0 }}
+          >
+            {customer?.profilePicture || customer?.photoUrl ? (
+              <img
+                src={customer.profilePicture || customer.photoUrl}
+                alt={customer?.name || 'Customer'}
+                style={{
+                  width: 68,
+                  height: 68,
+                  borderRadius: '50%',
+                  objectFit: 'cover',
+                  border: '3px solid #3b82f6',
+                  boxShadow: '0 4px 10px rgba(0,0,0,0.12)',
+                }}
+              />
+            ) : (
+              <div style={S.avatarPlaceholder}>{(customer?.name || 'C')[0].toUpperCase()}</div>
+            )}
+            <div style={S.avatarCameraBadge} title="Edit Photo">📷</div>
+          </div>
 
           <div style={{ flex: 1, minWidth: 220 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
               <h2 style={{ margin: 0, fontSize: 22, fontWeight: 900, color: '#0f172a' }}>
                 {customer?.name || 'පාරිභෝගික විස්තර'}
               </h2>
+
+              <button
+                onClick={() => setShowEditCustomerModal(true)}
+                style={S.btnEditProfile}
+                title="පාරිභෝගික තොරතුරු සංස්කරණය කරන්න"
+              >
+                ✏️ සංස්කරණය
+              </button>
+
               {customer?.nic && <span style={S.badge}>🆔 {customer.nic}</span>}
               {!isOnline && (
                 <span style={{ ...S.badge, background: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca' }}>
@@ -1658,6 +1832,9 @@ export default function CustomerDetailClient({
                 </span>
               )}
               {customer?.address && <span>📍 {customer.address}</span>}
+              {customer?.creditLimit > 0 && (
+                <span>🛡️ ණය සීමාව: <strong>Rs. {fmt(customer.creditLimit)}</strong></span>
+              )}
             </div>
           </div>
 
@@ -1811,6 +1988,7 @@ export default function CustomerDetailClient({
                   const isInv = item.entryType === 'invoice';
                   const isLoan = item.entryType === 'loan';
                   const isPay = item.entryType === 'payment';
+
                   return (
                     <tr key={item.id || idx} style={S.tr}>
                       <td style={S.td}>
@@ -1842,22 +2020,16 @@ export default function CustomerDetailClient({
                           {item.notes || (isInv ? `${item.items?.length || 0} අයිතම` : '-')}
                         </div>
                       </td>
-
-                      {/* Debt Added (+) */}
                       <td style={{ ...S.td, textAlign: 'right', fontWeight: 800, color: '#dc2626' }}>
                         {isInv && item.netAmount > 0 && `+Rs. ${fmt(item.netAmount)}`}
                         {isLoan && item.amount > 0 && `+Rs. ${fmt(item.amount)}`}
                         {isPay && '-'}
                       </td>
-
-                      {/* Payment Received (-) */}
                       <td style={{ ...S.td, textAlign: 'right', fontWeight: 800, color: '#16a34a' }}>
                         {isPay && `-Rs. ${fmt(item.amount)}`}
                         {isInv && item.payAmount > 0 && `-Rs. ${fmt(item.payAmount)} (Counter)`}
                         {isLoan && '-'}
                       </td>
-
-                      {/* Action */}
                       <td style={{ ...S.td, textAlign: 'center' }}>
                         {isInv && (
                           <button onClick={() => handlePrintInvoice(item)} style={S.actionBtn}>
@@ -2036,6 +2208,181 @@ export default function CustomerDetailClient({
           </table>
         )}
       </div>
+
+      {/* ── MODAL: EDIT CUSTOMER DETAILS & PROFILE PICTURE ── */}
+      {showEditCustomerModal && (
+        <div style={S.modalOverlay}>
+          <div style={{ ...S.modalBox, maxWidth: 520, maxHeight: '90vh', overflowY: 'auto' }}>
+            <div style={S.modalHead}>
+              <h3 style={{ margin: 0, fontSize: 18, color: '#0f172a' }}>
+                ✏️ පාරිභෝගික තොරතුරු සංස්කරණය (Edit Customer)
+              </h3>
+              <button onClick={() => setShowEditCustomerModal(false)} style={S.closeModalBtn}>
+                ✕
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveCustomerProfile} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              
+              {/* Photo Upload & Preview Section */}
+              <div style={S.photoSectionBox}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 16 }}>
+                  {customerForm.profilePicture ? (
+                    <img
+                      src={customerForm.profilePicture}
+                      alt="Profile Preview"
+                      style={{
+                        width: 72,
+                        height: 72,
+                        borderRadius: '50%',
+                        objectFit: 'cover',
+                        border: '3px solid #3b82f6',
+                      }}
+                    />
+                  ) : (
+                    <div style={{ ...S.avatarPlaceholder, width: 72, height: 72, fontSize: 28 }}>
+                      {(customerForm.name || 'C')[0]?.toUpperCase() || 'C'}
+                    </div>
+                  )}
+
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8, flex: 1 }}>
+                    <div style={{ fontSize: 13, fontWeight: 800, color: '#1e293b' }}>
+                      පාරිභෝගික ඡායාරූපය (Profile Photo)
+                    </div>
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        onClick={() => fileInputRef.current?.click()}
+                        style={S.btnUploadPhoto}
+                      >
+                        📷 ඡායාරූපය තෝරන්න
+                      </button>
+                      {customerForm.profilePicture && (
+                        <button
+                          type="button"
+                          onClick={handleRemovePhoto}
+                          style={S.btnRemovePhoto}
+                        >
+                          🗑️ ඉවත් කරන්න
+                        </button>
+                      )}
+                    </div>
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept="image/*"
+                      onChange={handlePhotoSelect}
+                      style={{ display: 'none' }}
+                    />
+                    <div style={{ fontSize: 11, color: '#64748b' }}>
+                      * කුඩා ඡායාරූපයක් ස්වයංක්‍රීයව සකස් වේ (Offline/Cloud Safe)
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Form Fields */}
+              <div>
+                <label style={S.label}>පාරිභෝගිකයාගේ නම (Customer Name) *</label>
+                <input
+                  type="text"
+                  required
+                  placeholder="නම ඇතුළත් කරන්න"
+                  value={customerForm.name}
+                  onChange={(e) => setCustomerForm({ ...customerForm, name: e.target.value })}
+                  style={S.input}
+                />
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                <div>
+                  <label style={S.label}>දුරකථන අංකය (Phone) *</label>
+                  <input
+                    type="tel"
+                    required
+                    placeholder="07XXXXXXXX"
+                    value={customerForm.phone}
+                    onChange={(e) => setCustomerForm({ ...customerForm, phone: e.target.value })}
+                    style={S.input}
+                  />
+                </div>
+                <div>
+                  <label style={S.label}>ජාතික හැඳුනුම්පත (NIC)</label>
+                  <input
+                    type="text"
+                    placeholder="NIC අංකය"
+                    value={customerForm.nic}
+                    onChange={(e) => setCustomerForm({ ...customerForm, nic: e.target.value })}
+                    style={S.input}
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label style={S.label}>ලිපිනය (Address)</label>
+                <input
+                  type="text"
+                  placeholder="පාරිභෝගික ලිපිනය"
+                  value={customerForm.address}
+                  onChange={(e) => setCustomerForm({ ...customerForm, address: e.target.value })}
+                  style={S.input}
+                />
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                <div>
+                  <label style={S.label}>ණය සීමාව (Credit Limit Rs.)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    placeholder="0.00"
+                    value={customerForm.creditLimit}
+                    onChange={(e) => setCustomerForm({ ...customerForm, creditLimit: e.target.value })}
+                    style={S.input}
+                  />
+                </div>
+                <div>
+                  <label style={S.label}>පාරිභෝගික ID</label>
+                  <input
+                    type="text"
+                    disabled
+                    value={customer?.customerId || resolvedId}
+                    style={{ ...S.input, background: '#f8fafc', color: '#94a3b8' }}
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label style={S.label}>සටහන් (Notes / Remarks)</label>
+                <textarea
+                  rows={2}
+                  placeholder="අමතර සටහන් තිබේ නම් ඇතුළත් කරන්න..."
+                  value={customerForm.notes}
+                  onChange={(e) => setCustomerForm({ ...customerForm, notes: e.target.value })}
+                  style={{ ...S.input, resize: 'vertical' }}
+                />
+              </div>
+
+              <div style={{ display: 'flex', gap: 10, marginTop: 8 }}>
+                <button
+                  type="button"
+                  onClick={() => setShowEditCustomerModal(false)}
+                  style={S.btnCancel}
+                >
+                  අවලංගු කරන්න
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSavingCustomer}
+                  style={S.btnSaveCustomer}
+                >
+                  {isSavingCustomer ? 'සුරකිමින්...' : '💾 තොරතුරු සුරකින්න'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {/* ── MODAL 1: ADD MANUAL DEBT / LOAN ── */}
       {showAddLoanModal && (
@@ -2284,17 +2631,43 @@ const S = {
     marginBottom: 16,
   },
   avatarPlaceholder: {
-    width: 60,
-    height: 60,
+    width: 68,
+    height: 68,
     borderRadius: '50%',
     background: 'linear-gradient(135deg,#3b82f6,#2563eb)',
     color: '#ffffff',
-    fontSize: 24,
+    fontSize: 26,
     fontWeight: 900,
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'center',
     boxShadow: '0 4px 10px rgba(37,99,235,0.25)',
+  },
+  avatarCameraBadge: {
+    position: 'absolute',
+    bottom: -2,
+    right: -2,
+    background: '#ffffff',
+    borderRadius: '50%',
+    width: 24,
+    height: 24,
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    fontSize: 12,
+    border: '1.5px solid #cbd5e1',
+    boxShadow: '0 2px 4px rgba(0,0,0,0.1)',
+  },
+  btnEditProfile: {
+    padding: '4px 10px',
+    background: '#f1f5f9',
+    color: '#334155',
+    border: '1px solid #cbd5e1',
+    borderRadius: 8,
+    fontSize: 12,
+    fontWeight: 800,
+    cursor: 'pointer',
+    transition: 'all 0.15s ease',
   },
   badge: {
     background: '#f1f5f9',
@@ -2441,10 +2814,38 @@ const S = {
     fontSize: 14,
     boxSizing: 'border-box',
     outline: 'none',
+    fontFamily: 'inherit',
   },
   btnCancel: { flex: 1, padding: 12, background: '#f1f5f9', border: 'none', borderRadius: 10, color: '#64748b', fontWeight: 800, cursor: 'pointer' },
   btnSaveLoan: { flex: 1, padding: 12, background: 'linear-gradient(135deg,#f97316,#ea580c)', border: 'none', borderRadius: 10, color: '#ffffff', fontWeight: 800, cursor: 'pointer' },
   btnSavePay: { flex: 1, padding: 12, background: 'linear-gradient(135deg,#10b981,#059669)', border: 'none', borderRadius: 10, color: '#ffffff', fontWeight: 800, cursor: 'pointer' },
+  btnSaveCustomer: { flex: 1, padding: 12, background: 'linear-gradient(135deg,#2563eb,#1d4ed8)', border: 'none', borderRadius: 10, color: '#ffffff', fontWeight: 800, cursor: 'pointer' },
+  photoSectionBox: {
+    padding: 14,
+    background: '#f8fafc',
+    borderRadius: 12,
+    border: '1px solid #e2e8f0',
+  },
+  btnUploadPhoto: {
+    padding: '6px 12px',
+    background: '#2563eb',
+    color: '#ffffff',
+    border: 'none',
+    borderRadius: 8,
+    fontWeight: 800,
+    fontSize: 12,
+    cursor: 'pointer',
+  },
+  btnRemovePhoto: {
+    padding: '6px 12px',
+    background: '#fee2e2',
+    color: '#dc2626',
+    border: '1px solid #fecaca',
+    borderRadius: 8,
+    fontWeight: 800,
+    fontSize: 12,
+    cursor: 'pointer',
+  },
   previewCard: {
     background: '#fff7ed',
     border: '1.5px solid #fed7aa',
