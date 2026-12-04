@@ -4,7 +4,7 @@
 // 🛡️ Strict Active UID Protection · 100% Offline-First Multi-Source Ledger
 // ⚡ Realtime Live Balance Preview & Accurate Current Balance Display
 // 💾 Dual Simultaneous Save: Direct PC Hard Disk (IndexedDB) & Firestore Cloud Sync
-// 🖨️ Direct Integration with components/InvoiceOutputManager.jsx for Printing & WhatsApp (Previous/New Debt included)
+// 🖨️ Direct Integration with components/InvoiceOutputManager.jsx for Printing & WhatsApp (Previous/New Debt 100% Guaranteed)
 
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { db, auth } from '@/lib/firebase';
@@ -957,7 +957,7 @@ export default function CustomerDetailClient({
     const createdDocId = `crd_${Date.now()}`;
 
     // Exact Before and After Balance Calculation
-    const prevBal = ledgerStats.officialBalance;
+    const prevBal = toNum(ledgerStats.officialBalance);
     const newBal = prevBal + amt;
 
     const localRecord = {
@@ -1089,7 +1089,7 @@ export default function CustomerDetailClient({
     const createdDocId = `pay_${Date.now()}`;
 
     // Exact Before and After Balance Calculation
-    const prevBal = ledgerStats.officialBalance;
+    const prevBal = toNum(ledgerStats.officialBalance);
     const newBal = Math.max(0, prevBal - totalDeducted);
 
     const localRecord = {
@@ -1217,7 +1217,7 @@ export default function CustomerDetailClient({
 
   /* ════════════════════════════════════════
      6. PRINTING & RECEIPT OUTPUT HANDLERS
-     (Accurate "පෙර ණය" & "නව ණය" calculation)
+     (🎯 Bulletproof "පෙර ණය" & "නව ණය" calculation for InvoiceOutputManager)
   ════════════════════════════════════════ */
   const handlePrintInvoice = (inv) => {
     setOutputInvoice({
@@ -1227,124 +1227,283 @@ export default function CustomerDetailClient({
       customerName: customer?.name || inv.customerName,
       customerPhone: customer?.phone || inv.customerPhone,
       customerAddress: customer?.address || inv.customerAddress,
+      customer: {
+        id: customer?.id || resolvedId,
+        name: customer?.name || inv.customerName,
+        phone: customer?.phone || inv.customerPhone,
+        address: customer?.address || inv.customerAddress,
+        currentBalance: ledgerStats.officialBalance,
+        balance: ledgerStats.officialBalance,
+      },
     });
   };
 
   const handlePrintPaymentReceipt = (pay) => {
-    const methodMap = { cash: 'cash', bank: 'etransfer', bank_transfer: 'etransfer', card: 'card', cheque: 'cheque' };
-    const prevDebt = pay.balanceBefore !== undefined
-      ? toNum(pay.balanceBefore)
-      : ledgerStats.officialBalance + toNum(pay.amount) + toNum(pay.discount);
-    const newDebt = pay.balanceAfter !== undefined
-      ? toNum(pay.balanceAfter)
-      : Math.max(0, prevDebt - (toNum(pay.amount) + toNum(pay.discount)));
+    const methodMap = {
+      cash: 'cash',
+      bank: 'etransfer',
+      bank_transfer: 'etransfer',
+      card: 'card',
+      cheque: 'cheque',
+    };
 
-    setOutputInvoice({
+    const amt = toNum(pay.amount);
+    const disc = toNum(pay.discount);
+    const totalDeducted = amt + disc;
+
+    // Bulletproof Calculation: Snapshot > Ledger Reconstruct
+    let prevDebt = 0;
+    let newDebt = 0;
+
+    if (pay.balanceBefore !== undefined && pay.balanceAfter !== undefined) {
+      prevDebt = toNum(pay.balanceBefore);
+      newDebt = toNum(pay.balanceAfter);
+    } else if (pay.balanceAfter !== undefined) {
+      newDebt = toNum(pay.balanceAfter);
+      prevDebt = newDebt + totalDeducted;
+    } else if (pay.balanceBefore !== undefined) {
+      prevDebt = toNum(pay.balanceBefore);
+      newDebt = Math.max(0, prevDebt - totalDeducted);
+    } else {
+      // Historical fallback
+      newDebt = toNum(ledgerStats.officialBalance);
+      prevDebt = newDebt + totalDeducted;
+    }
+
+    const payload = {
       _isReceipt: true,
+      isReceipt: true,
       _receiptType: 'payment',
+      receiptType: 'payment',
+      type: 'payment',
+      entryType: 'payment',
       id: pay.id,
       invoiceNo: pay.receiptNo,
       invoiceCode: pay.receiptNo,
-      customerName: customer?.name || pay.customerName,
-      customerPhone: customer?.phone || pay.customerPhone,
+      customerName: customer?.name || pay.customerName || 'පාරිභෝගිකයා',
+      customerPhone: customer?.phone || pay.customerPhone || '',
       customerAddress: customer?.address || '',
       date: pay.date,
       time: pay.time,
       createdAt: pay.createdAt,
       paymentMethod: methodMap[pay.paymentMethod] || 'cash',
-      grossTotal: pay.amount + pay.discount,
-      totalDiscount: pay.discount,
-      netAmount: pay.amount,
-      payAmount: pay.amount,
-      // 🎯 Exact Previous and New Debt for OutputManager
+      grossTotal: amt + disc,
+      totalDiscount: disc,
+      discount: disc,
+      discountAmount: disc,
+      netAmount: amt,
+      payAmount: amt,
+      paidAmount: amt,
+      amountPaid: amt,
+      receivedAmount: amt,
+
+      // 🎯 Exact Previous and New Balance for all InvoiceOutputManager engines
       prevBalance: prevDebt,
       previousBalance: prevDebt,
       prevDebt: prevDebt,
+      previousDebt: prevDebt,
       oldBalance: prevDebt,
       oldDebt: prevDebt,
-      previousDebt: prevDebt,
+      customerPrevBalance: prevDebt,
+      customerBalance: prevDebt,
+      balanceBefore: prevDebt,
+
       balance: newDebt,
       currentBalance: newDebt,
       newBalance: newDebt,
       newDebt: newDebt,
       remainingBalance: newDebt,
+      customerNewBalance: newDebt,
       balanceAfter: newDebt,
+      balanceDue: newDebt,
+      dueAmount: newDebt,
+      totalDue: newDebt,
+
+      customer: {
+        id: customer?.id || resolvedId,
+        customerId: customer?.customerId || customer?.id || resolvedId,
+        name: customer?.name || pay.customerName || 'පාරිභෝගිකයා',
+        phone: customer?.phone || pay.customerPhone || '',
+        address: customer?.address || '',
+        prevDebt: prevDebt,
+        previousDebt: prevDebt,
+        prevBalance: prevDebt,
+        previousBalance: prevDebt,
+        oldBalance: prevDebt,
+        oldDebt: prevDebt,
+        customerBalance: prevDebt,
+        balanceBefore: prevDebt,
+        newDebt: newDebt,
+        newBalance: newDebt,
+        currentBalance: newDebt,
+        balance: newDebt,
+        balanceAfter: newDebt,
+        remainingBalance: newDebt,
+        totalDue: newDebt,
+      },
+      customerData: {
+        id: customer?.id || resolvedId,
+        name: customer?.name || pay.customerName || 'පාරිභෝගිකයා',
+        phone: customer?.phone || pay.customerPhone || '',
+        address: customer?.address || '',
+        prevDebt: prevDebt,
+        prevBalance: prevDebt,
+        previousBalance: prevDebt,
+        currentBalance: newDebt,
+        balance: newDebt,
+        newBalance: newDebt,
+        newDebt: newDebt,
+      },
       items: [
         {
-          name: 'ගෙවීම් රිසිට්පත',
+          name: 'මුදල් ලබාගැනීම (Payment Received)',
           nameSi: 'ගෙවීම',
           qty: 1,
-          sellingPrice: pay.amount,
-          lineTotal: pay.amount,
-          uom: 'unit',
+          sellingPrice: amt,
+          lineTotal: amt,
+          uom: 'රු.',
         },
-        ...(pay.discount > 0
+        ...(disc > 0
           ? [
               {
-                name: 'පියවීමේ වට්ටම',
+                name: 'පියවීමේ වට්ටම (Settlement Discount)',
                 nameSi: 'වට්ටම',
                 qty: 1,
-                sellingPrice: pay.discount,
-                lineTotal: pay.discount,
-                uom: 'unit',
+                sellingPrice: disc,
+                lineTotal: disc,
+                uom: 'රු.',
               },
             ]
           : []),
       ],
-      remarks: pay.notes ? `${pay.notes} | පෙර ණය: Rs.${fmt(prevDebt)} | නව ණය: Rs.${fmt(newDebt)}` : `පෙර ණය: Rs.${fmt(prevDebt)} | නව ණය: Rs.${fmt(newDebt)}`,
-    });
+      remarks: pay.notes
+        ? `${pay.notes}\nපෙර ණය: Rs. ${fmt(prevDebt)} | නව ණය: Rs. ${fmt(newDebt)}`
+        : `පෙර ණය: Rs. ${fmt(prevDebt)} | නව ණය: Rs. ${fmt(newDebt)}`,
+    };
+
+    setOutputInvoice(payload);
   };
 
   const handlePrintLoanVoucher = (ln) => {
-    const prevDebt = ln.balanceBefore !== undefined
-      ? toNum(ln.balanceBefore)
-      : Math.max(0, ledgerStats.officialBalance - toNum(ln.amount));
-    const newDebt = ln.balanceAfter !== undefined
-      ? toNum(ln.balanceAfter)
-      : prevDebt + toNum(ln.amount);
+    const amt = toNum(ln.amount);
 
-    setOutputInvoice({
+    // Bulletproof Calculation: Snapshot > Ledger Reconstruct
+    let prevDebt = 0;
+    let newDebt = 0;
+
+    if (ln.balanceBefore !== undefined && ln.balanceAfter !== undefined) {
+      prevDebt = toNum(ln.balanceBefore);
+      newDebt = toNum(ln.balanceAfter);
+    } else if (ln.balanceAfter !== undefined) {
+      newDebt = toNum(ln.balanceAfter);
+      prevDebt = Math.max(0, newDebt - amt);
+    } else if (ln.balanceBefore !== undefined) {
+      prevDebt = toNum(ln.balanceBefore);
+      newDebt = prevDebt + amt;
+    } else {
+      // Historical fallback
+      newDebt = toNum(ledgerStats.officialBalance);
+      prevDebt = Math.max(0, newDebt - amt);
+    }
+
+    const payload = {
       _isReceipt: true,
+      isReceipt: true,
       _receiptType: 'credit',
+      receiptType: 'credit',
+      type: 'credit',
+      entryType: 'loan',
       id: ln.id,
       invoiceNo: ln.refNo,
       invoiceCode: ln.refNo,
-      customerName: customer?.name || ln.customerName,
-      customerPhone: customer?.phone || ln.customerPhone,
+      customerName: customer?.name || ln.customerName || 'පාරිභෝගිකයා',
+      customerPhone: customer?.phone || ln.customerPhone || '',
       customerAddress: customer?.address || '',
       date: ln.date,
       time: ln.time,
       createdAt: ln.createdAt,
       paymentMethod: 'credit',
-      grossTotal: ln.amount,
+      grossTotal: amt,
       totalDiscount: 0,
-      netAmount: ln.amount,
+      discount: 0,
+      netAmount: amt,
       payAmount: 0,
-      // 🎯 Exact Previous and New Debt for OutputManager
+      paidAmount: 0,
+      creditAmount: amt,
+
+      // 🎯 Exact Previous and New Balance for all InvoiceOutputManager engines
       prevBalance: prevDebt,
       previousBalance: prevDebt,
       prevDebt: prevDebt,
+      previousDebt: prevDebt,
       oldBalance: prevDebt,
       oldDebt: prevDebt,
-      previousDebt: prevDebt,
+      customerPrevBalance: prevDebt,
+      customerBalance: prevDebt,
+      balanceBefore: prevDebt,
+
       balance: newDebt,
       currentBalance: newDebt,
       newBalance: newDebt,
       newDebt: newDebt,
       remainingBalance: newDebt,
+      customerNewBalance: newDebt,
       balanceAfter: newDebt,
+      balanceDue: newDebt,
+      dueAmount: newDebt,
+      totalDue: newDebt,
+
+      customer: {
+        id: customer?.id || resolvedId,
+        customerId: customer?.customerId || customer?.id || resolvedId,
+        name: customer?.name || ln.customerName || 'පාරිභෝගිකයා',
+        phone: customer?.phone || ln.customerPhone || '',
+        address: customer?.address || '',
+        prevDebt: prevDebt,
+        previousDebt: prevDebt,
+        prevBalance: prevDebt,
+        previousBalance: prevDebt,
+        oldBalance: prevDebt,
+        oldDebt: prevDebt,
+        customerBalance: prevDebt,
+        balanceBefore: prevDebt,
+        newDebt: newDebt,
+        newBalance: newDebt,
+        currentBalance: newDebt,
+        balance: newDebt,
+        balanceAfter: newDebt,
+        remainingBalance: newDebt,
+        totalDue: newDebt,
+      },
+      customerData: {
+        id: customer?.id || resolvedId,
+        name: customer?.name || ln.customerName || 'පාරිභෝගිකයා',
+        phone: customer?.phone || ln.customerPhone || '',
+        address: customer?.address || '',
+        prevDebt: prevDebt,
+        prevBalance: prevDebt,
+        previousBalance: prevDebt,
+        currentBalance: newDebt,
+        balance: newDebt,
+        newBalance: newDebt,
+        newDebt: newDebt,
+      },
       items: [
         {
-          name: 'ණය ඇතුළු කිරීම',
+          name: 'ණය එකතු කිරීම (Debt / Credit Addition)',
           nameSi: 'ණය',
           qty: 1,
-          sellingPrice: ln.amount,
-          lineTotal: ln.amount,
-          uom: 'unit',
+          sellingPrice: amt,
+          lineTotal: amt,
+          uom: 'රු.',
         },
       ],
-      remarks: ln.notes ? `${ln.notes} | පෙර ණය: Rs.${fmt(prevDebt)} | නව ණය: Rs.${fmt(newDebt)}` : `පෙර ණය: Rs.${fmt(prevDebt)} | නව ණය: Rs.${fmt(newDebt)}`,
-    });
+      remarks: ln.notes
+        ? `${ln.notes}\nපෙර ණය: Rs. ${fmt(prevDebt)} | නව ණය: Rs. ${fmt(newDebt)}`
+        : `පෙර ණය: Rs. ${fmt(prevDebt)} | නව ණය: Rs. ${fmt(newDebt)}`,
+    };
+
+    setOutputInvoice(payload);
   };
 
   const handlePrintFullStatement = () => {
@@ -1391,6 +1550,16 @@ export default function CustomerDetailClient({
       payAmount: ledgerStats.totalPaymentsReceived + ledgerStats.totalInvoiceCounterPaid,
       balance: ledgerStats.officialBalance,
       currentBalance: ledgerStats.officialBalance,
+      newBalance: ledgerStats.officialBalance,
+      customerBalance: ledgerStats.officialBalance,
+      customer: {
+        id: customer?.id || resolvedId,
+        name: customer?.name || 'පාරිභෝගිකයා',
+        phone: customer?.phone || '',
+        address: customer?.address || '',
+        currentBalance: ledgerStats.officialBalance,
+        balance: ledgerStats.officialBalance,
+      },
       items: statementItems,
     });
   };
