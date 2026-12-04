@@ -1,8 +1,9 @@
 'use client';
-
 // app/(dashboard)/customers/[id]/CustomerDetailClient.jsx
 // 🛡️ Strict Active UID Protection · Multi-Collection Resilient Ledger
-// ⚡ Auto-Detects: Invoices + Debts/Loans + Portal Payments + POS Settlements + Manual Cash Receipts
+// ⚡ Auto-Detects: Invoices + Debts/Loans/Credits + Portal Payments + POS Settlements + Manual Cash Receipts
+// 🚀 FIXED: "Cannot read properties of undefined (reading 'put')" via Safe Dexie Operations
+// 🔗 Fully Aligned with components/Customers.jsx (customerTransactions & cashTransactions)
 // 🖨️ Direct Integration with components/InvoiceOutputManager.jsx for Printing & WhatsApp
 
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
@@ -12,18 +13,23 @@ import {
   doc,
   getDocs,
   getDoc,
+  addDoc,
   setDoc,
   updateDoc,
   query,
   where,
   serverTimestamp,
   increment,
+  Timestamp,
 } from 'firebase/firestore';
 import { onAuthStateChanged } from 'firebase/auth';
 import { useRouter } from 'next/navigation';
 import { useUserAuth } from '@/context/UserContext';
-import localDb, { ensureDbOpen } from '@/lib/localDb';
+import localDbModule, { localDb as namedDb, ensureDbOpen } from '@/lib/localDb';
 import InvoiceOutputManager from '@/components/InvoiceOutputManager';
+
+// Safe Local DB Instance
+const localDb = localDbModule || namedDb || {};
 
 /* ════════════════════════════════════════
    NUMBER & UNIVERSAL DATE/TIME PARSERS
@@ -40,6 +46,18 @@ const fmt = (v) =>
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   });
+
+const pad2 = (n) => String(n).padStart(2, '0');
+
+const nowHHMM24 = () => {
+  const d = new Date();
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+};
+
+const localDateStr = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+};
 
 const getTsMs = (ts) => {
   if (!ts) return 0;
@@ -88,9 +106,10 @@ const fmtTime = (ts) => {
 
 const parseRecordDateTime = (raw) => {
   let tsMs = 0;
-
   if (raw.timestamp && typeof raw.timestamp === 'number') {
     tsMs = raw.timestamp;
+  } else if (raw.timestamp?.seconds) {
+    tsMs = raw.timestamp.seconds * 1000;
   }
   if (!tsMs && raw.createdAt) {
     tsMs = getTsMs(raw.createdAt);
@@ -98,7 +117,6 @@ const parseRecordDateTime = (raw) => {
   if (!tsMs && raw.updatedAt) tsMs = getTsMs(raw.updatedAt);
   if (!tsMs && raw.syncedAt) tsMs = getTsMs(raw.syncedAt);
   if (!tsMs && raw.transDate) tsMs = getTsMs(raw.transDate);
-
   if (!tsMs && raw.date) {
     const dStr = String(raw.date).trim();
     const tStr = String(raw.time || '00:00').trim();
@@ -113,14 +131,11 @@ const parseRecordDateTime = (raw) => {
 
   let dateFormatted = raw.date || '';
   let timeFormatted = raw.time || '';
-
   if (tsMs) {
     dateFormatted = fmtDate(tsMs);
     timeFormatted = timeFormatted || fmtTime(tsMs);
   }
-
   if (!dateFormatted) dateFormatted = '-';
-
   return { tsMs, date: dateFormatted, time: timeFormatted };
 };
 
@@ -129,7 +144,6 @@ const normalizePhone = (p) => String(p || '').replace(/\D/g, '').slice(-9);
 // Resilient Customer Matching
 const isRecordForCustomer = (rec, idSet, phoneList, nameStr) => {
   if (!rec) return false;
-
   const recCusId = String(
     rec.customerId ||
     rec.customer_id ||
@@ -140,9 +154,7 @@ const isRecordForCustomer = (rec, idSet, phoneList, nameStr) => {
     rec.customerRef ||
     ''
   ).trim();
-
   if (recCusId && idSet.has(recCusId)) return true;
-
   const rawP = rec.customerPhone || rec.phone || rec.mobile || rec.partyPhone || rec.telephone || '';
   const recPhone = normalizePhone(rawP);
   if (recPhone && recPhone.length >= 7) {
@@ -150,18 +162,16 @@ const isRecordForCustomer = (rec, idSet, phoneList, nameStr) => {
       return true;
     }
   }
-
   if (nameStr && nameStr.length >= 3) {
     const recName = String(rec.customerName || rec.customer || rec.name || rec.partyName || '').trim().toLowerCase();
     if (recName && (recName === nameStr || recName.includes(nameStr) || nameStr.includes(recName))) {
       return true;
     }
   }
-
   return false;
 };
 
-// Safe Dexie Reader
+// 🛡️ SAFE DEXIE ACCESS HELPERS (NEVER CRASHES IF TABLE IS UNDEFINED)
 const getSafeTableArray = async (tableName) => {
   try {
     if (localDb && localDb[tableName] && typeof localDb[tableName].toArray === 'function') {
@@ -173,15 +183,34 @@ const getSafeTableArray = async (tableName) => {
   return [];
 };
 
+const safeLocalDbPut = async (tableName, record) => {
+  try {
+    if (localDb && localDb[tableName] && typeof localDb[tableName].put === 'function') {
+      await localDb[tableName].put(record);
+    }
+  } catch (e) {
+    console.warn(`Dexie put notice on ${tableName}:`, e?.message);
+  }
+};
+
+const safeLocalDbUpdate = async (tableName, id, changes) => {
+  try {
+    if (localDb && localDb[tableName] && typeof localDb[tableName].update === 'function') {
+      await localDb[tableName].update(id, changes);
+    }
+  } catch (e) {
+    console.warn(`Dexie update notice on ${tableName}:`, e?.message);
+  }
+};
+
 /* ════════════════════════════════════════
-   NORMALIZATION FOR INVOICES, LOANS & PAYMENTS
+   NORMALIZERS
 ════════════════════════════════════════ */
 const normalizeInvoice = (raw, id) => {
   const net = toNum(raw.netAmount || raw.grandTotal || raw.total || 0);
   const pay = toNum(raw.payAmount || raw.paidAmount || raw.paid || 0);
   const gross = toNum(raw.grossTotal || raw.subTotal || raw.invoiceValue || 0);
   const dt = parseRecordDateTime(raw);
-
   return {
     id: id || raw.id,
     _raw: raw,
@@ -226,7 +255,6 @@ const normalizeLoan = (raw, id) => {
     raw.debit !== undefined ? raw.debit :
     raw.value || 0
   );
-
   const dt = parseRecordDateTime(raw);
   const refNo =
     raw.refNo ||
@@ -236,15 +264,13 @@ const normalizeLoan = (raw, id) => {
     raw.voucherNo ||
     raw.docId ||
     (raw.id ? `#LN-${String(raw.id).slice(-6).toUpperCase()}` : `#LN-${String(id || '').slice(-6).toUpperCase()}`);
-
   const noteStr =
-    raw.notes ||
     raw.note ||
+    raw.notes ||
     raw.reason ||
     raw.description ||
     raw.remark ||
     'ණය එකතු කිරීම';
-
   return {
     id: id || raw.docId || raw.id || `loan_${Date.now()}_${Math.random()}`,
     _raw: raw,
@@ -274,10 +300,8 @@ const normalizePayment = (raw, id) => {
     raw.amountPaid !== undefined ? raw.amountPaid :
     raw.credit || raw.receivedAmount || 0
   );
-
   const disc = toNum(raw.discount || raw.settlementDiscount || raw.discountAmount || 0);
   const dt = parseRecordDateTime(raw);
-
   const receiptNo =
     raw.receiptNo ||
     raw.receiptNumber ||
@@ -287,7 +311,6 @@ const normalizePayment = (raw, id) => {
     raw.invoiceNo ||
     raw.docId ||
     (raw.id ? `#REC-${String(raw.id).slice(-6).toUpperCase()}` : `#REC-${String(id || '').slice(-6).toUpperCase()}`);
-
   const noteStr =
     raw.note ||
     raw.notes ||
@@ -296,10 +319,8 @@ const normalizePayment = (raw, id) => {
     raw.description ||
     raw.remark ||
     (raw.invoiceNo ? `බිල්පත් ගෙවීම (${raw.invoiceNo})` : 'මුදල් ලබාගැනීම');
-
   const methodStr = raw.method || raw.paymentMethod || raw.payType || 'cash';
   const sourceStr = raw.source || (raw.approvalId ? 'customer_portal' : 'pos');
-
   return {
     id: id || raw.docId || raw.id || raw.customerTxnId || `pay_${Date.now()}_${Math.random()}`,
     _raw: raw,
@@ -337,8 +358,8 @@ export default function CustomerDetailClient({
 }) {
   const router = useRouter();
   const { user: contextUser } = useUserAuth();
-
   const [fbUser, setFbUser] = useState(auth?.currentUser || null);
+
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (u) => setFbUser(u));
     return () => unsub();
@@ -386,7 +407,7 @@ export default function CustomerDetailClient({
   const [loanForm, setLoanForm] = useState({
     amount: '',
     notes: '',
-    date: new Date().toISOString().slice(0, 10),
+    date: localDateStr(),
   });
 
   const [showAddPayModal, setShowAddPayModal] = useState(false);
@@ -395,12 +416,11 @@ export default function CustomerDetailClient({
     discount: '',
     paymentMethod: 'cash',
     notes: '',
-    date: new Date().toISOString().slice(0, 10),
+    date: localDateStr(),
   });
 
   const [isSavingAction, setIsSavingAction] = useState(false);
   const [toastMsg, setToastMsg] = useState('');
-
   const showToast = useCallback((msg) => {
     setToastMsg(msg);
     setTimeout(() => setToastMsg(''), 3500);
@@ -412,18 +432,19 @@ export default function CustomerDetailClient({
   const loadCustomerData = useCallback(async () => {
     if (!resolvedId) return;
     setLoading(true);
-
     let custObj = initialCustomer;
     const cid = String(resolvedId).trim();
 
     try {
-      await ensureDbOpen();
+      if (typeof ensureDbOpen === 'function') {
+        try { await ensureDbOpen(); } catch {}
+      }
 
       // A. Load Customer Object
-      if (!custObj) {
+      if (!custObj && localDb && localDb.customers && typeof localDb.customers.get === 'function') {
         try {
           custObj = await localDb.customers.get(cid);
-          if (!custObj) {
+          if (!custObj && typeof localDb.customers.toArray === 'function') {
             const allCusts = await localDb.customers.toArray();
             custObj = allCusts.find(
               (c) =>
@@ -436,6 +457,16 @@ export default function CustomerDetailClient({
         } catch (e) {
           console.error('Dexie customer load error:', e);
         }
+      }
+
+      // Fallback: Firestore Customer Read
+      if (!custObj && db) {
+        try {
+          const custSnap = await getDoc(doc(db, 'customers', cid));
+          if (custSnap.exists()) {
+            custObj = { id: custSnap.id, ...custSnap.data() };
+          }
+        } catch {}
       }
 
       if (custObj) {
@@ -451,7 +482,6 @@ export default function CustomerDetailClient({
           cid,
         ].filter(Boolean)
       );
-
       const phoneList = [
         custObj?.phone,
         custObj?.mobile,
@@ -460,10 +490,9 @@ export default function CustomerDetailClient({
       ]
         .map((p) => normalizePhone(p))
         .filter((p) => p && p.length >= 7);
-
       const nameStr = String(custObj?.name || '').trim().toLowerCase();
 
-      // B. Scan all Dexie Tables
+      // B. Scan all Dexie Tables safely
       const [
         localInvs,
         localLns,
@@ -528,7 +557,7 @@ export default function CustomerDetailClient({
         }
       });
 
-      // Process Transactions (e.g. ctxn_ items, portal payments, cash receipts)
+      // Process Transactions (e.g. ctxn_ items, portal payments, cash receipts, customer credit entries)
       const rawTrans = [...localCustTrans, ...localTrans, ...localCashTrans];
       rawTrans.forEach((tr) => {
         if (checkUid(tr) && isRecordForCustomer(tr, idSet, phoneList, nameStr)) {
@@ -536,9 +565,11 @@ export default function CustomerDetailClient({
           if (
             tType.includes('loan') ||
             tType.includes('debt') ||
+            tType.includes('credit') ||
             tType.includes('add_credit') ||
             tType.includes('credit_addition') ||
-            tType.includes('manual_debt')
+            tType.includes('manual_debt') ||
+            tType === 'credit'
           ) {
             const norm = normalizeLoan(tr, tr.id || tr.docId);
             if (norm.amount > 0) loanMap.set(norm.id, norm);
@@ -549,7 +580,8 @@ export default function CustomerDetailClient({
             tType.includes('receive') ||
             tType.includes('settle') ||
             tType.includes('customer_payment') ||
-            String(tr.id || '').startsWith('ctxn_')
+            String(tr.id || '').startsWith('ctxn_') ||
+            String(tr.id || '').startsWith('pay_')
           ) {
             const norm = normalizePayment(tr, tr.id || tr.docId);
             if (norm.amount > 0 || norm.discount > 0) payMap.set(norm.id, norm);
@@ -562,7 +594,7 @@ export default function CustomerDetailClient({
       setPayments(Array.from(payMap.values()).sort((a, b) => b.tsMs - a.tsMs));
       setLoading(false);
 
-      // C. Background Firestore Sync (Queries Root & Sub-collections)
+      // C. Background Firestore Sync
       if (navigator.onLine && db && activeUid) {
         setSyncing(true);
         try {
@@ -627,14 +659,21 @@ export default function CustomerDetailClient({
           cloudAllTrans.forEach((tr) => {
             if (isRecordForCustomer(tr, idSet, phoneList, nameStr)) {
               const tType = String(tr.type || '').toLowerCase();
-              if (tType.includes('loan') || tType.includes('debt') || tType.includes('credit_addition')) {
+              if (
+                tType.includes('loan') ||
+                tType.includes('debt') ||
+                tType.includes('credit') ||
+                tType.includes('credit_addition') ||
+                tType === 'credit'
+              ) {
                 const norm = normalizeLoan(tr, tr.id || tr.docId);
                 if (norm.amount > 0) loanMap.set(norm.id, norm);
               } else if (
                 tType.includes('payment') ||
                 tType.includes('invoicepayment') ||
                 tType.includes('settlement') ||
-                String(tr.id || '').startsWith('ctxn_')
+                String(tr.id || '').startsWith('ctxn_') ||
+                String(tr.id || '').startsWith('pay_')
               ) {
                 const norm = normalizePayment(tr, tr.id || tr.docId);
                 if (norm.amount > 0 || norm.discount > 0) payMap.set(norm.id, norm);
@@ -670,20 +709,16 @@ export default function CustomerDetailClient({
     const totalInvoicesNet = invoices.reduce((s, i) => s + toNum(i.netAmount), 0);
     const totalInvoiceCounterPaid = invoices.reduce((s, i) => s + toNum(i.payAmount), 0);
     const totalInvoiceDebtAdded = Math.max(0, totalInvoicesNet - totalInvoiceCounterPaid);
-
     const totalLoansAdded = loans.reduce((s, l) => s + toNum(l.amount), 0);
     const totalPaymentsReceived = payments.reduce((s, p) => s + toNum(p.amount), 0);
     const totalSettlementDiscounts = payments.reduce((s, p) => s + toNum(p.discount), 0);
-
     const calculatedBalance = Math.max(
       0,
       totalInvoiceDebtAdded + totalLoansAdded - (totalPaymentsReceived + totalSettlementDiscounts)
     );
-
     const officialBalance = customer
       ? toNum(customer.currentBalance !== undefined ? customer.currentBalance : customer.balance)
       : calculatedBalance;
-
     return {
       totalInvoicesCount: invoices.length,
       totalInvoicesNet,
@@ -706,18 +741,14 @@ export default function CustomerDetailClient({
     if (!resolvedId || !customer) return;
     setSyncing(true);
     const newBal = ledgerStats.calculatedBalance;
-
     try {
-      await ensureDbOpen();
-      await localDb.customers.update(resolvedId, {
+      await safeLocalDbUpdate('customers', resolvedId, {
         currentBalance: newBal,
         balance: newBal,
         updatedAt: new Date().toISOString(),
       });
-
       setCustomer((prev) => ({ ...prev, currentBalance: newBal, balance: newBal }));
       if (onUpdate) onUpdate({ currentBalance: newBal, balance: newBal });
-
       if (navigator.onLine && db && activeUid) {
         await updateDoc(doc(db, 'customers', resolvedId), {
           currentBalance: newBal,
@@ -725,7 +756,6 @@ export default function CustomerDetailClient({
           updatedAt: serverTimestamp(),
         });
       }
-
       showToast(`✅ ශේෂය සාර්ථකව Reconcile කරන ලදී: Rs. ${fmt(newBal)}`);
     } catch (err) {
       alert('Reconcile Error: ' + err.message);
@@ -735,69 +765,119 @@ export default function CustomerDetailClient({
   };
 
   /* ════════════════════════════════════════
-     4. ADD MANUAL LOAN / DEBT
+     4. ADD MANUAL LOAN / DEBT (SAFE & COMPATIBLE)
   ════════════════════════════════════════ */
   const handleAddLoanSubmit = async (e) => {
     if (e) e.preventDefault();
     const amt = toNum(loanForm.amount);
     if (amt <= 0) return alert('කරුණාකර වලංගු ණය මුදලක් ඇතුළත් කරන්න.');
-
     setIsSavingAction(true);
-    const loanId = `loan_${Date.now()}`;
-    const nowIso = new Date().toISOString();
 
-    const newLoanObj = {
-      id: loanId,
-      uid: activeUid,
-      customerId: resolvedId,
-      customerName: customer?.name || '',
-      customerPhone: customer?.phone || '',
-      amount: amt,
-      notes: loanForm.notes.trim() || 'ණය එකතු කිරීම',
-      refNo: `#LN-${loanId.slice(-6).toUpperCase()}`,
-      status: 'active',
-      type: 'loan',
-      date: loanForm.date || nowIso.slice(0, 10),
-      createdAt: nowIso,
-      updatedAt: nowIso,
-      synced: 0,
-    };
+    const refNo = `CRD${Date.now().toString(36).toUpperCase().slice(-8)}`;
+    const dateStr = loanForm.date || localDateStr();
+    const timeStr = nowHHMM24();
+    const nowIso = new Date().toISOString();
+    const nowTs = Timestamp.now();
+    const prevBal = ledgerStats.officialBalance;
+    const newBal = prevBal + amt;
 
     try {
-      await ensureDbOpen();
-      await localDb.loans.put(newLoanObj);
+      let createdDocId = `crd_${Date.now()}`;
 
-      const updatedBal = ledgerStats.officialBalance + amt;
-      await localDb.customers.update(resolvedId, {
-        currentBalance: updatedBal,
-        balance: updatedBal,
-        updatedAt: nowIso,
-      });
-
-      const normLoan = normalizeLoan(newLoanObj, loanId);
-      setLoans((prev) => [normLoan, ...prev]);
-      setCustomer((prev) => ({ ...prev, currentBalance: updatedBal, balance: updatedBal }));
-      if (onUpdate) onUpdate({ currentBalance: updatedBal, balance: updatedBal });
-
-      setShowAddLoanModal(false);
-      setLoanForm({ amount: '', notes: '', date: new Date().toISOString().slice(0, 10) });
-      showToast(`✅ ණය මුදල සාර්ථකව එකතු කරන ලදී! Rs.${fmt(amt)}`);
-
-      if (navigator.onLine && db && activeUid) {
-        setDoc(doc(db, 'loans', loanId), {
-          ...newLoanObj,
+      // 1. Write to Firestore `customerTransactions` (Aligned with Customers.jsx)
+      if (db && activeUid) {
+        const cusTxnRef = await addDoc(collection(db, 'customerTransactions'), {
+          uid: activeUid,
+          customerId: resolvedId,
+          customerName: customer?.name || '',
+          customerPhone: customer?.phone || '',
+          type: 'credit',
+          amount: amt,
+          note: loanForm.notes.trim() || 'ණය එකතු කිරීම',
+          status: 'confirmed',
+          source: 'manual_credit',
+          refNo,
           createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-          synced: true,
-        }).catch(() => {});
+          timestamp: nowTs,
+          date: dateStr,
+          time: timeStr,
+          createdBy: activeUser?.email || 'Admin',
+        });
+        createdDocId = cusTxnRef.id;
 
-        updateDoc(doc(db, 'customers', resolvedId), {
+        // 2. Update Firestore Customer Balance
+        await updateDoc(doc(db, 'customers', resolvedId), {
           currentBalance: increment(amt),
           balance: increment(amt),
           updatedAt: serverTimestamp(),
-        }).catch(() => {});
+        });
+
+        // 3. Cash Register sync (type: 'out')
+        await addDoc(collection(db, `users/${activeUid}/cashTransactions`), {
+          type: 'out',
+          source: 'customerCredit',
+          category: 'customerCredit',
+          description: `👤 ${customer?.name || 'Customer'} — ණය ලබාදීම${loanForm.notes ? ' | ' + loanForm.notes : ''}`,
+          amount: amt,
+          paymentMethod: 'credit',
+          customerId: resolvedId,
+          customerName: customer?.name || '',
+          customerPhone: customer?.phone || '',
+          customerTxnId: createdDocId,
+          reference: refNo,
+          notes: loanForm.notes || '',
+          note: loanForm.notes || '',
+          previousOutstanding: prevBal,
+          newOutstanding: newBal,
+          date: dateStr,
+          time: timeStr,
+          timestamp: nowTs,
+          createdAt: serverTimestamp(),
+          createdBy: activeUser?.email || '',
+          uid: activeUid,
+          isAutomatic: true,
+        });
       }
+
+      // Safe Local DB saves (Will NEVER crash if tables are missing)
+      const localRecord = {
+        id: createdDocId,
+        uid: activeUid,
+        customerId: resolvedId,
+        customerName: customer?.name || '',
+        customerPhone: customer?.phone || '',
+        type: 'credit',
+        amount: amt,
+        note: loanForm.notes.trim() || 'ණය එකතු කිරීම',
+        notes: loanForm.notes.trim() || 'ණය එකතු කිරීම',
+        refNo,
+        date: dateStr,
+        time: timeStr,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      await safeLocalDbPut('customerTransactions', localRecord);
+      await safeLocalDbPut('loans', localRecord);
+      await safeLocalDbUpdate('customers', resolvedId, {
+        currentBalance: newBal,
+        balance: newBal,
+        updatedAt: nowIso,
+      });
+
+      const normLoan = normalizeLoan(localRecord, createdDocId);
+      setLoans((prev) => [normLoan, ...prev]);
+      setCustomer((prev) => ({ ...prev, currentBalance: newBal, balance: newBal }));
+      if (onUpdate) onUpdate({ currentBalance: newBal, balance: newBal });
+
+      setShowAddLoanModal(false);
+      setLoanForm({ amount: '', notes: '', date: localDateStr() });
+      showToast(`✅ ණය මුදල සාර්ථකව එකතු කරන ලදී! Rs.${fmt(amt)}`);
+
+      // Open Print Voucher
+      handlePrintLoanVoucher(normLoan);
     } catch (err) {
+      console.error('Credit addition error:', err);
       alert('ණය එකතු කිරීමේ දෝෂයකි: ' + err.message);
     } finally {
       setIsSavingAction(false);
@@ -805,61 +885,117 @@ export default function CustomerDetailClient({
   };
 
   /* ════════════════════════════════════════
-     5. RECEIVE CUSTOMER PAYMENT
+     5. RECEIVE CUSTOMER PAYMENT (SAFE & COMPATIBLE)
   ════════════════════════════════════════ */
   const handleReceivePaymentSubmit = async (e) => {
     if (e) e.preventDefault();
     const amt = toNum(payForm.amount);
     const disc = toNum(payForm.discount);
     const totalDeducted = amt + disc;
-
     if (totalDeducted <= 0) return alert('කරුණාකර ගෙවීම් මුදලක් ඇතුළත් කරන්න.');
-
     setIsSavingAction(true);
-    const payId = `ctxn_${Date.now()}`;
-    const nowIso = new Date().toISOString();
 
-    const newPayObj = {
-      id: payId,
-      docId: payId,
-      uid: activeUid,
-      userId: activeUid,
-      customerId: resolvedId,
-      customerName: customer?.name || '',
-      customerPhone: customer?.phone || '',
-      amount: amt,
-      discount: disc,
-      method: payForm.paymentMethod || 'cash',
-      paymentMethod: payForm.paymentMethod || 'cash',
-      note: payForm.notes.trim() || 'මුදල් ලබාගැනීම',
-      notes: payForm.notes.trim() || 'මුදල් ලබාගැනීම',
-      receiptNo: `#REC-${payId.slice(-6).toUpperCase()}`,
-      refNo: `#REC-${payId.slice(-6).toUpperCase()}`,
-      type: 'payment',
-      source: 'manual',
-      status: 'confirmed',
-      date: payForm.date || nowIso.slice(0, 10),
-      createdAt: nowIso,
-      updatedAt: nowIso,
-      timestamp: Date.now(),
-      synced: 0,
-    };
+    const refNo = `PAY${Date.now().toString(36).toUpperCase().slice(-8)}`;
+    const dateStr = payForm.date || localDateStr();
+    const timeStr = nowHHMM24();
+    const nowIso = new Date().toISOString();
+    const nowTs = Timestamp.now();
+    const prevBal = ledgerStats.officialBalance;
+    const newBal = Math.max(0, prevBal - totalDeducted);
 
     try {
-      await ensureDbOpen();
-      await localDb.customerPayments.put(newPayObj);
+      let createdDocId = `pay_${Date.now()}`;
 
-      const updatedBal = Math.max(0, ledgerStats.officialBalance - totalDeducted);
-      await localDb.customers.update(resolvedId, {
-        currentBalance: updatedBal,
-        balance: updatedBal,
+      // 1. Write to Firestore `customerTransactions` (Aligned with Customers.jsx)
+      if (db && activeUid) {
+        const cusTxnRef = await addDoc(collection(db, 'customerTransactions'), {
+          uid: activeUid,
+          customerId: resolvedId,
+          customerName: customer?.name || '',
+          customerPhone: customer?.phone || '',
+          type: 'payment',
+          amount: amt,
+          discount: disc,
+          method: payForm.paymentMethod || 'cash',
+          note: payForm.notes.trim() || 'මුදල් ලබාගැනීම',
+          status: 'confirmed',
+          refNo,
+          createdAt: serverTimestamp(),
+          timestamp: nowTs,
+          date: dateStr,
+          time: timeStr,
+        });
+        createdDocId = cusTxnRef.id;
+
+        // 2. Update Firestore Customer Balance
+        await updateDoc(doc(db, 'customers', resolvedId), {
+          currentBalance: increment(-totalDeducted),
+          balance: increment(-totalDeducted),
+          lastPaymentAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+
+        // 3. Cash Register sync (type: 'in')
+        await addDoc(collection(db, `users/${activeUid}/cashTransactions`), {
+          type: 'in',
+          source: 'invoicePayment',
+          category: 'invoicePayment',
+          description: `💵 පාරිභෝගික ගෙවීම් ලැබීම [${customer?.name || 'Customer'}]${payForm.notes ? ' | ' + payForm.notes : ''}`,
+          amount: amt,
+          discount: disc,
+          paymentMethod: payForm.paymentMethod || 'cash',
+          customerId: resolvedId,
+          customerName: customer?.name || '',
+          customerPhone: customer?.phone || '',
+          customerTxnId: createdDocId,
+          reference: refNo,
+          notes: payForm.notes || '',
+          note: payForm.notes || '',
+          previousOutstanding: prevBal,
+          newOutstanding: newBal,
+          date: dateStr,
+          time: timeStr,
+          timestamp: nowTs,
+          createdAt: serverTimestamp(),
+          createdBy: activeUser?.email || '',
+          uid: activeUid,
+          isAutomatic: true,
+        });
+      }
+
+      // Safe Local DB saves (Will NEVER crash if tables are missing)
+      const localRecord = {
+        id: createdDocId,
+        uid: activeUid,
+        customerId: resolvedId,
+        customerName: customer?.name || '',
+        customerPhone: customer?.phone || '',
+        type: 'payment',
+        amount: amt,
+        discount: disc,
+        method: payForm.paymentMethod || 'cash',
+        note: payForm.notes.trim() || 'මුදල් ලබාගැනීම',
+        notes: payForm.notes.trim() || 'මුදල් ලබාගැනීම',
+        receiptNo: refNo,
+        refNo,
+        date: dateStr,
+        time: timeStr,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      await safeLocalDbPut('customerTransactions', localRecord);
+      await safeLocalDbPut('customerPayments', localRecord);
+      await safeLocalDbUpdate('customers', resolvedId, {
+        currentBalance: newBal,
+        balance: newBal,
         updatedAt: nowIso,
       });
 
-      const normPay = normalizePayment(newPayObj, payId);
+      const normPay = normalizePayment(localRecord, createdDocId);
       setPayments((prev) => [normPay, ...prev]);
-      setCustomer((prev) => ({ ...prev, currentBalance: updatedBal, balance: updatedBal }));
-      if (onUpdate) onUpdate({ currentBalance: updatedBal, balance: updatedBal });
+      setCustomer((prev) => ({ ...prev, currentBalance: newBal, balance: newBal }));
+      if (onUpdate) onUpdate({ currentBalance: newBal, balance: newBal });
 
       setShowAddPayModal(false);
       setPayForm({
@@ -867,27 +1003,14 @@ export default function CustomerDetailClient({
         discount: '',
         paymentMethod: 'cash',
         notes: '',
-        date: new Date().toISOString().slice(0, 10),
+        date: localDateStr(),
       });
       showToast(`✅ මුදල් ලබාගැනීම සටහන් විය! Rs.${fmt(amt)}`);
 
-      if (navigator.onLine && db && activeUid) {
-        setDoc(doc(db, 'customerPayments', payId), {
-          ...newPayObj,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-          synced: true,
-        }).catch(() => {});
-
-        updateDoc(doc(db, 'customers', resolvedId), {
-          currentBalance: increment(-totalDeducted),
-          balance: increment(-totalDeducted),
-          updatedAt: serverTimestamp(),
-        }).catch(() => {});
-      }
-
+      // Open Print Receipt
       handlePrintPaymentReceipt(normPay);
     } catch (err) {
+      console.error('Payment error:', err);
       alert('මුදල් ලබාගැනීමේ දෝෂයකි: ' + err.message);
     } finally {
       setIsSavingAction(false);
@@ -909,7 +1032,10 @@ export default function CustomerDetailClient({
   };
 
   const handlePrintPaymentReceipt = (pay) => {
+    const methodMap = { cash: 'cash', bank: 'etransfer', bank_transfer: 'etransfer', card: 'card', cheque: 'cheque' };
     setOutputInvoice({
+      _isReceipt: true,
+      _receiptType: 'payment',
       id: pay.id,
       invoiceNo: pay.receiptNo,
       invoiceCode: pay.receiptNo,
@@ -919,7 +1045,7 @@ export default function CustomerDetailClient({
       date: pay.date,
       time: pay.time,
       createdAt: pay.createdAt,
-      paymentMethod: pay.paymentMethod,
+      paymentMethod: methodMap[pay.paymentMethod] || 'cash',
       grossTotal: pay.amount + pay.discount,
       totalDiscount: pay.discount,
       netAmount: pay.amount,
@@ -927,29 +1053,34 @@ export default function CustomerDetailClient({
       balance: ledgerStats.officialBalance,
       items: [
         {
-          name: `ණය පියවීම (${pay.notes || 'මුදල් ලැබීම'})`,
+          name: 'ගෙවීම් රිසිට්පත',
+          nameSi: 'ගෙවීම',
           qty: 1,
           sellingPrice: pay.amount,
           lineTotal: pay.amount,
-          uom: 'ලැබීම',
+          uom: 'unit',
         },
         ...(pay.discount > 0
           ? [
               {
-                name: `පියවීමේ වට්ටම (Settlement Discount)`,
+                name: 'පියවීමේ වට්ටම',
+                nameSi: 'වට්ටම',
                 qty: 1,
                 sellingPrice: pay.discount,
                 lineTotal: pay.discount,
-                uom: 'වට්ටම',
+                uom: 'unit',
               },
             ]
           : []),
       ],
+      remarks: pay.notes || 'මුදල් ලබාගැනීම',
     });
   };
 
   const handlePrintLoanVoucher = (ln) => {
     setOutputInvoice({
+      _isReceipt: true,
+      _receiptType: 'credit',
       id: ln.id,
       invoiceNo: ln.refNo,
       invoiceCode: ln.refNo,
@@ -964,16 +1095,18 @@ export default function CustomerDetailClient({
       totalDiscount: 0,
       netAmount: ln.amount,
       payAmount: 0,
-      balance: ledgerStats.officialBalance,
+      balance: -ln.amount,
       items: [
         {
-          name: `ණය එකතු කිරීම: ${ln.notes}`,
+          name: 'ණය ඇතුළු කිරීම',
+          nameSi: 'ණය',
           qty: 1,
           sellingPrice: ln.amount,
           lineTotal: ln.amount,
-          uom: 'ණය',
+          uom: 'unit',
         },
       ],
+      remarks: ln.notes || 'ණය ලබාදීම',
     });
   };
 
@@ -1001,8 +1134,9 @@ export default function CustomerDetailClient({
         uom: 'ලැබීම',
       })),
     ];
-
     setOutputInvoice({
+      _isStatement: true,
+      _receiptType: 'statement',
       id: `stmt_${Date.now()}`,
       invoiceNo: `STMT-${String(customer?.id || 'CUS').slice(-6).toUpperCase()}`,
       invoiceCode: `STATEMENT-${customer?.name || 'CUSTOMER'}`,
@@ -1080,7 +1214,6 @@ export default function CustomerDetailClient({
           ) : (
             <div style={S.avatarPlaceholder}>{(customer?.name || 'C')[0].toUpperCase()}</div>
           )}
-
           <div style={{ flex: 1, minWidth: 220 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
               <h2 style={{ margin: 0, fontSize: 22, fontWeight: 900, color: '#0f172a' }}>
@@ -1093,7 +1226,6 @@ export default function CustomerDetailClient({
                 </span>
               )}
             </div>
-
             <div style={{ display: 'flex', gap: 16, marginTop: 6, fontSize: 13, color: '#475569', flexWrap: 'wrap' }}>
               {customer?.phone && (
                 <span>
@@ -1120,7 +1252,6 @@ export default function CustomerDetailClient({
                 Rs. {fmt(ledgerStats.officialBalance)}
               </div>
             </div>
-
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
               <button onClick={() => setShowAddPayModal(true)} style={S.btnPay}>
                 💵 මුදල් ලබාගැනීම
@@ -1157,7 +1288,6 @@ export default function CustomerDetailClient({
             හිඟ: Rs.{fmt(ledgerStats.totalInvoiceDebtAdded)}
           </div>
         </div>
-
         <div style={{ ...S.statBox, background: '#fff7ed', borderColor: '#fed7aa' }}>
           <div style={{ fontSize: 11, fontWeight: 700, color: '#9a3412' }}>
             ➕ එකතු කළ ණය ({ledgerStats.totalLoansCount})
@@ -1167,7 +1297,6 @@ export default function CustomerDetailClient({
           </div>
           <div style={{ fontSize: 11, color: '#fb923c', marginTop: 2 }}>අමතර ණය මුදල්</div>
         </div>
-
         <div style={{ ...S.statBox, background: '#f0fdf4', borderColor: '#bbf7d0' }}>
           <div style={{ fontSize: 11, fontWeight: 700, color: '#166534' }}>
             💵 මුදල් ලැබීම් ({ledgerStats.totalPaymentsCount})
@@ -1179,7 +1308,6 @@ export default function CustomerDetailClient({
             වට්ටම්: Rs.{fmt(ledgerStats.totalSettlementDiscounts)}
           </div>
         </div>
-
         <div style={{ ...S.statBox, background: '#fef2f2', borderColor: '#fecaca' }}>
           <div style={{ fontSize: 11, fontWeight: 700, color: '#991b1b' }}>⚖️ පියවීමට ඇති ශේෂය</div>
           <div style={{ fontSize: 18, fontWeight: 900, color: '#dc2626', marginTop: 4 }}>
@@ -1211,7 +1339,6 @@ export default function CustomerDetailClient({
             </button>
           ))}
         </div>
-
         <div style={{ position: 'relative', minWidth: 220 }}>
           <input
             type="text"
@@ -1254,14 +1381,12 @@ export default function CustomerDetailClient({
                   const isInv = item.entryType === 'invoice';
                   const isLoan = item.entryType === 'loan';
                   const isPay = item.entryType === 'payment';
-
                   return (
                     <tr key={item.id || idx} style={S.tr}>
                       <td style={S.td}>
                         <div style={{ fontWeight: 800, color: '#1e293b' }}>{item.date}</div>
                         <div style={{ fontSize: 11, color: '#64748b' }}>{item.time}</div>
                       </td>
-
                       <td style={S.td}>
                         {isInv && (
                           <span style={{ ...S.typeBadge, background: '#dbeafe', color: '#1e40af' }}>
@@ -1279,7 +1404,6 @@ export default function CustomerDetailClient({
                           </span>
                         )}
                       </td>
-
                       <td style={S.td}>
                         <div style={{ fontWeight: 800, color: '#0f172a' }}>
                           {item.invoiceNo || item.refNo || item.receiptNo || '-'}
@@ -1288,21 +1412,18 @@ export default function CustomerDetailClient({
                           {item.notes || (isInv ? `${item.items?.length || 0} අයිතම` : '-')}
                         </div>
                       </td>
-
                       {/* Debt Added (+) */}
                       <td style={{ ...S.td, textAlign: 'right', fontWeight: 800, color: '#dc2626' }}>
                         {isInv && item.netAmount > 0 && `+Rs. ${fmt(item.netAmount)}`}
                         {isLoan && item.amount > 0 && `+Rs. ${fmt(item.amount)}`}
                         {isPay && '-'}
                       </td>
-
                       {/* Payment Received (-) */}
                       <td style={{ ...S.td, textAlign: 'right', fontWeight: 800, color: '#16a34a' }}>
                         {isPay && `-Rs. ${fmt(item.amount)}`}
                         {isInv && item.payAmount > 0 && `-Rs. ${fmt(item.payAmount)} (Counter)`}
                         {isLoan && '-'}
                       </td>
-
                       {/* Action */}
                       <td style={{ ...S.td, textAlign: 'center' }}>
                         {isInv && (
@@ -1488,7 +1609,7 @@ export default function CustomerDetailClient({
         <div style={S.modalOverlay}>
           <div style={S.modalBox}>
             <div style={S.modalHead}>
-              <h3 style={{ margin: 0, fontSize: 18, color: '#0f172a' }}>➕ ණය එකතු කිරීම (Add Debt/Loan)</h3>
+              <h3 style={{ margin: 0, fontSize: 18, color: '#0f172a' }}>➕ ණය එකතු කිරීම (Add Debt/Credit)</h3>
               <button onClick={() => setShowAddLoanModal(false)} style={S.closeModalBtn}>
                 ✕
               </button>
@@ -1504,10 +1625,9 @@ export default function CustomerDetailClient({
                   placeholder="0.00"
                   value={loanForm.amount}
                   onChange={(e) => setLoanForm({ ...loanForm, amount: e.target.value })}
-                  style={S.input}
+                  style={{ ...S.input, fontSize: 20, fontWeight: 800, color: '#dc2626' }}
                 />
               </div>
-
               <div>
                 <label style={S.label}>දිනය</label>
                 <input
@@ -1517,7 +1637,6 @@ export default function CustomerDetailClient({
                   style={S.input}
                 />
               </div>
-
               <div>
                 <label style={S.label}>හේතුව / විස්තරය (Reason / Notes)</label>
                 <input
@@ -1528,7 +1647,6 @@ export default function CustomerDetailClient({
                   style={S.input}
                 />
               </div>
-
               <div style={{ display: 'flex', gap: 10, marginTop: 8 }}>
                 <button type="button" onClick={() => setShowAddLoanModal(false)} style={S.btnCancel}>
                   අවලංගු කරන්න
@@ -1563,10 +1681,9 @@ export default function CustomerDetailClient({
                   placeholder="0.00"
                   value={payForm.amount}
                   onChange={(e) => setPayForm({ ...payForm, amount: e.target.value })}
-                  style={{ ...S.input, fontSize: 18, fontWeight: 800, color: '#16a34a' }}
+                  style={{ ...S.input, fontSize: 20, fontWeight: 800, color: '#16a34a' }}
                 />
               </div>
-
               <div>
                 <label style={S.label}>පියවීමේ වට්ටම (Settlement Discount Rs.)</label>
                 <input
@@ -1578,7 +1695,6 @@ export default function CustomerDetailClient({
                   style={S.input}
                 />
               </div>
-
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
                 <div>
                   <label style={S.label}>ගෙවීම් ක්‍රමය</label>
@@ -1593,7 +1709,6 @@ export default function CustomerDetailClient({
                     <option value="cheque">📝 Cheque (චෙක්පත්)</option>
                   </select>
                 </div>
-
                 <div>
                   <label style={S.label}>දිනය</label>
                   <input
@@ -1604,7 +1719,6 @@ export default function CustomerDetailClient({
                   />
                 </div>
               </div>
-
               <div>
                 <label style={S.label}>සටහන් (Notes)</label>
                 <input
@@ -1615,7 +1729,6 @@ export default function CustomerDetailClient({
                   style={S.input}
                 />
               </div>
-
               <div style={{ display: 'flex', gap: 10, marginTop: 8 }}>
                 <button type="button" onClick={() => setShowAddPayModal(false)} style={S.btnCancel}>
                   අවලංගු කරන්න
