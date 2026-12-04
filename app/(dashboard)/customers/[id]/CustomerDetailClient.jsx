@@ -1,8 +1,10 @@
 'use client';
+
 // app/(dashboard)/customers/[id]/CustomerDetailClient.jsx
 // 🛡️ Strict Active UID Protection · 100% Offline-First Multi-Source Ledger
 // 👤 Edit Customer Profile & Profile Picture (Instant Compressed Base64 Storage)
 // ⚡ Realtime Live Balance Preview & Accurate Current Balance Display
+// 💰 Full Support for Excess / Advance Payments (අතිරික්ත මුදල් ගණනය කිරීම & Output Manager Support)
 // 💾 Dual Simultaneous Save: Direct PC Hard Disk (IndexedDB) & Firestore Cloud Sync
 // 🖨️ Direct Integration with components/InvoiceOutputManager.jsx for Printing & WhatsApp (Previous/New Debt 100% Guaranteed)
 
@@ -169,10 +171,11 @@ const isRecordForCustomer = (rec, idSet, phoneList, nameStr, resolvedCid) => {
       return true;
     }
   }
+
   return false;
 };
 
-// 🛡️ CRASH-PROOF SAFE DEXIE ACCESS HELPERS
+// 🛡️ Safe Local DB Access Helpers
 const getSafeTableArray = async (tableName) => {
   try {
     if (localDb && localDb[tableName] && typeof localDb[tableName].toArray === 'function') {
@@ -234,7 +237,6 @@ const compressImageFile = (file) => {
         const maxDim = 320;
         let width = img.width;
         let height = img.height;
-
         if (width > height) {
           if (width > maxDim) {
             height = Math.round((height * maxDim) / width);
@@ -246,12 +248,10 @@ const compressImageFile = (file) => {
             height = maxDim;
           }
         }
-
         canvas.width = width;
         canvas.height = height;
         const ctx = canvas.getContext('2d');
         ctx.drawImage(img, 0, 0, width, height);
-        // Clean compact JPEG ~20-30KB
         const base64Str = canvas.toDataURL('image/jpeg', 0.82);
         resolve(base64Str);
       };
@@ -269,7 +269,6 @@ const normalizeInvoice = (raw, id) => {
   const pay = toNum(raw.payAmount || raw.paidAmount || raw.paid || 0);
   const gross = toNum(raw.grossTotal || raw.subTotal || raw.invoiceValue || 0);
   const dt = parseRecordDateTime(raw);
-
   return {
     id: id || raw.id,
     _raw: raw,
@@ -324,7 +323,6 @@ const normalizeLoan = (raw, id) => {
     raw.voucherNo ||
     raw.docId ||
     (raw.id ? `#LN-${String(raw.id).slice(-6).toUpperCase()}` : `#LN-${String(id || '').slice(-6).toUpperCase()}`);
-
   const noteStr =
     raw.note ||
     raw.notes ||
@@ -376,7 +374,6 @@ const normalizePayment = (raw, id) => {
     raw.invoiceNo ||
     raw.docId ||
     (raw.id ? `#REC-${String(raw.id).slice(-6).toUpperCase()}` : `#REC-${String(id || '').slice(-6).toUpperCase()}`);
-
   const noteStr =
     raw.note ||
     raw.notes ||
@@ -385,7 +382,6 @@ const normalizePayment = (raw, id) => {
     raw.description ||
     raw.remark ||
     (raw.invoiceNo ? `බිල්පත් ගෙවීම (${raw.invoiceNo})` : 'මුදල් ලබාගැනීම');
-
   const methodStr = raw.method || raw.paymentMethod || raw.payType || 'cash';
   const sourceStr = raw.source || (raw.approvalId ? 'customer_portal' : 'pos');
 
@@ -413,6 +409,8 @@ const normalizePayment = (raw, id) => {
     invoiceId: raw.invoiceId || raw.sourceDocId || '',
     balanceBefore: raw.balanceBefore !== undefined ? toNum(raw.balanceBefore) : undefined,
     balanceAfter: raw.balanceAfter !== undefined ? toNum(raw.balanceAfter) : undefined,
+    excessAmount: raw.excessAmount !== undefined ? toNum(raw.excessAmount) : 0,
+    advanceAmount: raw.advanceAmount !== undefined ? toNum(raw.advanceAmount) : 0,
     synced: raw.synced !== undefined ? raw.synced : 1,
   };
 };
@@ -460,7 +458,6 @@ export default function CustomerDetailClient({
 
   const [customer, setCustomer] = useState(initialCustomer);
   const initialCustomerRef = useRef(initialCustomer);
-
   const [invoices, setInvoices] = useState([]);
   const [loans, setLoans] = useState([]);
   const [payments, setPayments] = useState([]);
@@ -648,7 +645,6 @@ export default function CustomerDetailClient({
       const loanMap = new Map();
       const payMap = new Map();
 
-      // Deduplication helper to prevent double counting
       const getRecordUniqueKey = (rec, fallbackId) => {
         const ref = String(rec.refNo || rec.reference || rec.receiptNo || rec.voucherNo || '').trim();
         if (ref && !ref.startsWith('#LN-') && !ref.startsWith('#REC-')) {
@@ -840,31 +836,33 @@ export default function CustomerDetailClient({
   }, [loadCustomerData]);
 
   /* ════════════════════════════════════════
-     2. ACCURATE REALTIME BALANCE CALCULATION
+     2. ACCURATE REALTIME BALANCE & EXCESS CALCULATION
+     (🎯 Retains exact negative balance as excess/advance without 0 clamping)
   ════════════════════════════════════════ */
   const ledgerStats = useMemo(() => {
     const totalInvoicesGross = invoices.reduce((s, i) => s + toNum(i.grossTotal || i.netAmount), 0);
     const totalInvoicesNet = invoices.reduce((s, i) => s + toNum(i.netAmount), 0);
     const totalInvoiceCounterPaid = invoices.reduce((s, i) => s + toNum(i.payAmount), 0);
     const totalInvoiceDebtAdded = Math.max(0, totalInvoicesNet - totalInvoiceCounterPaid);
-
     const totalLoansAdded = loans.reduce((s, l) => s + toNum(l.amount), 0);
     const totalPaymentsReceived = payments.reduce((s, p) => s + toNum(p.amount), 0);
     const totalSettlementDiscounts = payments.reduce((s, p) => s + toNum(p.discount), 0);
-
     const openingBal = toNum(customer?.openingBalance || 0);
 
-    // Ledger auto-calculated balance
-    const calculatedBalance = Math.max(
-      0,
-      openingBal + totalInvoiceDebtAdded + totalLoansAdded - (totalPaymentsReceived + totalSettlementDiscounts)
-    );
+    // 🎯 Net Ledger Balance (Positive = Debt to pay, Negative = Advance / Excess Credit)
+    const netLedgerBalance =
+      openingBal + totalInvoiceDebtAdded + totalLoansAdded - (totalPaymentsReceived + totalSettlementDiscounts);
 
-    // 🎯 AUTHORITATIVE BALANCE: Prioritizes Customer's actual recorded balance
+    // 🎯 AUTHORITATIVE OFFICIAL BALANCE: Prioritizes customer doc balance
     const officialBalance =
       customer && (customer.currentBalance !== undefined || customer.balance !== undefined)
         ? toNum(customer.currentBalance !== undefined ? customer.currentBalance : customer.balance)
-        : calculatedBalance;
+        : netLedgerBalance;
+
+    // Debt vs Excess separation
+    const isExcess = officialBalance < -0.01;
+    const debtBalance = Math.max(0, officialBalance);
+    const excessBalance = isExcess ? Math.abs(officialBalance) : 0;
 
     return {
       totalInvoicesCount: invoices.length,
@@ -876,8 +874,11 @@ export default function CustomerDetailClient({
       totalPaymentsCount: payments.length,
       totalPaymentsReceived,
       totalSettlementDiscounts,
-      calculatedBalance,
+      netLedgerBalance,
       officialBalance,
+      isExcess,
+      debtBalance,
+      excessBalance,
     };
   }, [invoices, loans, payments, customer]);
 
@@ -887,27 +888,41 @@ export default function CustomerDetailClient({
   const handleReconcileBalance = async () => {
     if (!resolvedId || !customer) return;
     setSyncing(true);
-    const newBal = ledgerStats.calculatedBalance;
+    const newBal = ledgerStats.netLedgerBalance;
+    const excess = newBal < 0 ? Math.abs(newBal) : 0;
 
     try {
       await safeLocalDbUpdate('customers', resolvedId, {
         currentBalance: newBal,
         balance: newBal,
+        advanceBalance: excess,
+        excessAmount: excess,
         updatedAt: new Date().toISOString(),
       });
-
-      setCustomer((prev) => ({ ...prev, currentBalance: newBal, balance: newBal }));
-      if (onUpdate) onUpdate({ currentBalance: newBal, balance: newBal });
+      setCustomer((prev) => ({
+        ...prev,
+        currentBalance: newBal,
+        balance: newBal,
+        advanceBalance: excess,
+        excessAmount: excess,
+      }));
+      if (onUpdate) onUpdate({ currentBalance: newBal, balance: newBal, advanceBalance: excess });
 
       if (isOnline && db && activeUid) {
         updateDoc(doc(db, 'customers', resolvedId), {
           currentBalance: newBal,
           balance: newBal,
+          advanceBalance: excess,
+          excessAmount: excess,
           updatedAt: serverTimestamp(),
         }).catch(() => {});
       }
 
-      showToast(`✅ ශේෂය සාර්ථකව Reconcile කරන ලදී: Rs. ${fmt(newBal)}`);
+      showToast(
+        newBal < 0
+          ? `✅ ශේෂය Reconcile විය: අතිරික්ත මුදල (Advance) Rs. ${fmt(excess)}`
+          : `✅ ශේෂය සාර්ථකව Reconcile කරන ලදී: Rs. ${fmt(newBal)}`
+      );
     } catch (err) {
       alert('Reconcile Error: ' + err.message);
     } finally {
@@ -916,17 +931,15 @@ export default function CustomerDetailClient({
   };
 
   /* ════════════════════════════════════════
-     4. EDIT CUSTOMER PROFILE & PICTURE (DUAL SIMULTANEOUS SAVE)
+     4. EDIT CUSTOMER PROFILE & PICTURE
   ════════════════════════════════════════ */
   const handlePhotoSelect = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
-
     if (!file.type.startsWith('image/')) {
       alert('කරුණාකර වලංගු ඡායාරූපයක් (Image) තෝරන්න.');
       return;
     }
-
     try {
       const base64 = await compressImageFile(file);
       setCustomerForm((prev) => ({ ...prev, profilePicture: base64 }));
@@ -950,7 +963,6 @@ export default function CustomerDetailClient({
 
     setIsSavingCustomer(true);
     const nowIso = new Date().toISOString();
-
     const updatedCustomer = {
       ...(customer || {}),
       id: resolvedId,
@@ -973,12 +985,9 @@ export default function CustomerDetailClient({
       if (typeof ensureDbOpen === 'function') {
         try { await ensureDbOpen(); } catch {}
       }
-
-      // 1. Save directly to PC Hard Disk (IndexedDB)
       await safeSaveToLocalTable('customers', updatedCustomer);
       await safeLocalDbUpdate('customers', resolvedId, updatedCustomer);
 
-      // 2. Simultaneously update Firestore Cloud if Online
       if (isOnline && db && activeUid) {
         try {
           const cloudPayload = {
@@ -987,7 +996,6 @@ export default function CustomerDetailClient({
             updatedAt: serverTimestamp(),
           };
           delete cloudPayload._isPendingSync;
-
           await setDoc(doc(db, 'customers', resolvedId), cloudPayload, { merge: true });
           await safeLocalDbUpdate('customers', resolvedId, { synced: 1 });
         } catch (cloudErr) {
@@ -995,11 +1003,9 @@ export default function CustomerDetailClient({
         }
       }
 
-      // 3. Update React states & Notify Parent
       setCustomer(updatedCustomer);
       initialCustomerRef.current = updatedCustomer;
       if (onUpdate) onUpdate(updatedCustomer);
-
       setShowEditCustomerModal(false);
       showToast(`✅ පාරිභෝගික තොරතුරු සාර්ථකව යාවත්කාලීන විය! ${!isOnline ? '— Offline' : ''}`);
     } catch (err) {
@@ -1016,7 +1022,6 @@ export default function CustomerDetailClient({
   const triggerBackgroundPendingSync = useCallback(async () => {
     if (!db || !activeUid || isSyncingInProgressRef.current) return;
     isSyncingInProgressRef.current = true;
-
     try {
       const unsyncedTxns = await getSafeTableArray('customerTransactions');
       const pending = unsyncedTxns.filter(
@@ -1036,7 +1041,6 @@ export default function CustomerDetailClient({
               updatedAt: serverTimestamp(),
             };
             delete cleanPayload._isPendingSync;
-
             await setDoc(doc(db, 'customerTransactions', item.id), cleanPayload, { merge: true });
             await setDoc(doc(db, 'transactions', item.id), cleanPayload, { merge: true }).catch(() => {});
             if (item.type === 'credit' || item.type === 'loan') {
@@ -1044,7 +1048,6 @@ export default function CustomerDetailClient({
             } else if (item.type === 'payment') {
               await setDoc(doc(db, 'customerPayments', item.id), cleanPayload, { merge: true }).catch(() => {});
             }
-
             await safeLocalDbUpdate('customerTransactions', item.id, {
               synced: 1,
               _isPendingSync: false,
@@ -1070,13 +1073,16 @@ export default function CustomerDetailClient({
           } catch {}
           return customer;
         })();
-
         const currentBalToPush = toNum(freshCust?.currentBalance !== undefined ? freshCust.currentBalance : freshCust?.balance);
+        const excessToPush = currentBalToPush < 0 ? Math.abs(currentBalToPush) : 0;
+
         await setDoc(
           doc(db, 'customers', resolvedId),
           {
             currentBalance: currentBalToPush,
             balance: currentBalToPush,
+            advanceBalance: excessToPush,
+            excessAmount: excessToPush,
             updatedAt: serverTimestamp(),
           },
           { merge: true }
@@ -1085,6 +1091,8 @@ export default function CustomerDetailClient({
         await safeLocalDbUpdate('customers', resolvedId, {
           currentBalance: currentBalToPush,
           balance: currentBalToPush,
+          advanceBalance: excessToPush,
+          excessAmount: excessToPush,
           synced: 1,
         });
       }
@@ -1103,10 +1111,8 @@ export default function CustomerDetailClient({
       await loadCustomerData();
     };
     const handleOffline = () => setIsOnline(false);
-
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
-
     return () => {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
@@ -1131,6 +1137,7 @@ export default function CustomerDetailClient({
     // Exact Before and After Balance Calculation
     const prevBal = toNum(ledgerStats.officialBalance);
     const newBal = prevBal + amt;
+    const excessAmount = newBal < 0 ? Math.abs(newBal) : 0;
 
     const localRecord = {
       id: createdDocId,
@@ -1157,6 +1164,8 @@ export default function CustomerDetailClient({
       _isPendingSync: true,
       balanceBefore: prevBal,
       balanceAfter: newBal,
+      excessAmount: excessAmount,
+      advanceAmount: excessAmount,
     };
 
     try {
@@ -1164,7 +1173,6 @@ export default function CustomerDetailClient({
         try { await ensureDbOpen(); } catch {}
       }
 
-      // 1. SAVE TO PC HARD DISK (INDEXEDDB) ACROSS ALL RELEVANT TABLES
       await Promise.all([
         safeSaveToLocalTable('customerTransactions', localRecord),
         safeSaveToLocalTable('transactions', localRecord),
@@ -1176,11 +1184,12 @@ export default function CustomerDetailClient({
       await safeLocalDbUpdate('customers', resolvedId, {
         currentBalance: newBal,
         balance: newBal,
+        advanceBalance: excessAmount,
+        excessAmount: excessAmount,
         updatedAt: nowIso,
         synced: 0,
       });
 
-      // 2. SIMULTANEOUSLY SAVE TO FIRESTORE CLOUD (IF ONLINE)
       if (isOnline && db && activeUid) {
         try {
           const cloudRecord = {
@@ -1191,7 +1200,6 @@ export default function CustomerDetailClient({
             updatedAt: serverTimestamp(),
           };
           delete cloudRecord._isPendingSync;
-
           await Promise.all([
             setDoc(doc(db, 'customerTransactions', createdDocId), cloudRecord, { merge: true }),
             setDoc(doc(db, 'transactions', createdDocId), cloudRecord, { merge: true }),
@@ -1199,16 +1207,19 @@ export default function CustomerDetailClient({
             updateDoc(doc(db, 'customers', resolvedId), {
               currentBalance: newBal,
               balance: newBal,
+              advanceBalance: excessAmount,
+              excessAmount: excessAmount,
               updatedAt: serverTimestamp(),
             }).catch(async () => {
               await setDoc(doc(db, 'customers', resolvedId), {
                 currentBalance: newBal,
                 balance: newBal,
+                advanceBalance: excessAmount,
+                excessAmount: excessAmount,
                 updatedAt: serverTimestamp(),
               }, { merge: true });
             }),
           ]);
-
           localRecord.synced = 1;
           delete localRecord._isPendingSync;
           await safeLocalDbUpdate('customerTransactions', createdDocId, { synced: 1, _isPendingSync: false });
@@ -1219,20 +1230,25 @@ export default function CustomerDetailClient({
         }
       }
 
-      // 3. INSTANT UI STATE UPDATE & AUTO-CALCULATOR
       const normLoan = normalizeLoan(localRecord, createdDocId);
       normLoan.balanceBefore = prevBal;
       normLoan.balanceAfter = newBal;
+      normLoan.excessAmount = excessAmount;
+
       setLoans((prev) => [normLoan, ...prev]);
+      setCustomer((prev) => ({
+        ...prev,
+        currentBalance: newBal,
+        balance: newBal,
+        advanceBalance: excessAmount,
+        excessAmount: excessAmount,
+      }));
 
-      setCustomer((prev) => ({ ...prev, currentBalance: newBal, balance: newBal }));
-      if (onUpdate) onUpdate({ currentBalance: newBal, balance: newBal });
-
+      if (onUpdate) onUpdate({ currentBalance: newBal, balance: newBal, advanceBalance: excessAmount });
       setShowAddLoanModal(false);
       setLoanForm({ amount: '', notes: '', date: localDateStr() });
       showToast(`✅ ණය මුදල සාර්ථකව එකතු විය! (Rs.${fmt(amt)}) ${!isOnline ? '— Offline' : ''}`);
 
-      // 4. Open Print Voucher / WhatsApp Dialog with Previous & New Debt
       handlePrintLoanVoucher(normLoan);
     } catch (err) {
       console.error('Loan save error:', err);
@@ -1243,7 +1259,8 @@ export default function CustomerDetailClient({
   };
 
   /* ════════════════════════════════════════
-     6. RECEIVE CUSTOMER PAYMENT (DUAL SIMULTANEOUS SAVE)
+     6. RECEIVE CUSTOMER PAYMENT (EXCESS / ADVANCE SUPPORT)
+     (🎯 Accurately tracks overpayments as Advance Credit)
   ════════════════════════════════════════ */
   const handleReceivePaymentSubmit = async (e) => {
     if (e) e.preventDefault();
@@ -1260,9 +1277,11 @@ export default function CustomerDetailClient({
     const nowIso = new Date().toISOString();
     const createdDocId = `pay_${Date.now()}`;
 
-    // Exact Before and After Balance Calculation
+    // 🎯 Exact Financial Math: PrevBal - TotalDeducted (Negative = Customer Advance)
     const prevBal = toNum(ledgerStats.officialBalance);
-    const newBal = Math.max(0, prevBal - totalDeducted);
+    const rawNewBal = prevBal - totalDeducted;
+    const excessAmount = rawNewBal < 0 ? Math.abs(rawNewBal) : 0;
+    const newDebt = Math.max(0, rawNewBal);
 
     const localRecord = {
       id: createdDocId,
@@ -1278,8 +1297,8 @@ export default function CustomerDetailClient({
       discount: disc,
       method: payForm.paymentMethod || 'cash',
       paymentMethod: payForm.paymentMethod || 'cash',
-      note: payForm.notes.trim() || 'මුදල් ලබාගැනීම',
-      notes: payForm.notes.trim() || 'මුදල් ලබාගැනීම',
+      note: payForm.notes.trim() || (excessAmount > 0 ? `මුදල් ලබාගැනීම (අතිරික්තය: Rs. ${fmt(excessAmount)})` : 'මුදල් ලබාගැනීම'),
+      notes: payForm.notes.trim() || (excessAmount > 0 ? `මුදල් ලබාගැනීම (අතිරික්තය: Rs. ${fmt(excessAmount)})` : 'මුදල් ලබාගැනීම'),
       receiptNo: refNo,
       refNo,
       status: 'confirmed',
@@ -1292,7 +1311,12 @@ export default function CustomerDetailClient({
       synced: 0,
       _isPendingSync: true,
       balanceBefore: prevBal,
-      balanceAfter: newBal,
+      balanceAfter: rawNewBal,
+      debtBefore: Math.max(0, prevBal),
+      debtAfter: newDebt,
+      excessAmount: excessAmount,
+      advanceAmount: excessAmount,
+      isExcess: excessAmount > 0,
     };
 
     try {
@@ -1309,8 +1333,10 @@ export default function CustomerDetailClient({
       ]);
 
       await safeLocalDbUpdate('customers', resolvedId, {
-        currentBalance: newBal,
-        balance: newBal,
+        currentBalance: rawNewBal,
+        balance: rawNewBal,
+        advanceBalance: excessAmount,
+        excessAmount: excessAmount,
         lastPaymentAt: nowIso,
         updatedAt: nowIso,
         synced: 0,
@@ -1333,14 +1359,18 @@ export default function CustomerDetailClient({
             setDoc(doc(db, 'transactions', createdDocId), cloudRecord, { merge: true }),
             setDoc(doc(db, 'customerPayments', createdDocId), cloudRecord, { merge: true }),
             updateDoc(doc(db, 'customers', resolvedId), {
-              currentBalance: newBal,
-              balance: newBal,
+              currentBalance: rawNewBal,
+              balance: rawNewBal,
+              advanceBalance: excessAmount,
+              excessAmount: excessAmount,
               lastPaymentAt: serverTimestamp(),
               updatedAt: serverTimestamp(),
             }).catch(async () => {
               await setDoc(doc(db, 'customers', resolvedId), {
-                currentBalance: newBal,
-                balance: newBal,
+                currentBalance: rawNewBal,
+                balance: rawNewBal,
+                advanceBalance: excessAmount,
+                excessAmount: excessAmount,
                 lastPaymentAt: serverTimestamp(),
                 updatedAt: serverTimestamp(),
               }, { merge: true });
@@ -1360,12 +1390,20 @@ export default function CustomerDetailClient({
       // 3. INSTANT UI STATE UPDATE & AUTO-CALCULATOR
       const normPay = normalizePayment(localRecord, createdDocId);
       normPay.balanceBefore = prevBal;
-      normPay.balanceAfter = newBal;
+      normPay.balanceAfter = rawNewBal;
+      normPay.excessAmount = excessAmount;
+      normPay.advanceAmount = excessAmount;
+
       setPayments((prev) => [normPay, ...prev]);
+      setCustomer((prev) => ({
+        ...prev,
+        currentBalance: rawNewBal,
+        balance: rawNewBal,
+        advanceBalance: excessAmount,
+        excessAmount: excessAmount,
+      }));
 
-      setCustomer((prev) => ({ ...prev, currentBalance: newBal, balance: newBal }));
-      if (onUpdate) onUpdate({ currentBalance: newBal, balance: newBal });
-
+      if (onUpdate) onUpdate({ currentBalance: rawNewBal, balance: rawNewBal, advanceBalance: excessAmount });
       setShowAddPayModal(false);
       setPayForm({
         amount: '',
@@ -1374,9 +1412,14 @@ export default function CustomerDetailClient({
         notes: '',
         date: localDateStr(),
       });
-      showToast(`✅ මුදල් ලබාගැනීම සාර්ථකව සටහන් විය! (Rs.${fmt(amt)}) ${!isOnline ? '— Offline' : ''}`);
 
-      // 4. Open Print Receipt / WhatsApp Dialog with Previous & New Debt
+      if (excessAmount > 0) {
+        showToast(`✅ ගෙවීම සාර්ථකයි! අතිරික්ත මුදල (Advance): Rs. ${fmt(excessAmount)} ${!isOnline ? '— Offline' : ''}`);
+      } else {
+        showToast(`✅ මුදල් ලබාගැනීම සාර්ථකව සටහන් විය! (Rs.${fmt(amt)}) ${!isOnline ? '— Offline' : ''}`);
+      }
+
+      // 4. Open Print Receipt / WhatsApp Dialog with Previous & New Debt & Excess
       handlePrintPaymentReceipt(normPay);
     } catch (err) {
       console.error('Payment save error:', err);
@@ -1388,7 +1431,7 @@ export default function CustomerDetailClient({
 
   /* ════════════════════════════════════════
      7. PRINTING & RECEIPT OUTPUT HANDLERS
-     (🎯 Bulletproof "පෙර ණය" & "නව ණය" calculation for InvoiceOutputManager)
+     (🎯 Bulletproof "පෙර ණය", "නව ණය" සහ "අතිරික්ත මුදල" for InvoiceOutputManager)
   ════════════════════════════════════════ */
   const handlePrintInvoice = (inv) => {
     setOutputInvoice({
@@ -1405,6 +1448,8 @@ export default function CustomerDetailClient({
         address: customer?.address || inv.customerAddress,
         currentBalance: ledgerStats.officialBalance,
         balance: ledgerStats.officialBalance,
+        debtBalance: ledgerStats.debtBalance,
+        excessBalance: ledgerStats.excessBalance,
       },
     });
   };
@@ -1422,21 +1467,34 @@ export default function CustomerDetailClient({
     const disc = toNum(pay.discount);
     const totalDeducted = amt + disc;
 
-    let prevDebt = 0;
-    let newDebt = 0;
+    let prevBal = 0;
+    let rawNewBal = 0;
+
     if (pay.balanceBefore !== undefined && pay.balanceAfter !== undefined) {
-      prevDebt = toNum(pay.balanceBefore);
-      newDebt = toNum(pay.balanceAfter);
+      prevBal = toNum(pay.balanceBefore);
+      rawNewBal = toNum(pay.balanceAfter);
     } else if (pay.balanceAfter !== undefined) {
-      newDebt = toNum(pay.balanceAfter);
-      prevDebt = newDebt + totalDeducted;
+      rawNewBal = toNum(pay.balanceAfter);
+      prevBal = rawNewBal + totalDeducted;
     } else if (pay.balanceBefore !== undefined) {
-      prevDebt = toNum(pay.balanceBefore);
-      newDebt = Math.max(0, prevDebt - totalDeducted);
+      prevBal = toNum(pay.balanceBefore);
+      rawNewBal = prevBal - totalDeducted;
     } else {
-      newDebt = toNum(ledgerStats.officialBalance);
-      prevDebt = newDebt + totalDeducted;
+      rawNewBal = toNum(ledgerStats.officialBalance);
+      prevBal = rawNewBal + totalDeducted;
     }
+
+    // 🎯 Excess & Remaining Debt Breakdown
+    const prevDebt = Math.max(0, prevBal);
+    const actualNewDebt = Math.max(0, rawNewBal);
+    const excessAmount = rawNewBal < 0 ? Math.abs(rawNewBal) : toNum(pay.excessAmount || 0);
+
+    // Dynamic Remarks string
+    const remarksNote = pay.notes ? `${pay.notes}\n` : '';
+    const remarksDetails =
+      excessAmount > 0
+        ? `පෙර ණය: Rs. ${fmt(prevDebt)} | නව ණය: Rs. 0.00 | අතිරික්ත මුදල (Advance): Rs. ${fmt(excessAmount)}`
+        : `පෙර ණය: Rs. ${fmt(prevDebt)} | නව ණය: Rs. ${fmt(actualNewDebt)}`;
 
     const payload = {
       _isReceipt: true,
@@ -1464,25 +1522,40 @@ export default function CustomerDetailClient({
       paidAmount: amt,
       amountPaid: amt,
       receivedAmount: amt,
-      prevBalance: prevDebt,
-      previousBalance: prevDebt,
+
+      // Previous Debt Fields (Universal Coverage for Output Manager)
+      prevBalance: prevBal,
+      previousBalance: prevBal,
       prevDebt: prevDebt,
       previousDebt: prevDebt,
-      oldBalance: prevDebt,
+      oldBalance: prevBal,
       oldDebt: prevDebt,
-      customerPrevBalance: prevDebt,
-      customerBalance: prevDebt,
-      balanceBefore: prevDebt,
-      balance: newDebt,
-      currentBalance: newDebt,
-      newBalance: newDebt,
-      newDebt: newDebt,
-      remainingBalance: newDebt,
-      customerNewBalance: newDebt,
-      balanceAfter: newDebt,
-      balanceDue: newDebt,
-      dueAmount: newDebt,
-      totalDue: newDebt,
+      customerPrevBalance: prevBal,
+      customerBalance: prevBal,
+      balanceBefore: prevBal,
+
+      // New Debt & Balance Fields
+      balance: actualNewDebt,
+      currentBalance: rawNewBal,
+      newBalance: rawNewBal,
+      newDebt: actualNewDebt,
+      remainingBalance: actualNewDebt,
+      customerNewBalance: rawNewBal,
+      balanceAfter: rawNewBal,
+      balanceDue: actualNewDebt,
+      dueAmount: actualNewDebt,
+      totalDue: actualNewDebt,
+
+      // 🌟 Dedicated Excess & Advance Fields (100% Recognized by Invoice Output Templates)
+      excessAmount: excessAmount,
+      excessBalance: excessAmount,
+      advanceAmount: excessAmount,
+      advanceBalance: excessAmount,
+      overPaidAmount: excessAmount,
+      customerAdvance: excessAmount,
+      isExcess: excessAmount > 0,
+      hasAdvance: excessAmount > 0,
+
       customer: {
         id: customer?.id || resolvedId,
         customerId: customer?.customerId || customer?.id || resolvedId,
@@ -1491,19 +1564,22 @@ export default function CustomerDetailClient({
         address: customer?.address || '',
         prevDebt: prevDebt,
         previousDebt: prevDebt,
-        prevBalance: prevDebt,
-        previousBalance: prevDebt,
-        oldBalance: prevDebt,
+        prevBalance: prevBal,
+        previousBalance: prevBal,
+        oldBalance: prevBal,
         oldDebt: prevDebt,
-        customerBalance: prevDebt,
-        balanceBefore: prevDebt,
-        newDebt: newDebt,
-        newBalance: newDebt,
-        currentBalance: newDebt,
-        balance: newDebt,
-        balanceAfter: newDebt,
-        remainingBalance: newDebt,
-        totalDue: newDebt,
+        customerBalance: prevBal,
+        balanceBefore: prevBal,
+        newDebt: actualNewDebt,
+        newBalance: rawNewBal,
+        currentBalance: rawNewBal,
+        balance: actualNewDebt,
+        balanceAfter: rawNewBal,
+        remainingBalance: actualNewDebt,
+        totalDue: actualNewDebt,
+        excessAmount: excessAmount,
+        advanceBalance: excessAmount,
+        hasAdvance: excessAmount > 0,
       },
       customerData: {
         id: customer?.id || resolvedId,
@@ -1511,12 +1587,14 @@ export default function CustomerDetailClient({
         phone: customer?.phone || pay.customerPhone || '',
         address: customer?.address || '',
         prevDebt: prevDebt,
-        prevBalance: prevDebt,
-        previousBalance: prevDebt,
-        currentBalance: newDebt,
-        balance: newDebt,
-        newBalance: newDebt,
-        newDebt: newDebt,
+        prevBalance: prevBal,
+        previousBalance: prevBal,
+        currentBalance: rawNewBal,
+        balance: actualNewDebt,
+        newBalance: rawNewBal,
+        newDebt: actualNewDebt,
+        excessAmount: excessAmount,
+        advanceAmount: excessAmount,
       },
       items: [
         {
@@ -1540,31 +1618,34 @@ export default function CustomerDetailClient({
             ]
           : []),
       ],
-      remarks: pay.notes
-        ? `${pay.notes}\nපෙර ණය: Rs. ${fmt(prevDebt)} | නව ණය: Rs. ${fmt(newDebt)}`
-        : `පෙර ණය: Rs. ${fmt(prevDebt)} | නව ණය: Rs. ${fmt(newDebt)}`,
+      remarks: `${remarksNote}${remarksDetails}`,
     };
+
     setOutputInvoice(payload);
   };
 
   const handlePrintLoanVoucher = (ln) => {
     const amt = toNum(ln.amount);
+    let prevBal = 0;
+    let newBal = 0;
 
-    let prevDebt = 0;
-    let newDebt = 0;
     if (ln.balanceBefore !== undefined && ln.balanceAfter !== undefined) {
-      prevDebt = toNum(ln.balanceBefore);
-      newDebt = toNum(ln.balanceAfter);
+      prevBal = toNum(ln.balanceBefore);
+      newBal = toNum(ln.balanceAfter);
     } else if (ln.balanceAfter !== undefined) {
-      newDebt = toNum(ln.balanceAfter);
-      prevDebt = Math.max(0, newDebt - amt);
+      newBal = toNum(ln.balanceAfter);
+      prevBal = newBal - amt;
     } else if (ln.balanceBefore !== undefined) {
-      prevDebt = toNum(ln.balanceBefore);
-      newDebt = prevDebt + amt;
+      prevBal = toNum(ln.balanceBefore);
+      newBal = prevBal + amt;
     } else {
-      newDebt = toNum(ledgerStats.officialBalance);
-      prevDebt = Math.max(0, newDebt - amt);
+      newBal = toNum(ledgerStats.officialBalance);
+      prevBal = newBal - amt;
     }
+
+    const prevDebt = Math.max(0, prevBal);
+    const newDebt = Math.max(0, newBal);
+    const excessAmount = newBal < 0 ? Math.abs(newBal) : 0;
 
     const payload = {
       _isReceipt: true,
@@ -1590,25 +1671,27 @@ export default function CustomerDetailClient({
       payAmount: 0,
       paidAmount: 0,
       creditAmount: amt,
-      prevBalance: prevDebt,
-      previousBalance: prevDebt,
+      prevBalance: prevBal,
+      previousBalance: prevBal,
       prevDebt: prevDebt,
       previousDebt: prevDebt,
-      oldBalance: prevDebt,
+      oldBalance: prevBal,
       oldDebt: prevDebt,
-      customerPrevBalance: prevDebt,
-      customerBalance: prevDebt,
-      balanceBefore: prevDebt,
+      customerPrevBalance: prevBal,
+      customerBalance: prevBal,
+      balanceBefore: prevBal,
       balance: newDebt,
-      currentBalance: newDebt,
-      newBalance: newDebt,
+      currentBalance: newBal,
+      newBalance: newBal,
       newDebt: newDebt,
       remainingBalance: newDebt,
-      customerNewBalance: newDebt,
-      balanceAfter: newDebt,
+      customerNewBalance: newBal,
+      balanceAfter: newBal,
       balanceDue: newDebt,
       dueAmount: newDebt,
       totalDue: newDebt,
+      excessAmount: excessAmount,
+      advanceBalance: excessAmount,
       customer: {
         id: customer?.id || resolvedId,
         customerId: customer?.customerId || customer?.id || resolvedId,
@@ -1617,19 +1700,20 @@ export default function CustomerDetailClient({
         address: customer?.address || '',
         prevDebt: prevDebt,
         previousDebt: prevDebt,
-        prevBalance: prevDebt,
-        previousBalance: prevDebt,
-        oldBalance: prevDebt,
+        prevBalance: prevBal,
+        previousBalance: prevBal,
+        oldBalance: prevBal,
         oldDebt: prevDebt,
-        customerBalance: prevDebt,
-        balanceBefore: prevDebt,
+        customerBalance: prevBal,
+        balanceBefore: prevBal,
         newDebt: newDebt,
-        newBalance: newDebt,
-        currentBalance: newDebt,
+        newBalance: newBal,
+        currentBalance: newBal,
         balance: newDebt,
-        balanceAfter: newDebt,
+        balanceAfter: newBal,
         remainingBalance: newDebt,
         totalDue: newDebt,
+        excessAmount: excessAmount,
       },
       customerData: {
         id: customer?.id || resolvedId,
@@ -1637,11 +1721,11 @@ export default function CustomerDetailClient({
         phone: customer?.phone || ln.customerPhone || '',
         address: customer?.address || '',
         prevDebt: prevDebt,
-        prevBalance: prevDebt,
-        previousBalance: prevDebt,
-        currentBalance: newDebt,
+        prevBalance: prevBal,
+        previousBalance: prevBal,
+        currentBalance: newBal,
         balance: newDebt,
-        newBalance: newDebt,
+        newBalance: newBal,
         newDebt: newDebt,
       },
       items: [
@@ -1658,6 +1742,7 @@ export default function CustomerDetailClient({
         ? `${ln.notes}\nපෙර ණය: Rs. ${fmt(prevDebt)} | නව ණය: Rs. ${fmt(newDebt)}`
         : `පෙර ණය: Rs. ${fmt(prevDebt)} | නව ණය: Rs. ${fmt(newDebt)}`,
     };
+
     setOutputInvoice(payload);
   };
 
@@ -1703,17 +1788,21 @@ export default function CustomerDetailClient({
       totalDiscount: ledgerStats.totalSettlementDiscounts,
       netAmount: ledgerStats.totalInvoicesNet + ledgerStats.totalLoansAdded,
       payAmount: ledgerStats.totalPaymentsReceived + ledgerStats.totalInvoiceCounterPaid,
-      balance: ledgerStats.officialBalance,
+      balance: ledgerStats.debtBalance,
       currentBalance: ledgerStats.officialBalance,
       newBalance: ledgerStats.officialBalance,
       customerBalance: ledgerStats.officialBalance,
+      excessAmount: ledgerStats.excessBalance,
+      advanceBalance: ledgerStats.excessBalance,
       customer: {
         id: customer?.id || resolvedId,
         name: customer?.name || 'පාරිභෝගිකයා',
         phone: customer?.phone || '',
         address: customer?.address || '',
         currentBalance: ledgerStats.officialBalance,
-        balance: ledgerStats.officialBalance,
+        balance: ledgerStats.debtBalance,
+        debtBalance: ledgerStats.debtBalance,
+        excessBalance: ledgerStats.excessBalance,
       },
       items: statementItems,
     });
@@ -1752,15 +1841,16 @@ export default function CustomerDetailClient({
     });
   }, [combinedTimeline, searchTerm]);
 
-  // Dynamic Live Preview Values for Modals
+  // ⚡ DYNAMIC LIVE PREVIEW VALUES FOR MODALS (EXCESS AWARE)
   const liveLoanAmt = toNum(loanForm.amount);
   const liveLoanNewBal = ledgerStats.officialBalance + liveLoanAmt;
 
   const livePayAmt = toNum(payForm.amount);
   const livePayDisc = toNum(payForm.discount);
   const livePayTotalDeduct = livePayAmt + livePayDisc;
-  const livePayNewBal = Math.max(0, ledgerStats.officialBalance - livePayTotalDeduct);
-  const livePayExcess = livePayTotalDeduct > ledgerStats.officialBalance ? livePayTotalDeduct - ledgerStats.officialBalance : 0;
+  const liveRawNewBal = ledgerStats.officialBalance - livePayTotalDeduct;
+  const livePayRemainingDebt = Math.max(0, liveRawNewBal);
+  const livePayExcess = liveRawNewBal < -0.001 ? Math.abs(liveRawNewBal) : 0;
 
   /* ════════════════════════════════════════
      RENDER
@@ -1803,7 +1893,6 @@ export default function CustomerDetailClient({
               <h2 style={{ margin: 0, fontSize: 22, fontWeight: 900, color: '#0f172a' }}>
                 {customer?.name || 'පාරිභෝගික විස්තර'}
               </h2>
-
               <button
                 onClick={() => setShowEditCustomerModal(true)}
                 style={S.btnEditProfile}
@@ -1811,7 +1900,6 @@ export default function CustomerDetailClient({
               >
                 ✏️ සංස්කරණය
               </button>
-
               {customer?.nic && <span style={S.badge}>🆔 {customer.nic}</span>}
               {!isOnline && (
                 <span style={{ ...S.badge, background: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca' }}>
@@ -1838,20 +1926,28 @@ export default function CustomerDetailClient({
             </div>
           </div>
 
-          {/* Current Debt Badge & Action Controls */}
+          {/* Current Debt or Advance Badge & Action Controls */}
           <div style={{ textAlign: 'right', display: 'flex', flexDirection: 'column', gap: 8, alignItems: 'flex-end' }}>
             <div>
               <div style={{ fontSize: 11, fontWeight: 800, color: '#64748b', textTransform: 'uppercase' }}>
-                වත්මන් ණය ශේෂය (Current Balance)
+                {ledgerStats.isExcess
+                  ? 'අතිරික්ත / අත්තිකාරම් ශේෂය (Advance Credit)'
+                  : 'වත්මන් ණය ශේෂය (Current Balance)'}
               </div>
               <div
                 style={{
                   fontSize: 24,
                   fontWeight: 900,
-                  color: ledgerStats.officialBalance > 0.01 ? '#dc2626' : '#16a34a',
+                  color: ledgerStats.isExcess
+                    ? '#0284c7'
+                    : ledgerStats.officialBalance > 0.01
+                    ? '#dc2626'
+                    : '#16a34a',
                 }}
               >
-                Rs. {fmt(ledgerStats.officialBalance)}
+                {ledgerStats.isExcess
+                  ? `+ Rs. ${fmt(ledgerStats.excessBalance)} (අතිරික්ත)`
+                  : `Rs. ${fmt(ledgerStats.officialBalance)}`}
               </div>
             </div>
 
@@ -1914,13 +2010,24 @@ export default function CustomerDetailClient({
           </div>
         </div>
 
-        <div style={{ ...S.statBox, background: '#fef2f2', borderColor: '#fecaca' }}>
-          <div style={{ fontSize: 11, fontWeight: 700, color: '#991b1b' }}>⚖️ පියවීමට ඇති ශේෂය</div>
-          <div style={{ fontSize: 18, fontWeight: 900, color: '#dc2626', marginTop: 4 }}>
-            Rs. {fmt(ledgerStats.officialBalance)}
+        {/* Dynamic Card: Debt Due OR Excess Advance */}
+        {ledgerStats.isExcess ? (
+          <div style={{ ...S.statBox, background: '#f0f9ff', borderColor: '#bae6fd' }}>
+            <div style={{ fontSize: 11, fontWeight: 700, color: '#0369a1' }}>💰 අතිරික්ත මුදල (Advance)</div>
+            <div style={{ fontSize: 18, fontWeight: 900, color: '#0284c7', marginTop: 4 }}>
+              Rs. {fmt(ledgerStats.excessBalance)}
+            </div>
+            <div style={{ fontSize: 11, color: '#38bdf8', marginTop: 2 }}>පාරිභෝගික අත්තිකාරම්</div>
           </div>
-          <div style={{ fontSize: 11, color: '#f87171', marginTop: 2 }}>නියමිත ගෙවීම</div>
-        </div>
+        ) : (
+          <div style={{ ...S.statBox, background: '#fef2f2', borderColor: '#fecaca' }}>
+            <div style={{ fontSize: 11, fontWeight: 700, color: '#991b1b' }}>⚖️ පියවීමට ඇති ශේෂය</div>
+            <div style={{ fontSize: 18, fontWeight: 900, color: '#dc2626', marginTop: 4 }}>
+              Rs. {fmt(ledgerStats.officialBalance)}
+            </div>
+            <div style={{ fontSize: 11, color: '#f87171', marginTop: 2 }}>නියමිත ගෙවීම</div>
+          </div>
+        )}
       </div>
 
       {/* ── TABS & SEARCH BAR ── */}
@@ -1945,7 +2052,6 @@ export default function CustomerDetailClient({
             </button>
           ))}
         </div>
-
         <div style={{ position: 'relative', minWidth: 220 }}>
           <input
             type="text"
@@ -1988,7 +2094,6 @@ export default function CustomerDetailClient({
                   const isInv = item.entryType === 'invoice';
                   const isLoan = item.entryType === 'loan';
                   const isPay = item.entryType === 'payment';
-
                   return (
                     <tr key={item.id || idx} style={S.tr}>
                       <td style={S.td}>
@@ -2223,7 +2328,6 @@ export default function CustomerDetailClient({
             </div>
 
             <form onSubmit={handleSaveCustomerProfile} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-              
               {/* Photo Upload & Preview Section */}
               <div style={S.photoSectionBox}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 16 }}>
@@ -2244,7 +2348,6 @@ export default function CustomerDetailClient({
                       {(customerForm.name || 'C')[0]?.toUpperCase() || 'C'}
                     </div>
                   )}
-
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 8, flex: 1 }}>
                     <div style={{ fontSize: 13, fontWeight: 800, color: '#1e293b' }}>
                       පාරිභෝගික ඡායාරූපය (Profile Photo)
@@ -2394,7 +2497,6 @@ export default function CustomerDetailClient({
                 ✕
               </button>
             </div>
-
             <form onSubmit={handleAddLoanSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
               <div>
                 <label style={S.label}>ණය මුදල (Amount Rs.) *</label>
@@ -2414,7 +2516,11 @@ export default function CustomerDetailClient({
               <div style={S.previewCard}>
                 <div style={S.previewRow}>
                   <span style={S.previewLabel}>වත්මන් ශේෂය (Current Balance):</span>
-                  <span style={S.previewVal}>Rs. {fmt(ledgerStats.officialBalance)}</span>
+                  <span style={S.previewVal}>
+                    {ledgerStats.isExcess
+                      ? `+ Rs. ${fmt(ledgerStats.excessBalance)} (අතිරික්ත)`
+                      : `Rs. ${fmt(ledgerStats.officialBalance)}`}
+                  </span>
                 </div>
                 <div style={S.previewRow}>
                   <span style={{ ...S.previewLabel, color: '#ea580c' }}>එකතු වන ණය මුදල (+):</span>
@@ -2426,8 +2532,17 @@ export default function CustomerDetailClient({
                   <span style={{ ...S.previewLabel, fontWeight: 900, color: '#0f172a', fontSize: 13 }}>
                     නව ශේෂය (New Balance):
                   </span>
-                  <span style={{ ...S.previewVal, fontWeight: 900, color: '#dc2626', fontSize: 17 }}>
-                    Rs. {fmt(liveLoanNewBal)}
+                  <span
+                    style={{
+                      ...S.previewVal,
+                      fontWeight: 900,
+                      color: liveLoanNewBal < 0 ? '#0284c7' : '#dc2626',
+                      fontSize: 17,
+                    }}
+                  >
+                    {liveLoanNewBal < 0
+                      ? `+ Rs. ${fmt(Math.abs(liveLoanNewBal))} (අතිරික්ත)`
+                      : `Rs. ${fmt(liveLoanNewBal)}`}
                   </span>
                 </div>
               </div>
@@ -2466,7 +2581,7 @@ export default function CustomerDetailClient({
         </div>
       )}
 
-      {/* ── MODAL 2: RECEIVE CUSTOMER PAYMENT ── */}
+      {/* ── MODAL 2: RECEIVE CUSTOMER PAYMENT (EXCESS PREVIEW AWARE) ── */}
       {showAddPayModal && (
         <div style={S.modalOverlay}>
           <div style={S.modalBox}>
@@ -2504,11 +2619,15 @@ export default function CustomerDetailClient({
                 />
               </div>
 
-              {/* ⚡ REALTIME DYNAMIC LIVE BALANCE PREVIEW CARD */}
+              {/* ⚡ REALTIME DYNAMIC LIVE BALANCE PREVIEW CARD (EXCESS / ADVANCE HIGHLIGHT) */}
               <div style={{ ...S.previewCard, background: '#f0fdf4', borderColor: '#bbf7d0' }}>
                 <div style={S.previewRow}>
                   <span style={S.previewLabel}>වත්මන් ශේෂය (Current Balance):</span>
-                  <span style={S.previewVal}>Rs. {fmt(ledgerStats.officialBalance)}</span>
+                  <span style={S.previewVal}>
+                    {ledgerStats.isExcess
+                      ? `+ Rs. ${fmt(ledgerStats.excessBalance)} (අතිරික්ත)`
+                      : `Rs. ${fmt(ledgerStats.officialBalance)}`}
+                  </span>
                 </div>
                 <div style={S.previewRow}>
                   <span style={{ ...S.previewLabel, color: '#16a34a' }}>ලැබෙන මුදල (-):</span>
@@ -2524,18 +2643,43 @@ export default function CustomerDetailClient({
                     </span>
                   </div>
                 )}
+
                 <div style={{ ...S.previewRow, borderTop: '2px dashed #bbf7d0', paddingTop: 8, marginTop: 4 }}>
                   <span style={{ ...S.previewLabel, fontWeight: 900, color: '#0f172a', fontSize: 13 }}>
-                    නව ඉතිරි ශේෂය (Remaining Balance):
+                    නව ඉතිරි ණය (Remaining Debt):
                   </span>
-                  <span style={{ ...S.previewVal, fontWeight: 900, color: livePayNewBal > 0 ? '#dc2626' : '#16a34a', fontSize: 17 }}>
-                    Rs. {fmt(livePayNewBal)}
+                  <span
+                    style={{
+                      ...S.previewVal,
+                      fontWeight: 900,
+                      color: livePayRemainingDebt > 0 ? '#dc2626' : '#16a34a',
+                      fontSize: 17,
+                    }}
+                  >
+                    Rs. {fmt(livePayRemainingDebt)}
                   </span>
                 </div>
+
+                {/* 🌟 VIVID EXCESS / ADVANCE PREVIEW ALERT */}
                 {livePayExcess > 0 && (
-                  <div style={{ ...S.previewRow, marginTop: 4, color: '#2563eb' }}>
-                    <span style={{ fontSize: 11, fontWeight: 800 }}>අත්තිකාරම් / අතිරික්ත (Advance):</span>
-                    <span style={{ fontSize: 13, fontWeight: 900 }}>Rs. {fmt(livePayExcess)}</span>
+                  <div
+                    style={{
+                      marginTop: 8,
+                      padding: '8px 12px',
+                      background: '#eff6ff',
+                      borderRadius: 8,
+                      border: '1.5px solid #bfdbfe',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                    }}
+                  >
+                    <span style={{ fontSize: 12, fontWeight: 900, color: '#1e40af' }}>
+                      🌟 අතිරික්ත මුදල (Advance Credit):
+                    </span>
+                    <span style={{ fontSize: 15, fontWeight: 900, color: '#2563eb' }}>
+                      Rs. {fmt(livePayExcess)}
+                    </span>
                   </div>
                 )}
               </div>
