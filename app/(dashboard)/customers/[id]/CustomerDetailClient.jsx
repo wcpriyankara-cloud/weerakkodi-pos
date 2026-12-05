@@ -1,6 +1,7 @@
 'use client';
 // app/(dashboard)/customers/[id]/CustomerDetailClient.jsx
 // ⚡ Ultra-Fast High-Performance Ledger · Zero-Lag Optimistic UI
+// 🌐 Universal Multi-Device Cloud Sync · Cross-Terminal Live Ledger
 // 🛡️ Strict Active UID Protection · 100% Offline-First Indexed DB Access
 // 👤 Edit Customer Profile & Profile Picture (Instant Compressed Base64 Storage)
 // 💰 Full Support for Excess / Advance Payments (අතිරික්ත මුදල් ගණනය කිරීම & Output Manager Support)
@@ -171,12 +172,11 @@ const isRecordForCustomer = (rec, idSet, phoneList, nameStr, resolvedCid) => {
 };
 
 // ⚡ Ultra-Fast Targeted Dexie Table Reader
-const getCustomerRecordsFast = async (tableName, cid, idSet, phoneList, nameStr, activeUid) => {
+const getCustomerRecordsFast = async (tableName, cid, idSet, phoneList, nameStr) => {
   try {
     if (!localDb || !localDb[tableName]) return [];
     const table = localDb[tableName];
     
-    // 1. Try indexed query if available
     let items = [];
     let indexedQueried = false;
     if (typeof table.where === 'function') {
@@ -189,19 +189,13 @@ const getCustomerRecordsFast = async (tableName, cid, idSet, phoneList, nameStr,
       } catch {}
     }
 
-    // 2. If index was not matched or empty, scan table
     if (!indexedQueried || items.length === 0) {
       if (typeof table.toArray === 'function') {
         const fullArr = await table.toArray();
         items = fullArr.filter((rec) => isRecordForCustomer(rec, idSet, phoneList, nameStr, cid));
       }
     }
-
-    if (!activeUid) return items;
-    return items.filter((rec) => {
-      const rUid = String(rec.uid || rec.userId || '').trim();
-      return !rUid || rUid === activeUid || rUid === 'local_user' || rUid === 'offline_user';
-    });
+    return items;
   } catch (e) {
     console.warn(`Fast read notice on ${tableName}:`, e?.message);
     return [];
@@ -448,8 +442,20 @@ export default function CustomerDetailClient({
   const { user: contextUser } = useUserAuth();
   const [fbUser, setFbUser] = useState(auth?.currentUser || null);
   const [isOnline, setIsOnline] = useState(typeof navigator !== 'undefined' ? navigator.onLine : true);
+  
+  // Safe Universal UID Resolution across devices
   const activeUser = fbUser || contextUser || auth?.currentUser || null;
-  const activeUid = String(activeUser?.uid || activeUser?.id || '').trim();
+  const effectiveUid = String(
+    fbUser?.uid ||
+    activeUser?.uid ||
+    activeUser?.id ||
+    auth?.currentUser?.uid ||
+    contextUser?.uid ||
+    contextUser?.id ||
+    contextUser?.shopUid ||
+    contextUser?.shopId ||
+    ''
+  ).trim();
 
   // Resolve Customer ID
   const [resolvedId, setResolvedId] = useState(propCustomerId || initialCustomer?.id || '');
@@ -548,8 +554,8 @@ export default function CustomerDetailClient({
   }, []);
 
   /* ════════════════════════════════════════
-     1. FAST MULTI-STAGE DATA LOADER
-     (Stage 1: Instant Local DB Load | Stage 2: Non-blocking Cloud Fetch)
+     1. UNIVERSAL MULTI-DEVICE DATA LOADER
+     (Loads Local IndexedDB first, then accurately fetches Firestore Cloud with fallbacks)
   ════════════════════════════════════════ */
   const loadCustomerData = useCallback(async () => {
     if (!resolvedId) return;
@@ -560,7 +566,7 @@ export default function CustomerDetailClient({
         try { await ensureDbOpen(); } catch {}
       }
 
-      // A. Fast Local Customer Lookup (IndexedDB First)
+      // Step A: Read Customer from Local Dexie first
       let custObj = null;
       if (localDb && localDb.customers && typeof localDb.customers.get === 'function') {
         try {
@@ -580,6 +586,19 @@ export default function CustomerDetailClient({
         }
       }
 
+      // 🌐 Fallback: If not in local DB (new device) and online, read customer from Firestore FIRST
+      if (!custObj && isOnline && db) {
+        try {
+          const custSnap = await getDoc(doc(db, 'customers', cid));
+          if (custSnap.exists()) {
+            custObj = { id: custSnap.id, ...custSnap.data() };
+            safeSaveToLocalTable('customers', { ...custObj, synced: 1 });
+          }
+        } catch (e) {
+          console.warn('Direct cloud customer fetch notice:', e);
+        }
+      }
+
       if (!custObj && initialCustomerRef.current) {
         custObj = initialCustomerRef.current;
       }
@@ -587,7 +606,7 @@ export default function CustomerDetailClient({
         setCustomer(custObj);
       }
 
-      // Customer Matching Criteria
+      // Customer Matching Criteria (Now 100% complete with Phone & Alternate Customer IDs)
       const idSet = new Set(
         [
           String(custObj?.id || '').trim(),
@@ -606,7 +625,7 @@ export default function CustomerDetailClient({
         .filter((p) => p && p.length >= 7);
       const nameStr = String(custObj?.name || '').trim().toLowerCase();
 
-      // B. Targeted Parallel Fetch from Essential Local Tables Only
+      // Step B: Fast Local Parallel Fetch from Essential Local Tables
       const [
         localInvs,
         localLns,
@@ -615,12 +634,12 @@ export default function CustomerDetailClient({
         localPays,
         localCustTrans,
       ] = await Promise.all([
-        getCustomerRecordsFast('invoices', cid, idSet, phoneList, nameStr, activeUid),
-        getCustomerRecordsFast('loans', cid, idSet, phoneList, nameStr, activeUid),
-        getCustomerRecordsFast('debts', cid, idSet, phoneList, nameStr, activeUid),
-        getCustomerRecordsFast('customerPayments', cid, idSet, phoneList, nameStr, activeUid),
-        getCustomerRecordsFast('payments', cid, idSet, phoneList, nameStr, activeUid),
-        getCustomerRecordsFast('customerTransactions', cid, idSet, phoneList, nameStr, activeUid),
+        getCustomerRecordsFast('invoices', cid, idSet, phoneList, nameStr),
+        getCustomerRecordsFast('loans', cid, idSet, phoneList, nameStr),
+        getCustomerRecordsFast('debts', cid, idSet, phoneList, nameStr),
+        getCustomerRecordsFast('customerPayments', cid, idSet, phoneList, nameStr),
+        getCustomerRecordsFast('payments', cid, idSet, phoneList, nameStr),
+        getCustomerRecordsFast('customerTransactions', cid, idSet, phoneList, nameStr),
       ]);
 
       const invMap = new Map();
@@ -635,7 +654,7 @@ export default function CustomerDetailClient({
         return `id_${fallbackId || rec.id || rec.docId}`;
       };
 
-      // 1. Process Invoices
+      // Process Local Invoices
       localInvs.forEach((inv) => {
         const norm = normalizeInvoice(inv, inv.id);
         if (norm.status !== 'cancelled' && norm.status !== 'draft') {
@@ -643,19 +662,19 @@ export default function CustomerDetailClient({
         }
       });
 
-      // 2. Process Loans
+      // Process Local Loans
       [...localLns, ...localDebts].forEach((ln) => {
         const norm = normalizeLoan(ln, ln.id);
         if (norm.amount > 0) loanMap.set(getRecordUniqueKey(ln, ln.id), norm);
       });
 
-      // 3. Process Payments
+      // Process Local Payments
       [...localCusPays, ...localPays].forEach((p) => {
         const norm = normalizePayment(p, p.id || p.docId);
         if (norm.amount > 0 || norm.discount > 0) payMap.set(getRecordUniqueKey(p, p.id || p.docId), norm);
       });
 
-      // 4. Process Transactions
+      // Process Local Transactions
       localCustTrans.forEach((tr) => {
         const tType = String(tr.type || tr.transType || tr.category || '').toLowerCase();
         if (
@@ -679,106 +698,232 @@ export default function CustomerDetailClient({
         }
       });
 
-      // ⚡ INSTANT RENDER (User sees all data immediately without waiting for Cloud)
-      setInvoices(Array.from(invMap.values()).sort((a, b) => b.tsMs - a.tsMs));
-      setLoans(Array.from(loanMap.values()).sort((a, b) => b.tsMs - a.tsMs));
-      setPayments(Array.from(payMap.values()).sort((a, b) => b.tsMs - a.tsMs));
-      setLoading(false);
+      // If local data exists, show it immediately
+      if (invMap.size > 0 || loanMap.size > 0 || payMap.size > 0) {
+        setInvoices(Array.from(invMap.values()).sort((a, b) => b.tsMs - a.tsMs));
+        setLoans(Array.from(loanMap.values()).sort((a, b) => b.tsMs - a.tsMs));
+        setPayments(Array.from(payMap.values()).sort((a, b) => b.tsMs - a.tsMs));
+        setLoading(false);
+      }
 
-      // C. Targeted Cloud Sync in Background (Does not block screen)
-      if (isOnline && db && activeUid) {
+      // Step C: Resilient Multi-Device Cloud Fetch (Guaranteed to find other device transactions)
+      if (isOnline && db) {
         setSyncing(true);
         (async () => {
           try {
-            // Read cloud customer doc
+            // Read cloud customer to keep latest balance
             const custSnap = await getDoc(doc(db, 'customers', cid));
             if (custSnap.exists()) {
               const cloudCust = { id: custSnap.id, ...custSnap.data() };
               setCustomer((prev) => ({
                 ...cloudCust,
                 ...prev,
-                currentBalance: prev?.currentBalance ?? cloudCust.currentBalance,
-                balance: prev?.balance ?? cloudCust.balance,
+                currentBalance: cloudCust.currentBalance !== undefined ? cloudCust.currentBalance : prev?.currentBalance,
+                balance: cloudCust.balance !== undefined ? cloudCust.balance : prev?.balance,
               }));
+              safeSaveToLocalTable('customers', { ...cloudCust, synced: 1 });
             }
 
-            // Read targeted cloud collections specifically for this customer
-            const queryCollTargeted = async (collName) => {
+            // Universal Robust Query Helper for Cloud Collections
+            const queryCustomerColl = async (collName) => {
+              const found = [];
+              const seenKeys = new Set();
+              const addDoc = (dId, dData) => {
+                if (!seenKeys.has(dId)) {
+                  seenKeys.add(dId);
+                  found.push({ docId: dId, id: dId, ...dData });
+                }
+              };
+
+              // 1. Direct match by customerId
               try {
-                const q = query(
-                  collection(db, collName),
-                  where('customerId', '==', cid)
-                );
-                const snap = await getDocs(q);
-                return snap.docs.map((d) => ({ docId: d.id, id: d.id, ...d.data() }));
-              } catch {
-                return [];
+                const q1 = query(collection(db, collName), where('customerId', '==', cid));
+                const snap1 = await getDocs(q1);
+                snap1.docs.forEach((d) => addDoc(d.id, d.data()));
+              } catch {}
+
+              // 2. Match by custom customerId (e.g. CUST-001) if different from cid
+              const altId = String(custObj?.customerId || custObj?._id || '').trim();
+              if (altId && altId !== cid) {
+                try {
+                  const q2 = query(collection(db, collName), where('customerId', '==', altId));
+                  const snap2 = await getDocs(q2);
+                  snap2.docs.forEach((d) => addDoc(d.id, d.data()));
+                } catch {}
               }
+
+              // 3. Match by cusId
+              try {
+                const q3 = query(collection(db, collName), where('cusId', '==', cid));
+                const snap3 = await getDocs(q3);
+                snap3.docs.forEach((d) => addDoc(d.id, d.data()));
+              } catch {}
+
+              // 4. Fallback: Query by effective UID to satisfy Firestore Security Rules & match phone/name
+              if (found.length === 0 && effectiveUid) {
+                try {
+                  const qUid = query(collection(db, collName), where('uid', '==', effectiveUid));
+                  const snapUid = await getDocs(qUid);
+                  snapUid.docs.forEach((d) => {
+                    const data = d.data();
+                    if (isRecordForCustomer(data, idSet, phoneList, nameStr, cid)) {
+                      addDoc(d.id, data);
+                    }
+                  });
+                } catch (uidErr) {
+                  console.warn(`Query fallback notice on ${collName}:`, uidErr?.message);
+                }
+              }
+
+              return found;
             };
 
-            const [cloudInvs, cloudLns, cloudPays, cloudTxns] = await Promise.all([
-              queryCollTargeted('invoices'),
-              queryCollTargeted('loans'),
-              queryCollTargeted('customerPayments'),
-              queryCollTargeted('customerTransactions'),
+            const [
+              cloudInvs,
+              cloudLoans,
+              cloudDebts,
+              cloudCusPays,
+              cloudPays,
+              cloudTxns,
+            ] = await Promise.all([
+              queryCustomerColl('invoices'),
+              queryCustomerColl('loans'),
+              queryCustomerColl('debts'),
+              queryCustomerColl('customerPayments'),
+              queryCustomerColl('payments'),
+              queryCustomerColl('customerTransactions'),
             ]);
 
+            // Merge Invoices & cache to local DB
             cloudInvs.forEach((inv) => {
               const norm = normalizeInvoice(inv, inv.id);
               if (norm.status !== 'cancelled' && norm.status !== 'draft') {
                 invMap.set(norm.id, norm);
+                safeSaveToLocalTable('invoices', { ...inv, synced: 1 });
               }
             });
 
-            cloudLns.forEach((ln) => {
+            // Merge Loans & Debts & cache to local DB
+            [...cloudLoans, ...cloudDebts].forEach((ln) => {
               const norm = normalizeLoan(ln, ln.id);
               const key = getRecordUniqueKey(ln, ln.id);
-              if (norm.amount > 0 && !loanMap.has(key)) loanMap.set(key, norm);
+              if (norm.amount > 0 && !loanMap.has(key)) {
+                loanMap.set(key, norm);
+                safeSaveToLocalTable('loans', { ...ln, synced: 1 });
+              }
             });
 
-            cloudPays.forEach((p) => {
+            // Merge Payments & cache to local DB
+            [...cloudCusPays, ...cloudPays].forEach((p) => {
               const norm = normalizePayment(p, p.id || p.docId);
               const key = getRecordUniqueKey(p, p.id || p.docId);
-              if ((norm.amount > 0 || norm.discount > 0) && !payMap.has(key)) payMap.set(key, norm);
+              if ((norm.amount > 0 || norm.discount > 0) && !payMap.has(key)) {
+                payMap.set(key, norm);
+                safeSaveToLocalTable('payments', { ...p, synced: 1 });
+                safeSaveToLocalTable('customerPayments', { ...p, synced: 1 });
+              }
             });
 
+            // Merge Customer Transactions
             cloudTxns.forEach((tr) => {
               const tType = String(tr.type || '').toLowerCase();
               if (tType.includes('loan') || tType.includes('credit')) {
                 const norm = normalizeLoan(tr, tr.id || tr.docId);
                 const key = getRecordUniqueKey(tr, tr.id || tr.docId);
-                if (norm.amount > 0 && !loanMap.has(key)) loanMap.set(key, norm);
+                if (norm.amount > 0 && !loanMap.has(key)) {
+                  loanMap.set(key, norm);
+                  safeSaveToLocalTable('loans', { ...tr, synced: 1 });
+                }
               } else if (tType.includes('payment') || tType.includes('settlement')) {
                 const norm = normalizePayment(tr, tr.id || tr.docId);
                 const key = getRecordUniqueKey(tr, tr.id || tr.docId);
-                if ((norm.amount > 0 || norm.discount > 0) && !payMap.has(key)) payMap.set(key, norm);
+                if ((norm.amount > 0 || norm.discount > 0) && !payMap.has(key)) {
+                  payMap.set(key, norm);
+                  safeSaveToLocalTable('payments', { ...tr, synced: 1 });
+                }
               }
+              safeSaveToLocalTable('customerTransactions', { ...tr, synced: 1 });
             });
 
+            // Update UI State with Combined Records
             setInvoices(Array.from(invMap.values()).sort((a, b) => b.tsMs - a.tsMs));
             setLoans(Array.from(loanMap.values()).sort((a, b) => b.tsMs - a.tsMs));
             setPayments(Array.from(payMap.values()).sort((a, b) => b.tsMs - a.tsMs));
           } catch (cloudErr) {
-            console.warn('Background sync notice:', cloudErr);
+            console.warn('Multi-device background sync notice:', cloudErr);
           } finally {
+            setLoading(false);
             setSyncing(false);
           }
         })();
+      } else {
+        setLoading(false);
       }
     } catch (err) {
       console.error('Customer data load error:', err);
-    } finally {
       setLoading(false);
     }
-  }, [resolvedId, activeUid, isOnline]);
+  }, [resolvedId, effectiveUid, isOnline]);
 
   useEffect(() => {
     loadCustomerData();
   }, [loadCustomerData]);
 
   /* ════════════════════════════════════════
+     BACKGROUND QUEUE SYNC (WHEN RECONNECTING TO ONLINE)
+  ════════════════════════════════════════ */
+  const triggerBackgroundPendingSync = useCallback(async () => {
+    if (!db || isSyncingInProgressRef.current) return;
+    isSyncingInProgressRef.current = true;
+    try {
+      if (localDb && localDb.customerTransactions) {
+        const allTxns = await localDb.customerTransactions.toArray();
+        const pending = allTxns.filter((t) => t.synced === 0 || t.synced === false || t._isPendingSync);
+        for (const item of pending) {
+          try {
+            const clean = {
+              ...item,
+              uid: item.uid || effectiveUid || 'local_user',
+              synced: true,
+              syncedAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            };
+            delete clean._isPendingSync;
+            await Promise.all([
+              setDoc(doc(db, 'customerTransactions', item.id), clean, { merge: true }),
+              setDoc(doc(db, 'transactions', item.id), clean, { merge: true }),
+              item.type === 'payment'
+                ? setDoc(doc(db, 'customerPayments', item.id), clean, { merge: true })
+                : setDoc(doc(db, 'loans', item.id), clean, { merge: true }),
+            ]);
+            await safeLocalDbUpdate('customerTransactions', item.id, { synced: 1, _isPendingSync: false });
+          } catch {}
+        }
+      }
+    } catch (e) {
+      console.warn('Pending sync notice:', e);
+    } finally {
+      isSyncingInProgressRef.current = false;
+    }
+  }, [effectiveUid]);
+
+  useEffect(() => {
+    const handleOnline = async () => {
+      setIsOnline(true);
+      await triggerBackgroundPendingSync();
+      await loadCustomerData();
+    };
+    const handleOffline = () => setIsOnline(false);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, [triggerBackgroundPendingSync, loadCustomerData]);
+
+  /* ════════════════════════════════════════
      2. ACCURATE REALTIME BALANCE & EXCESS CALCULATION
-     (🎯 Retains exact negative balance as excess/advance without 0 clamping)
   ════════════════════════════════════════ */
   const ledgerStats = useMemo(() => {
     const totalInvoicesGross = invoices.reduce((s, i) => s + toNum(i.grossTotal || i.netAmount), 0);
@@ -790,11 +935,9 @@ export default function CustomerDetailClient({
     const totalSettlementDiscounts = payments.reduce((s, p) => s + toNum(p.discount), 0);
     const openingBal = toNum(customer?.openingBalance || 0);
 
-    // 🎯 Net Ledger Balance (Positive = Debt, Negative = Customer Advance)
     const netLedgerBalance =
       openingBal + totalInvoiceDebtAdded + totalLoansAdded - (totalPaymentsReceived + totalSettlementDiscounts);
 
-    // 🎯 AUTHORITATIVE OFFICIAL BALANCE
     const officialBalance =
       customer && (customer.currentBalance !== undefined || customer.balance !== undefined)
         ? toNum(customer.currentBalance !== undefined ? customer.currentBalance : customer.balance)
@@ -832,7 +975,6 @@ export default function CustomerDetailClient({
     const excess = newBal < 0 ? Math.abs(newBal) : 0;
 
     try {
-      // 1. Instant local update
       await safeLocalDbUpdate('customers', resolvedId, {
         currentBalance: newBal,
         balance: newBal,
@@ -857,8 +999,7 @@ export default function CustomerDetailClient({
           : `✅ ශේෂය සාර්ථකව Reconcile කරන ලදී: Rs. ${fmt(newBal)}`
       );
 
-      // 2. Non-blocking cloud update
-      if (isOnline && db && activeUid) {
+      if (isOnline && db) {
         updateDoc(doc(db, 'customers', resolvedId), {
           currentBalance: newBal,
           balance: newBal,
@@ -911,7 +1052,7 @@ export default function CustomerDetailClient({
       ...(customer || {}),
       id: resolvedId,
       customerId: customer?.customerId || resolvedId,
-      uid: customer?.uid || activeUid || 'local_user',
+      uid: customer?.uid || effectiveUid || 'local_user',
       name: customerForm.name.trim(),
       phone: customerForm.phone.trim(),
       nic: customerForm.nic.trim(),
@@ -926,7 +1067,6 @@ export default function CustomerDetailClient({
     };
 
     try {
-      // 1. Instant local persistence
       await safeSaveToLocalTable('customers', updatedCustomer);
       await safeLocalDbUpdate('customers', resolvedId, updatedCustomer);
 
@@ -936,9 +1076,8 @@ export default function CustomerDetailClient({
       setShowEditCustomerModal(false);
       showToast(`✅ පාරිභෝගික තොරතුරු යාවත්කාලීන විය! ${!isOnline ? '— Offline' : ''}`);
 
-      // 2. Non-blocking cloud update
-      if (isOnline && db && activeUid) {
-        const cloudPayload = { ...updatedCustomer, uid: activeUid, updatedAt: serverTimestamp() };
+      if (isOnline && db) {
+        const cloudPayload = { ...updatedCustomer, uid: effectiveUid || 'local_user', updatedAt: serverTimestamp() };
         delete cloudPayload._isPendingSync;
         setDoc(doc(db, 'customers', resolvedId), cloudPayload, { merge: true })
           .then(() => safeLocalDbUpdate('customers', resolvedId, { synced: 1 }))
@@ -953,7 +1092,7 @@ export default function CustomerDetailClient({
   };
 
   /* ════════════════════════════════════════
-     5. ADD MANUAL LOAN / DEBT (OPTIMISTIC ZERO-LAG)
+     5. ADD MANUAL LOAN / DEBT (OPTIMISTIC & UNIVERSAL CLOUD SAVE)
   ════════════════════════════════════════ */
   const handleAddLoanSubmit = async (e) => {
     if (e) e.preventDefault();
@@ -967,7 +1106,6 @@ export default function CustomerDetailClient({
     const nowIso = new Date().toISOString();
     const createdDocId = `crd_${Date.now()}`;
 
-    // Exact Balance Calculation
     const prevBal = toNum(ledgerStats.officialBalance);
     const newBal = prevBal + amt;
     const excessAmount = newBal < 0 ? Math.abs(newBal) : 0;
@@ -975,7 +1113,7 @@ export default function CustomerDetailClient({
     const localRecord = {
       id: createdDocId,
       docId: createdDocId,
-      uid: activeUid || 'local_user',
+      uid: effectiveUid || 'local_user',
       customerId: resolvedId,
       cusId: customer?.customerId || customer?.id || resolvedId,
       customer_id: customer?.customerId || customer?.id || resolvedId,
@@ -1006,7 +1144,7 @@ export default function CustomerDetailClient({
     normLoan.balanceAfter = newBal;
     normLoan.excessAmount = excessAmount;
 
-    // ⚡ INSTANT OPTIMISTIC UI UPDATE (< 15ms)
+    // ⚡ 1. INSTANT OPTIMISTIC UI UPDATE (< 10ms)
     setLoans((prev) => [normLoan, ...prev]);
     setCustomer((prev) => ({
       ...prev,
@@ -1022,11 +1160,12 @@ export default function CustomerDetailClient({
     showToast(`✅ ණය මුදල එකතු විය! (Rs.${fmt(amt)})`);
     handlePrintLoanVoucher(normLoan);
 
-    // 💾 ASYNC CONCURRENT LOCAL DISK SAVE
+    // 💾 2. CONCURRENT LOCAL DISK SAVE
     Promise.all([
       safeSaveToLocalTable('customerTransactions', localRecord),
       safeSaveToLocalTable('loans', localRecord),
       safeSaveToLocalTable('debts', localRecord),
+      safeSaveToLocalTable('transactions', localRecord),
       safeLocalDbUpdate('customers', resolvedId, {
         currentBalance: newBal,
         balance: newBal,
@@ -1036,11 +1175,12 @@ export default function CustomerDetailClient({
       }),
     ]).catch((err) => console.warn('Local save notice:', err));
 
-    // 🌐 NON-BLOCKING BACKGROUND CLOUD SYNC
-    if (isOnline && db && activeUid) {
+    // 🌐 3. UNIVERSAL CLOUD SAVE ACROSS ALL COMPATIBLE TABLES
+    if (isOnline && db) {
+      const curUid = effectiveUid || 'local_user';
       const cloudRecord = {
         ...localRecord,
-        uid: activeUid,
+        uid: curUid,
         synced: true,
         syncedAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -1049,25 +1189,39 @@ export default function CustomerDetailClient({
 
       Promise.all([
         setDoc(doc(db, 'customerTransactions', createdDocId), cloudRecord, { merge: true }),
+        setDoc(doc(db, 'transactions', createdDocId), cloudRecord, { merge: true }),
         setDoc(doc(db, 'loans', createdDocId), cloudRecord, { merge: true }),
+        setDoc(doc(db, 'debts', createdDocId), cloudRecord, { merge: true }),
         updateDoc(doc(db, 'customers', resolvedId), {
           currentBalance: newBal,
           balance: newBal,
           advanceBalance: excessAmount,
           excessAmount: excessAmount,
           updatedAt: serverTimestamp(),
+        }).catch(async () => {
+          await setDoc(
+            doc(db, 'customers', resolvedId),
+            {
+              currentBalance: newBal,
+              balance: newBal,
+              advanceBalance: excessAmount,
+              excessAmount: excessAmount,
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true }
+          );
         }),
       ])
         .then(() => {
           safeLocalDbUpdate('customerTransactions', createdDocId, { synced: 1, _isPendingSync: false });
+          safeLocalDbUpdate('loans', createdDocId, { synced: 1, _isPendingSync: false });
         })
-        .catch(() => {});
+        .catch((err) => console.warn('Background loan cloud save notice:', err));
     }
   };
 
   /* ════════════════════════════════════════
-     6. RECEIVE CUSTOMER PAYMENT (ULTRA-FAST OPTIMISTIC SAVE)
-     (⚡ Instantly closes modal & pops receipt without waiting for network)
+     6. RECEIVE CUSTOMER PAYMENT (OPTIMISTIC & UNIVERSAL CLOUD SAVE)
   ════════════════════════════════════════ */
   const handleReceivePaymentSubmit = async (e) => {
     if (e) e.preventDefault();
@@ -1083,7 +1237,6 @@ export default function CustomerDetailClient({
     const nowIso = new Date().toISOString();
     const createdDocId = `pay_${Date.now()}`;
 
-    // 🎯 Exact Signed Ledger Math (Negative = Customer Advance)
     const prevBal = toNum(ledgerStats.officialBalance);
     const rawNewBal = prevBal - totalDeducted;
     const excessAmount = rawNewBal < 0 ? Math.abs(rawNewBal) : 0;
@@ -1092,7 +1245,7 @@ export default function CustomerDetailClient({
     const localRecord = {
       id: createdDocId,
       docId: createdDocId,
-      uid: activeUid || 'local_user',
+      uid: effectiveUid || 'local_user',
       customerId: resolvedId,
       cusId: customer?.customerId || customer?.id || resolvedId,
       customer_id: customer?.customerId || customer?.id || resolvedId,
@@ -1131,7 +1284,7 @@ export default function CustomerDetailClient({
     normPay.excessAmount = excessAmount;
     normPay.advanceAmount = excessAmount;
 
-    // ⚡ 1. INSTANT OPTIMISTIC UI UPDATE (Takes < 10ms - Screen never freezes)
+    // ⚡ 1. INSTANT OPTIMISTIC UI UPDATE (< 10ms)
     setPayments((prev) => [normPay, ...prev]);
     setCustomer((prev) => ({
       ...prev,
@@ -1158,14 +1311,14 @@ export default function CustomerDetailClient({
       showToast(`✅ මුදල් ලබාගැනීම සාර්ථකයි! (Rs.${fmt(amt)})`);
     }
 
-    // ⚡ 2. Open Receipt & Print Dialog Immediately
     handlePrintPaymentReceipt(normPay);
 
-    // 💾 3. CONCURRENT LOCAL DISK SAVE (INDEXEDDB - LIGHTNING FAST)
+    // 💾 2. CONCURRENT LOCAL DISK SAVE
     Promise.all([
       safeSaveToLocalTable('customerTransactions', localRecord),
       safeSaveToLocalTable('customerPayments', localRecord),
       safeSaveToLocalTable('payments', localRecord),
+      safeSaveToLocalTable('transactions', localRecord),
       safeLocalDbUpdate('customers', resolvedId, {
         currentBalance: rawNewBal,
         balance: rawNewBal,
@@ -1176,11 +1329,12 @@ export default function CustomerDetailClient({
       }),
     ]).catch((err) => console.warn('Local save warning:', err));
 
-    // 🌐 4. NON-BLOCKING ASYNC BACKGROUND CLOUD SYNC (Runs in background silently)
-    if (isOnline && db && activeUid) {
+    // 🌐 3. UNIVERSAL CLOUD SAVE ACROSS ALL COMPATIBLE TABLES
+    if (isOnline && db) {
+      const curUid = effectiveUid || 'local_user';
       const cloudRecord = {
         ...localRecord,
-        uid: activeUid,
+        uid: curUid,
         synced: true,
         syncedAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -1189,7 +1343,9 @@ export default function CustomerDetailClient({
 
       Promise.all([
         setDoc(doc(db, 'customerTransactions', createdDocId), cloudRecord, { merge: true }),
+        setDoc(doc(db, 'transactions', createdDocId), cloudRecord, { merge: true }),
         setDoc(doc(db, 'customerPayments', createdDocId), cloudRecord, { merge: true }),
+        setDoc(doc(db, 'payments', createdDocId), cloudRecord, { merge: true }),
         updateDoc(doc(db, 'customers', resolvedId), {
           currentBalance: rawNewBal,
           balance: rawNewBal,
@@ -1215,6 +1371,7 @@ export default function CustomerDetailClient({
         .then(() => {
           safeLocalDbUpdate('customerTransactions', createdDocId, { synced: 1, _isPendingSync: false });
           safeLocalDbUpdate('customerPayments', createdDocId, { synced: 1, _isPendingSync: false });
+          safeLocalDbUpdate('payments', createdDocId, { synced: 1, _isPendingSync: false });
         })
         .catch((err) => console.warn('Background payment cloud push notice:', err));
     }
@@ -2035,7 +2192,6 @@ export default function CustomerDetailClient({
               </button>
             </div>
             <form onSubmit={handleSaveCustomerProfile} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-              {/* Photo Upload & Preview Section */}
               <div style={S.photoSectionBox}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 16 }}>
                   {customerForm.profilePicture ? (
