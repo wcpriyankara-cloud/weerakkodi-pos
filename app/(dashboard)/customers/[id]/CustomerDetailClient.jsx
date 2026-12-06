@@ -7,7 +7,6 @@
 // 💰 Full Support for Excess / Advance Payments (අතිරික්ත මුදල් ගණනය කිරීම & Output Manager Support)
 // 💾 Instant Local PC Hard Disk Save & Non-Blocking Async Background Cloud Sync
 // 🖨️ Direct Integration with InvoiceOutputManager.jsx for Instant Print & WhatsApp
-
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { db, auth } from '@/lib/firebase';
 import {
@@ -133,14 +132,20 @@ const parseRecordDateTime = (raw) => {
     timeFormatted = timeFormatted || fmtTime(tsMs);
   }
   if (!dateFormatted) dateFormatted = '-';
+
   return { tsMs, date: dateFormatted, time: timeFormatted };
 };
 
-const normalizePhone = (p) => String(p || '').replace(/\D/g, '').slice(-9);
+const normalizePhone = (p) => {
+  const digits = String(p || '').replace(/\D/g, '');
+  return digits.length >= 9 ? digits.slice(-9) : '';
+};
 
-// Fast Customer Record Matcher
+// 🛡️ ACCURATE STRICT CUSTOMER RECORD MATCHER (NO CROSS-CUSTOMER CONTAMINATION)
 const isRecordForCustomer = (rec, idSet, phoneList, nameStr, resolvedCid) => {
   if (!rec) return false;
+
+  // 1. Primary Check: Customer ID matching
   const recCusId = String(
     rec.customerId ||
     rec.customer_id ||
@@ -152,22 +157,28 @@ const isRecordForCustomer = (rec, idSet, phoneList, nameStr, resolvedCid) => {
     ''
   ).trim();
 
-  if (recCusId && (idSet.has(recCusId) || recCusId === String(resolvedCid).trim())) return true;
+  // If the record has an ID, STRICTLY evaluate ID only!
+  if (recCusId) {
+    return idSet.has(recCusId) || recCusId === String(resolvedCid).trim();
+  }
 
+  // 2. Secondary Strict Fallback: ONLY if record has NO customer ID (Legacy data)
   const rawP = rec.customerPhone || rec.phone || rec.mobile || rec.partyPhone || rec.telephone || '';
   const recPhone = normalizePhone(rawP);
-  if (recPhone && recPhone.length >= 7) {
-    if (phoneList.some((p) => p && (recPhone.endsWith(p) || p.endsWith(recPhone)))) {
+  if (recPhone && recPhone.length === 9) {
+    if (phoneList.some((p) => p && p === recPhone)) {
       return true;
     }
   }
 
+  // 3. Exact Name Match ONLY (Never use .includes to prevent "sampath" matching "tharanga sampath")
   if (nameStr && nameStr.length >= 3) {
     const recName = String(rec.customerName || rec.customer || rec.name || rec.partyName || '').trim().toLowerCase();
-    if (recName && (recName === nameStr || recName.includes(nameStr) || nameStr.includes(recName))) {
+    if (recName && recName === nameStr) {
       return true;
     }
   }
+
   return false;
 };
 
@@ -188,7 +199,6 @@ const getCustomerRecordsFast = async (tableName, cid, idSet, phoneList, nameStr)
         }
       } catch {}
     }
-
     if (!indexedQueried || items.length === 0) {
       if (typeof table.toArray === 'function') {
         const fullArr = await table.toArray();
@@ -555,12 +565,10 @@ export default function CustomerDetailClient({
 
   /* ════════════════════════════════════════
      1. UNIVERSAL MULTI-DEVICE DATA LOADER
-     (Loads Local IndexedDB first, then accurately fetches Firestore Cloud with fallbacks)
   ════════════════════════════════════════ */
   const loadCustomerData = useCallback(async () => {
     if (!resolvedId) return;
     const cid = String(resolvedId).trim();
-
     try {
       if (typeof ensureDbOpen === 'function') {
         try { await ensureDbOpen(); } catch {}
@@ -577,8 +585,7 @@ export default function CustomerDetailClient({
               (c) =>
                 String(c.id) === cid ||
                 String(c._id) === cid ||
-                String(c.customerId) === cid ||
-                String(c.phone || '').includes(cid)
+                String(c.customerId) === cid
             );
           }
         } catch (e) {
@@ -586,7 +593,7 @@ export default function CustomerDetailClient({
         }
       }
 
-      // 🌐 Fallback: If not in local DB (new device) and online, read customer from Firestore FIRST
+      // Fallback: Read customer from Firestore
       if (!custObj && isOnline && db) {
         try {
           const custSnap = await getDoc(doc(db, 'customers', cid));
@@ -602,11 +609,12 @@ export default function CustomerDetailClient({
       if (!custObj && initialCustomerRef.current) {
         custObj = initialCustomerRef.current;
       }
+
       if (custObj) {
         setCustomer(custObj);
       }
 
-      // Customer Matching Criteria (Now 100% complete with Phone & Alternate Customer IDs)
+      // 🛡️ Strict Customer Matching Criteria
       const idSet = new Set(
         [
           String(custObj?.id || '').trim(),
@@ -615,14 +623,16 @@ export default function CustomerDetailClient({
           cid,
         ].filter(Boolean)
       );
+
+      // Only valid phone numbers (9 digits)
       const phoneList = [
         custObj?.phone,
         custObj?.mobile,
         custObj?.telephone,
-        cid,
       ]
         .map((p) => normalizePhone(p))
-        .filter((p) => p && p.length >= 7);
+        .filter((p) => p && p.length === 9);
+
       const nameStr = String(custObj?.name || '').trim().toLowerCase();
 
       // Step B: Fast Local Parallel Fetch from Essential Local Tables
@@ -706,12 +716,11 @@ export default function CustomerDetailClient({
         setLoading(false);
       }
 
-      // Step C: Resilient Multi-Device Cloud Fetch (Guaranteed to find other device transactions)
+      // Step C: Cloud Fetch
       if (isOnline && db) {
         setSyncing(true);
         (async () => {
           try {
-            // Read cloud customer to keep latest balance
             const custSnap = await getDoc(doc(db, 'customers', cid));
             if (custSnap.exists()) {
               const cloudCust = { id: custSnap.id, ...custSnap.data() };
@@ -724,7 +733,6 @@ export default function CustomerDetailClient({
               safeSaveToLocalTable('customers', { ...cloudCust, synced: 1 });
             }
 
-            // Universal Robust Query Helper for Cloud Collections
             const queryCustomerColl = async (collName) => {
               const found = [];
               const seenKeys = new Set();
@@ -742,7 +750,7 @@ export default function CustomerDetailClient({
                 snap1.docs.forEach((d) => addDoc(d.id, d.data()));
               } catch {}
 
-              // 2. Match by custom customerId (e.g. CUST-001) if different from cid
+              // 2. Match by custom customerId (e.g. CUST-001)
               const altId = String(custObj?.customerId || custObj?._id || '').trim();
               if (altId && altId !== cid) {
                 try {
@@ -759,7 +767,7 @@ export default function CustomerDetailClient({
                 snap3.docs.forEach((d) => addDoc(d.id, d.data()));
               } catch {}
 
-              // 4. Fallback: Query by effective UID to satisfy Firestore Security Rules & match phone/name
+              // 4. Strict Fallback only if no records found
               if (found.length === 0 && effectiveUid) {
                 try {
                   const qUid = query(collection(db, collName), where('uid', '==', effectiveUid));
@@ -774,7 +782,6 @@ export default function CustomerDetailClient({
                   console.warn(`Query fallback notice on ${collName}:`, uidErr?.message);
                 }
               }
-
               return found;
             };
 
@@ -794,7 +801,7 @@ export default function CustomerDetailClient({
               queryCustomerColl('customerTransactions'),
             ]);
 
-            // Merge Invoices & cache to local DB
+            // Merge Invoices
             cloudInvs.forEach((inv) => {
               const norm = normalizeInvoice(inv, inv.id);
               if (norm.status !== 'cancelled' && norm.status !== 'draft') {
@@ -803,7 +810,7 @@ export default function CustomerDetailClient({
               }
             });
 
-            // Merge Loans & Debts & cache to local DB
+            // Merge Loans & Debts
             [...cloudLoans, ...cloudDebts].forEach((ln) => {
               const norm = normalizeLoan(ln, ln.id);
               const key = getRecordUniqueKey(ln, ln.id);
@@ -813,7 +820,7 @@ export default function CustomerDetailClient({
               }
             });
 
-            // Merge Payments & cache to local DB
+            // Merge Payments
             [...cloudCusPays, ...cloudPays].forEach((p) => {
               const norm = normalizePayment(p, p.id || p.docId);
               const key = getRecordUniqueKey(p, p.id || p.docId);
@@ -870,7 +877,7 @@ export default function CustomerDetailClient({
   }, [loadCustomerData]);
 
   /* ════════════════════════════════════════
-     BACKGROUND QUEUE SYNC (WHEN RECONNECTING TO ONLINE)
+     BACKGROUND QUEUE SYNC
   ════════════════════════════════════════ */
   const triggerBackgroundPendingSync = useCallback(async () => {
     if (!db || isSyncingInProgressRef.current) return;
@@ -926,7 +933,6 @@ export default function CustomerDetailClient({
      2. ACCURATE REALTIME BALANCE & EXCESS CALCULATION
   ════════════════════════════════════════ */
   const ledgerStats = useMemo(() => {
-    const totalInvoicesGross = invoices.reduce((s, i) => s + toNum(i.grossTotal || i.netAmount), 0);
     const totalInvoicesNet = invoices.reduce((s, i) => s + toNum(i.netAmount), 0);
     const totalInvoiceCounterPaid = invoices.reduce((s, i) => s + toNum(i.payAmount), 0);
     const totalInvoiceDebtAdded = Math.max(0, totalInvoicesNet - totalInvoiceCounterPaid);
@@ -934,19 +940,15 @@ export default function CustomerDetailClient({
     const totalPaymentsReceived = payments.reduce((s, p) => s + toNum(p.amount), 0);
     const totalSettlementDiscounts = payments.reduce((s, p) => s + toNum(p.discount), 0);
     const openingBal = toNum(customer?.openingBalance || 0);
-
     const netLedgerBalance =
       openingBal + totalInvoiceDebtAdded + totalLoansAdded - (totalPaymentsReceived + totalSettlementDiscounts);
-
     const officialBalance =
       customer && (customer.currentBalance !== undefined || customer.balance !== undefined)
         ? toNum(customer.currentBalance !== undefined ? customer.currentBalance : customer.balance)
         : netLedgerBalance;
-
     const isExcess = officialBalance < -0.01;
     const debtBalance = Math.max(0, officialBalance);
     const excessBalance = isExcess ? Math.abs(officialBalance) : 0;
-
     return {
       totalInvoicesCount: invoices.length,
       totalInvoicesNet,
@@ -966,14 +968,13 @@ export default function CustomerDetailClient({
   }, [invoices, loans, payments, customer]);
 
   /* ════════════════════════════════════════
-     3. RECONCILE / SYNC BALANCE (INSTANT LOCAL + ASYNC CLOUD)
+     3. RECONCILE / SYNC BALANCE
   ════════════════════════════════════════ */
   const handleReconcileBalance = async () => {
     if (!resolvedId || !customer) return;
     setSyncing(true);
     const newBal = ledgerStats.netLedgerBalance;
     const excess = newBal < 0 ? Math.abs(newBal) : 0;
-
     try {
       await safeLocalDbUpdate('customers', resolvedId, {
         currentBalance: newBal,
@@ -982,7 +983,6 @@ export default function CustomerDetailClient({
         excessAmount: excess,
         updatedAt: new Date().toISOString(),
       });
-
       setCustomer((prev) => ({
         ...prev,
         currentBalance: newBal,
@@ -990,15 +990,12 @@ export default function CustomerDetailClient({
         advanceBalance: excess,
         excessAmount: excess,
       }));
-
       if (onUpdate) onUpdate({ currentBalance: newBal, balance: newBal, advanceBalance: excess });
-
       showToast(
         newBal < 0
           ? `✅ ශේෂය Reconcile විය: අතිරික්ත මුදල (Advance) Rs. ${fmt(excess)}`
           : `✅ ශේෂය සාර්ථකව Reconcile කරන ලදී: Rs. ${fmt(newBal)}`
       );
-
       if (isOnline && db) {
         updateDoc(doc(db, 'customers', resolvedId), {
           currentBalance: newBal,
@@ -1045,7 +1042,6 @@ export default function CustomerDetailClient({
     if (e) e.preventDefault();
     if (!customerForm.name.trim()) return alert('කරුණාකර පාරිභෝගිකයාගේ නම ඇතුළත් කරන්න.');
     if (!customerForm.phone.trim()) return alert('කරුණාකර දුරකථන අංකය ඇතුළත් කරන්න.');
-
     setIsSavingCustomer(true);
     const nowIso = new Date().toISOString();
     const updatedCustomer = {
@@ -1065,17 +1061,14 @@ export default function CustomerDetailClient({
       synced: isOnline ? 1 : 0,
       _isPendingSync: !isOnline,
     };
-
     try {
       await safeSaveToLocalTable('customers', updatedCustomer);
       await safeLocalDbUpdate('customers', resolvedId, updatedCustomer);
-
       setCustomer(updatedCustomer);
       initialCustomerRef.current = updatedCustomer;
       if (onUpdate) onUpdate(updatedCustomer);
       setShowEditCustomerModal(false);
       showToast(`✅ පාරිභෝගික තොරතුරු යාවත්කාලීන විය! ${!isOnline ? '— Offline' : ''}`);
-
       if (isOnline && db) {
         const cloudPayload = { ...updatedCustomer, uid: effectiveUid || 'local_user', updatedAt: serverTimestamp() };
         delete cloudPayload._isPendingSync;
@@ -1092,24 +1085,21 @@ export default function CustomerDetailClient({
   };
 
   /* ════════════════════════════════════════
-     5. ADD MANUAL LOAN / DEBT (OPTIMISTIC & UNIVERSAL CLOUD SAVE)
+     5. ADD MANUAL LOAN / DEBT
   ════════════════════════════════════════ */
   const handleAddLoanSubmit = async (e) => {
     if (e) e.preventDefault();
     const amt = toNum(loanForm.amount);
     if (amt <= 0) return alert('කරුණාකර වලංගු ණය මුදලක් ඇතුළත් කරන්න.');
-
     setIsSavingAction(true);
     const refNo = `CRD${Date.now().toString(36).toUpperCase().slice(-8)}`;
     const dateStr = loanForm.date || localDateStr();
     const timeStr = nowHHMM24();
     const nowIso = new Date().toISOString();
     const createdDocId = `crd_${Date.now()}`;
-
     const prevBal = toNum(ledgerStats.officialBalance);
     const newBal = prevBal + amt;
     const excessAmount = newBal < 0 ? Math.abs(newBal) : 0;
-
     const localRecord = {
       id: createdDocId,
       docId: createdDocId,
@@ -1138,13 +1128,12 @@ export default function CustomerDetailClient({
       excessAmount: excessAmount,
       advanceAmount: excessAmount,
     };
-
     const normLoan = normalizeLoan(localRecord, createdDocId);
     normLoan.balanceBefore = prevBal;
     normLoan.balanceAfter = newBal;
     normLoan.excessAmount = excessAmount;
 
-    // ⚡ 1. INSTANT OPTIMISTIC UI UPDATE (< 10ms)
+    // Instant UI update
     setLoans((prev) => [normLoan, ...prev]);
     setCustomer((prev) => ({
       ...prev,
@@ -1160,7 +1149,7 @@ export default function CustomerDetailClient({
     showToast(`✅ ණය මුදල එකතු විය! (Rs.${fmt(amt)})`);
     handlePrintLoanVoucher(normLoan);
 
-    // 💾 2. CONCURRENT LOCAL DISK SAVE
+    // Save Local DB
     Promise.all([
       safeSaveToLocalTable('customerTransactions', localRecord),
       safeSaveToLocalTable('loans', localRecord),
@@ -1175,7 +1164,7 @@ export default function CustomerDetailClient({
       }),
     ]).catch((err) => console.warn('Local save notice:', err));
 
-    // 🌐 3. UNIVERSAL CLOUD SAVE ACROSS ALL COMPATIBLE TABLES
+    // Cloud Save
     if (isOnline && db) {
       const curUid = effectiveUid || 'local_user';
       const cloudRecord = {
@@ -1186,7 +1175,6 @@ export default function CustomerDetailClient({
         updatedAt: serverTimestamp(),
       };
       delete cloudRecord._isPendingSync;
-
       Promise.all([
         setDoc(doc(db, 'customerTransactions', createdDocId), cloudRecord, { merge: true }),
         setDoc(doc(db, 'transactions', createdDocId), cloudRecord, { merge: true }),
@@ -1221,7 +1209,7 @@ export default function CustomerDetailClient({
   };
 
   /* ════════════════════════════════════════
-     6. RECEIVE CUSTOMER PAYMENT (OPTIMISTIC & UNIVERSAL CLOUD SAVE)
+     6. RECEIVE CUSTOMER PAYMENT
   ════════════════════════════════════════ */
   const handleReceivePaymentSubmit = async (e) => {
     if (e) e.preventDefault();
@@ -1229,19 +1217,16 @@ export default function CustomerDetailClient({
     const disc = toNum(payForm.discount);
     const totalDeducted = amt + disc;
     if (totalDeducted <= 0) return alert('කරුණාකර වලංගු ගෙවීම් මුදලක් ඇතුළත් කරන්න.');
-
     setIsSavingAction(true);
     const refNo = `PAY${Date.now().toString(36).toUpperCase().slice(-8)}`;
     const dateStr = payForm.date || localDateStr();
     const timeStr = nowHHMM24();
     const nowIso = new Date().toISOString();
     const createdDocId = `pay_${Date.now()}`;
-
     const prevBal = toNum(ledgerStats.officialBalance);
     const rawNewBal = prevBal - totalDeducted;
     const excessAmount = rawNewBal < 0 ? Math.abs(rawNewBal) : 0;
     const newDebt = Math.max(0, rawNewBal);
-
     const localRecord = {
       id: createdDocId,
       docId: createdDocId,
@@ -1277,14 +1262,13 @@ export default function CustomerDetailClient({
       advanceAmount: excessAmount,
       isExcess: excessAmount > 0,
     };
-
     const normPay = normalizePayment(localRecord, createdDocId);
     normPay.balanceBefore = prevBal;
     normPay.balanceAfter = rawNewBal;
     normPay.excessAmount = excessAmount;
     normPay.advanceAmount = excessAmount;
 
-    // ⚡ 1. INSTANT OPTIMISTIC UI UPDATE (< 10ms)
+    // Instant UI update
     setPayments((prev) => [normPay, ...prev]);
     setCustomer((prev) => ({
       ...prev,
@@ -1294,7 +1278,6 @@ export default function CustomerDetailClient({
       excessAmount: excessAmount,
     }));
     if (onUpdate) onUpdate({ currentBalance: rawNewBal, balance: rawNewBal, advanceBalance: excessAmount });
-
     setShowAddPayModal(false);
     setPayForm({
       amount: '',
@@ -1304,16 +1287,14 @@ export default function CustomerDetailClient({
       date: localDateStr(),
     });
     setIsSavingAction(false);
-
     if (excessAmount > 0) {
       showToast(`✅ ගෙවීම සාර්ථකයි! අතිරික්ත මුදල: Rs. ${fmt(excessAmount)}`);
     } else {
       showToast(`✅ මුදල් ලබාගැනීම සාර්ථකයි! (Rs.${fmt(amt)})`);
     }
-
     handlePrintPaymentReceipt(normPay);
 
-    // 💾 2. CONCURRENT LOCAL DISK SAVE
+    // Save Local DB
     Promise.all([
       safeSaveToLocalTable('customerTransactions', localRecord),
       safeSaveToLocalTable('customerPayments', localRecord),
@@ -1329,7 +1310,7 @@ export default function CustomerDetailClient({
       }),
     ]).catch((err) => console.warn('Local save warning:', err));
 
-    // 🌐 3. UNIVERSAL CLOUD SAVE ACROSS ALL COMPATIBLE TABLES
+    // Cloud Save
     if (isOnline && db) {
       const curUid = effectiveUid || 'local_user';
       const cloudRecord = {
@@ -1340,7 +1321,6 @@ export default function CustomerDetailClient({
         updatedAt: serverTimestamp(),
       };
       delete cloudRecord._isPendingSync;
-
       Promise.all([
         setDoc(doc(db, 'customerTransactions', createdDocId), cloudRecord, { merge: true }),
         setDoc(doc(db, 'transactions', createdDocId), cloudRecord, { merge: true }),
@@ -1412,7 +1392,6 @@ export default function CustomerDetailClient({
     const amt = toNum(pay.amount);
     const disc = toNum(pay.discount);
     const totalDeducted = amt + disc;
-
     let prevBal = 0;
     let rawNewBal = 0;
     if (pay.balanceBefore !== undefined && pay.balanceAfter !== undefined) {
@@ -1425,11 +1404,9 @@ export default function CustomerDetailClient({
       rawNewBal = toNum(ledgerStats.officialBalance);
       prevBal = rawNewBal + totalDeducted;
     }
-
     const prevDebt = Math.max(0, prevBal);
     const actualNewDebt = Math.max(0, rawNewBal);
     const excessAmount = rawNewBal < 0 ? Math.abs(rawNewBal) : toNum(pay.excessAmount || 0);
-
     const remarksNote = pay.notes ? `${pay.notes}\n` : '';
     const remarksDetails =
       excessAmount > 0
@@ -1527,7 +1504,6 @@ export default function CustomerDetailClient({
       ],
       remarks: `${remarksNote}${remarksDetails}`,
     };
-
     setOutputInvoice(payload);
   };
 
@@ -1545,7 +1521,6 @@ export default function CustomerDetailClient({
       newBal = toNum(ledgerStats.officialBalance);
       prevBal = newBal - amt;
     }
-
     const prevDebt = Math.max(0, prevBal);
     const newDebt = Math.max(0, newBal);
     const excessAmount = newBal < 0 ? Math.abs(newBal) : 0;
@@ -1610,7 +1585,6 @@ export default function CustomerDetailClient({
         ? `${ln.notes}\nපෙර ණය: Rs. ${fmt(prevDebt)} | නව ණය: Rs. ${fmt(newDebt)}`
         : `පෙර ණය: Rs. ${fmt(prevDebt)} | නව ණය: Rs. ${fmt(newDebt)}`,
     };
-
     setOutputInvoice(payload);
   };
 
@@ -1729,7 +1703,6 @@ export default function CustomerDetailClient({
       {/* ── TOP CUSTOMER PROFILE CARD ── */}
       <div style={S.profileCard}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap' }}>
-          {/* Avatar with Click to Change/Edit */}
           <div
             onClick={() => setShowEditCustomerModal(true)}
             title="ඡායාරූපය සහ තොරතුරු සංස්කරණය කිරීමට ක්ලික් කරන්න"
@@ -1753,7 +1726,6 @@ export default function CustomerDetailClient({
             )}
             <div style={S.avatarCameraBadge} title="Edit Photo">📷</div>
           </div>
-
           <div style={{ flex: 1, minWidth: 220 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
               <h2 style={{ margin: 0, fontSize: 22, fontWeight: 900, color: '#0f172a' }}>
@@ -1778,7 +1750,6 @@ export default function CustomerDetailClient({
                 </span>
               )}
             </div>
-
             <div style={{ display: 'flex', gap: 16, marginTop: 6, fontSize: 13, color: '#475569', flexWrap: 'wrap' }}>
               {customer?.phone && (
                 <span>
@@ -1792,7 +1763,6 @@ export default function CustomerDetailClient({
             </div>
           </div>
 
-          {/* Current Debt or Advance Badge & Action Controls */}
           <div style={{ textAlign: 'right', display: 'flex', flexDirection: 'column', gap: 8, alignItems: 'flex-end' }}>
             <div>
               <div style={{ fontSize: 11, fontWeight: 800, color: '#64748b', textTransform: 'uppercase' }}>
@@ -1816,7 +1786,6 @@ export default function CustomerDetailClient({
                   : `Rs. ${fmt(ledgerStats.officialBalance)}`}
               </div>
             </div>
-
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
               <button onClick={() => setShowAddPayModal(true)} style={S.btnPay}>
                 💵 මුදල් ලබාගැනීම
@@ -1853,7 +1822,6 @@ export default function CustomerDetailClient({
             හිඟ: Rs.{fmt(ledgerStats.totalInvoiceDebtAdded)}
           </div>
         </div>
-
         <div style={{ ...S.statBox, background: '#fff7ed', borderColor: '#fed7aa' }}>
           <div style={{ fontSize: 11, fontWeight: 700, color: '#9a3412' }}>
             ➕ එකතු කළ ණය ({ledgerStats.totalLoansCount})
@@ -1863,7 +1831,6 @@ export default function CustomerDetailClient({
           </div>
           <div style={{ fontSize: 11, color: '#fb923c', marginTop: 2 }}>අමතර ණය මුදල්</div>
         </div>
-
         <div style={{ ...S.statBox, background: '#f0fdf4', borderColor: '#bbf7d0' }}>
           <div style={{ fontSize: 11, fontWeight: 700, color: '#166534' }}>
             💵 මුදල් ලැබීම් ({ledgerStats.totalPaymentsCount})
@@ -1875,7 +1842,6 @@ export default function CustomerDetailClient({
             වට්ටම්: Rs.{fmt(ledgerStats.totalSettlementDiscounts)}
           </div>
         </div>
-
         {ledgerStats.isExcess ? (
           <div style={{ ...S.statBox, background: '#f0f9ff', borderColor: '#bae6fd' }}>
             <div style={{ fontSize: 11, fontWeight: 700, color: '#0369a1' }}>💰 අතිරික්ත මුදල (Advance)</div>
@@ -1928,14 +1894,13 @@ export default function CustomerDetailClient({
         </div>
       </div>
 
-      {/* ── DATA TABLES ACCORDING TO ACTIVE TAB ── */}
+      {/* ── DATA TABLES ── */}
       <div style={S.tableCard}>
         {loading ? (
           <div style={{ padding: 40, textAlign: 'center', color: '#64748b', fontWeight: 700 }}>
             ⏳ ගනුදෙනු පූරණය වෙමින් පවතී...
           </div>
         ) : activeTab === 'all' ? (
-          /* ── TAB 1: ALL LEDGER TIMELINE ── */
           <table style={S.table}>
             <thead>
               <tr style={S.thRow}>
@@ -2024,7 +1989,6 @@ export default function CustomerDetailClient({
             </tbody>
           </table>
         ) : activeTab === 'invoices' ? (
-          /* ── TAB 2: INVOICES ONLY ── */
           <table style={S.table}>
             <thead>
               <tr style={S.thRow}>
@@ -2087,7 +2051,6 @@ export default function CustomerDetailClient({
             </tbody>
           </table>
         ) : activeTab === 'loans' ? (
-          /* ── TAB 3: LOANS ONLY ── */
           <table style={S.table}>
             <thead>
               <tr style={S.thRow}>
@@ -2128,7 +2091,6 @@ export default function CustomerDetailClient({
             </tbody>
           </table>
         ) : (
-          /* ── TAB 4: PAYMENTS ONLY ── */
           <table style={S.table}>
             <thead>
               <tr style={S.thRow}>
@@ -2243,7 +2205,6 @@ export default function CustomerDetailClient({
                   </div>
                 </div>
               </div>
-
               <div>
                 <label style={S.label}>පාරිභෝගිකයාගේ නම (Customer Name) *</label>
                 <input
@@ -2255,7 +2216,6 @@ export default function CustomerDetailClient({
                   style={S.input}
                 />
               </div>
-
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
                 <div>
                   <label style={S.label}>දුරකථන අංකය (Phone) *</label>
@@ -2279,7 +2239,6 @@ export default function CustomerDetailClient({
                   />
                 </div>
               </div>
-
               <div>
                 <label style={S.label}>ලිපිනය (Address)</label>
                 <input
@@ -2290,7 +2249,6 @@ export default function CustomerDetailClient({
                   style={S.input}
                 />
               </div>
-
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
                 <div>
                   <label style={S.label}>ණය සීමාව (Credit Limit Rs.)</label>
@@ -2313,7 +2271,6 @@ export default function CustomerDetailClient({
                   />
                 </div>
               </div>
-
               <div>
                 <label style={S.label}>සටහන් (Notes)</label>
                 <textarea
@@ -2324,7 +2281,6 @@ export default function CustomerDetailClient({
                   style={{ ...S.input, resize: 'vertical' }}
                 />
               </div>
-
               <div style={{ display: 'flex', gap: 10, marginTop: 8 }}>
                 <button
                   type="button"
@@ -2370,8 +2326,6 @@ export default function CustomerDetailClient({
                   style={{ ...S.input, fontSize: 20, fontWeight: 800, color: '#dc2626' }}
                 />
               </div>
-
-              {/* Realtime Live Preview */}
               <div style={S.previewCard}>
                 <div style={S.previewRow}>
                   <span style={S.previewLabel}>වත්මන් ශේෂය (Current Balance):</span>
@@ -2405,7 +2359,6 @@ export default function CustomerDetailClient({
                   </span>
                 </div>
               </div>
-
               <div>
                 <label style={S.label}>දිනය</label>
                 <input
@@ -2415,7 +2368,6 @@ export default function CustomerDetailClient({
                   style={S.input}
                 />
               </div>
-
               <div>
                 <label style={S.label}>හේතුව / විස්තරය (Notes)</label>
                 <input
@@ -2426,7 +2378,6 @@ export default function CustomerDetailClient({
                   style={S.input}
                 />
               </div>
-
               <div style={{ display: 'flex', gap: 10, marginTop: 8 }}>
                 <button type="button" onClick={() => setShowAddLoanModal(false)} style={S.btnCancel}>
                   අවලංගු කරන්න
@@ -2440,7 +2391,7 @@ export default function CustomerDetailClient({
         </div>
       )}
 
-      {/* ── MODAL 2: RECEIVE CUSTOMER PAYMENT (EXCESS PREVIEW AWARE) ── */}
+      {/* ── MODAL 2: RECEIVE CUSTOMER PAYMENT ── */}
       {showAddPayModal && (
         <div style={S.modalOverlay}>
           <div style={S.modalBox}>
@@ -2464,7 +2415,6 @@ export default function CustomerDetailClient({
                   style={{ ...S.input, fontSize: 20, fontWeight: 800, color: '#16a34a' }}
                 />
               </div>
-
               <div>
                 <label style={S.label}>පියවීමේ වට්ටම (Settlement Discount Rs.)</label>
                 <input
@@ -2476,8 +2426,6 @@ export default function CustomerDetailClient({
                   style={S.input}
                 />
               </div>
-
-              {/* Dynamic Live Balance & Excess Preview */}
               <div style={{ ...S.previewCard, background: '#f0fdf4', borderColor: '#bbf7d0' }}>
                 <div style={S.previewRow}>
                   <span style={S.previewLabel}>වත්මන් ශේෂය (Current Balance):</span>
@@ -2516,7 +2464,6 @@ export default function CustomerDetailClient({
                     Rs. {fmt(livePayRemainingDebt)}
                   </span>
                 </div>
-
                 {livePayExcess > 0 && (
                   <div
                     style={{
@@ -2539,7 +2486,6 @@ export default function CustomerDetailClient({
                   </div>
                 )}
               </div>
-
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
                 <div>
                   <label style={S.label}>ගෙවීම් ක්‍රමය</label>
@@ -2564,7 +2510,6 @@ export default function CustomerDetailClient({
                   />
                 </div>
               </div>
-
               <div>
                 <label style={S.label}>සටහන් (Notes)</label>
                 <input
@@ -2575,7 +2520,6 @@ export default function CustomerDetailClient({
                   style={S.input}
                 />
               </div>
-
               <div style={{ display: 'flex', gap: 10, marginTop: 8 }}>
                 <button type="button" onClick={() => setShowAddPayModal(false)} style={S.btnCancel}>
                   අවලංගු කරන්න
@@ -2589,7 +2533,7 @@ export default function CustomerDetailClient({
         </div>
       )}
 
-      {/* ── 🖨️ INVOICE OUTPUT MANAGER (RECEIPT & WHATSAPP PRINT DIALOG) ── */}
+      {/* ── 🖨️ INVOICE OUTPUT MANAGER ── */}
       {outputInvoice && (
         <InvoiceOutputManager
           invoice={outputInvoice}
