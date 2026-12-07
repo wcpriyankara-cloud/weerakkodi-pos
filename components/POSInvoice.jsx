@@ -1,2450 +1,2273 @@
 ﻿﻿'use client';
 
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
-import { useRouter } from 'next/navigation';
-import { db } from '@/lib/firebase';
-import localDb, { ensureDbOpen } from '@/lib/localDb';
-import { useUserAuth } from '@/context/UserContext';
-import {
-  collection,
-  doc,
-  setDoc,
-  writeBatch,
-  increment,
-  serverTimestamp,
-  getDocs,
-  query,
-  where
+import { 
+  Search, Plus, Minus, Trash2, ShoppingCart, UserPlus, CreditCard, 
+  RotateCcw, Printer, CheckCircle, AlertTriangle, ShieldCheck, 
+  Barcode, Layers, MapPin, Tag, Smartphone, RefreshCw, X, Camera,
+  PackagePlus, ArrowRight, DollarSign, Calendar, Eye, ZoomIn, FileText
+} from 'lucide-react';
+import { db } from '../lib/firebase';
+import { 
+  collection, getDocs, doc, setDoc, updateDoc, 
+  increment, addDoc, serverTimestamp, query, where, limit 
 } from 'firebase/firestore';
+import { localDb } from '../lib/dexieDb';
+import { useUserAuth } from '../context/UserContext';
 
-// ─── UTILITY HELPERS ───
-const R2 = (v) => {
-  const n = parseFloat(v);
-  return isNaN(n) ? 0 : Math.round(n * 100) / 100;
+// Helper: Format LKR Currency
+const formatCurrency = (val) => {
+  const num = Number(val) || 0;
+  return num.toLocaleString('en-LK', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 };
 
-const fmt = (v) => {
-  const n = parseFloat(v);
-  return isNaN(n) ? '0.00' : n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-};
-
-const localISODate = (d = new Date()) => {
-  const year = d.getFullYear();
-  const month = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
-};
-
-const DA = 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="60" height="60" viewBox="0 0 24 24" fill="%2394a3b8"><path d="M12 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z"/></svg>';
-const DAI = 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="60" height="60" viewBox="0 0 24 24" fill="%2364748b"><rect width="24" height="24" rx="4" fill="%23f1f5f9"/><path d="M21 8.5l-9-5-9 5v7l9 5 9-5v-7zM12 3.3l6.9 3.8L12 10.9 5.1 7.1 12 3.3zM5 8.6l6 3.4v7.2l-6-3.4V8.6zm8 10.6V12l6-3.4v7.2l-6 3.4z"/></svg>';
-
-// ─── 1. ROBUST IMAGE EXTRACTOR (Supports Arrays, Objects, URLs & Raw Base64) ───
-const normalizeImgSrc = (val) => {
-  if (!val) return '';
-  if (typeof val === 'object') {
-    val = val.url || val.src || val.data || val.base64 || val.imageUrl || val.imageURL || val.downloadURL || val. preview || '';
+// Helper: Normalize Images (Base64, URL, fallback)
+const normalizeImgSrc = (img) => {
+  if (!img || typeof img !== 'string') return null;
+  const trimmed = img.trim();
+  if (trimmed.startsWith('http://') || trimmed.startsWith('https://') || trimmed.startsWith('data:image/')) {
+    return trimmed;
   }
-  if (typeof val !== 'string') return '';
-  const s = val.trim();
-  if (!s || s === 'null' || s === 'undefined') return '';
-  if (
-    s.startsWith('data:image') ||
-    s.startsWith('http://') ||
-    s.startsWith('https://') ||
-    s.startsWith('blob:') ||
-    s.startsWith('/')
-  ) {
-    return s;
+  if (trimmed.startsWith('/9j/') || trimmed.startsWith('iVBORw0KGgo')) {
+    return `data:image/jpeg;base64,${trimmed}`;
   }
-  if (s.startsWith('/9j/')) return `data:image/jpeg;base64,${s}`;
-  if (s.startsWith('iVBOR')) return `data:image/png;base64,${s}`;
-  if (s.startsWith('R0lGOD')) return `data:image/gif;base64,${s}`;
-  if (s.startsWith('UklGR')) return `data:image/webp;base64,${s}`;
-  if (s.length > 100 && /^[A-Za-z0-9+/=\r\n]+$/.test(s.slice(0, 120))) {
-    return `data:image/jpeg;base64,${s}`;
-  }
-  return s;
+  return trimmed;
 };
 
-const getCustImg = (c) => {
-  if (!c) return DA;
-  return normalizeImgSrc(c.profilePicture || c.photoUrl || c.photoURL || c.image || c.photo || c.avatar) || DA;
-};
-
+// Helper: Extract any valid image from an item object
 const getItemImg = (item) => {
-  if (!item) return DAI;
-  const candidates = [
-    item.imageUrl,
-    item.imageURL,
-    item.image,
-    item.itemImage,
-    item.itemPhoto,
-    item.photo,
-    item.photoUrl,
-    item.photoURL,
-    item.picture,
-    item.profilePicture,
-    item.thumbnail,
-    item.thumb,
-    item.img,
-    item.imgUrl,
-    item.base64,
-    item.base64Image,
-    item.imageBase64,
-    item.dataUrl,
-    ...(Array.isArray(item.images) ? item.images : []),
-    ...(Array.isArray(item.photos) ? item.photos : []),
-    ...(Array.isArray(item.imageUrls) ? item.imageUrls : []),
-  ];
-  for (const c of candidates) {
-    const src = normalizeImgSrc(c);
-    if (src) return src;
-  }
-  return DAI;
+  if (!item) return null;
+  return (
+    normalizeImgSrc(item.imageUrl) ||
+    normalizeImgSrc(item.imageURL) ||
+    normalizeImgSrc(item.image) ||
+    normalizeImgSrc(item.itemImage) ||
+    normalizeImgSrc(item.photo) ||
+    normalizeImgSrc(item.picture) ||
+    normalizeImgSrc(item.thumbnail) ||
+    normalizeImgSrc(item.base64) ||
+    (Array.isArray(item.images) && item.images.length > 0 ? normalizeImgSrc(item.images[0]) : null) ||
+    (Array.isArray(item.photos) && item.photos.length > 0 ? normalizeImgSrc(item.photos[0]) : null) ||
+    null
+  );
 };
 
-const onImgErr = (e, type = 'a') => {
-  e.target.onerror = null;
-  e.target.src = type === 'item' ? DAI : DA;
-};
-
-const isPersistedCustomer = (c) => {
-  if (!c || !c.id) return false;
-  return c.id !== 'walk_in' && c.id !== 'cash_customer' && String(c.id).trim() !== '';
-};
-
-const getBalSt = (bal) => {
-  const b = R2(bal);
-  if (b > 0) return { color: '#dc2626', icon: '🔴', text: `ණය: Rs.${fmt(b)}` };
-  if (b < 0) return { color: '#16a34a', icon: '🟢', text: `ඉතිරි: Rs.${fmt(Math.abs(b))}` };
-  return { color: '#64748b', icon: '⚪', text: 'ශේෂය: 0.00' };
-};
-
-// ─── 2. UNIVERSAL RACK / LOCATION EXTRACTOR ───
-const getItemLocation = (item) => {
-  if (!item || typeof item !== 'object') return '';
-  const parts = [];
-
-  const directKeys = [
-    'rack', 'rackNo', 'rackNumber', 'rackName', 'rackId',
-    'shelf', 'shelfNo', 'shelfNumber', 'shelfName',
-    'location', 'itemLocation', 'storeLocation', 'warehouseLocation', 'shopLocation', 'storageLocation', 'locationName',
-    'bin', 'binNo', 'binLocation', 'binNumber',
-    'row', 'rowNo', 'rowNumber', 'column', 'colNo',
-    'section', 'zone', 'aisle', 'place', 'position',
-    'cupboard', 'almirah', 'drawer', 'room', 'floor', 'stand', 'boxNo'
-  ];
-
-  for (const key of directKeys) {
-    const val = item[key];
-    if (val !== undefined && val !== null && val !== '') {
-      if (typeof val === 'string' || typeof val === 'number') {
-        const str = String(val).trim();
-        if (str && str !== 'null' && str !== 'undefined' && !parts.includes(str)) {
-          parts.push(str);
-        }
-      } else if (typeof val === 'object' && !Array.isArray(val)) {
-        Object.entries(val).forEach(([k, v]) => {
-          if (v !== undefined && v !== null && String(v).trim() !== '') {
-            const s = `${k}: ${String(v).trim()}`;
-            if (!parts.includes(s)) parts.push(s);
-          }
-        });
-      } else if (Array.isArray(val)) {
-        val.forEach((v) => {
-          const s = typeof v === 'object' ? (v.name || v.rack || v.location || v.label || '') : String(v || '');
-          if (s.trim() && !parts.includes(s.trim())) parts.push(s.trim());
-        });
-      }
+// Helper: Extract Rack / Shelf location across multiple field schemas
+const getItemRackLocation = (item) => {
+  if (!item) return 'නොමැත (Unassigned)';
+  if (item.rack && String(item.rack).trim()) return String(item.rack).trim();
+  if (item.location && String(item.location).trim()) return String(item.location).trim();
+  if (item.shelf && String(item.shelf).trim()) return String(item.shelf).trim();
+  if (item.bin && String(item.bin).trim()) return String(item.bin).trim();
+  if (item.cupboard && String(item.cupboard).trim()) return String(item.cupboard).trim();
+  if (item.rackNo && String(item.rackNo).trim()) return String(item.rackNo).trim();
+  if (item.stocks && typeof item.stocks === 'object') {
+    for (const key of Object.keys(item.stocks)) {
+      const st = item.stocks[key];
+      if (st && (st.rack || st.location)) return String(st.rack || st.location).trim();
     }
   }
-
-  // Scan any additional keys containing location/rack keywords
-  Object.keys(item).forEach((k) => {
-    if (/rack|shelf|locat|bin|aisle|cupboard|almirah|drawer|stand/i.test(k) && !directKeys.includes(k)) {
-      const v = item[k];
-      if ((typeof v === 'string' || typeof v === 'number') && String(v).trim()) {
-        const s = String(v).trim();
-        if (!parts.includes(s)) parts.push(s);
-      }
-    }
-  });
-
-  // Fallback to item.stocks keys if custom store/rack locations exist
-  if (parts.length === 0 && item.stocks && typeof item.stocks === 'object') {
-    const stockKeys = Object.entries(item.stocks)
-      .filter(([k, v]) => k && k !== 'Main_Store' && k !== 'undefined' && R2(v) > 0)
-      .map(([k, v]) => `${k.replace(/_/g, ' ')} (${v})`);
-    if (stockKeys.length > 0) return stockKeys.join(', ');
-  }
-
-  return parts.join(' | ');
+  return 'නොමැත (Unassigned)';
 };
 
-// ─── 3. UNIVERSAL PRICE EXTRACTORS (RETAIL / LOOSE / WHOLESALE) ───
+// Helper: Get Price by Selected Tier
 const getTierPrice = (obj, tier = 'retail') => {
   if (!obj) return 0;
-  const retail = R2(
-    obj.retailYourPrice ||
-    obj.sellingPriceRetail ||
-    obj.retailPrice ||
-    obj.sellingPrice ||
-    obj.price ||
-    obj.unitPrice ||
-    obj.mrp ||
-    0
-  );
-  if (tier === 'wholesale') {
-    const ws = R2(
-      obj.wholesaleYourPrice ||
-      obj.sellingPriceWholesale ||
-      obj.wholesalePrice ||
-      obj.wholeSalePrice ||
-      obj.wsPrice ||
-      0
-    );
-    return ws > 0 ? ws : retail;
-  }
-  if (tier === 'loose') {
-    const ls = R2(
-      obj.looseYourPrice ||
-      obj.sellingPriceLoose ||
-      obj.loosePrice ||
-      obj.looseSellingPrice ||
-      0
-    );
-    return ls > 0 ? ls : retail;
-  }
+  const retail = Number(obj.retailYourPrice ?? obj.sellingPriceRetail ?? obj.retailPrice ?? obj.sellingPrice ?? obj.price ?? 0);
+  const loose = Number(obj.looseYourPrice ?? obj.sellingPriceLoose ?? obj.loosePrice ?? 0);
+  const wholesale = Number(obj.wholesaleYourPrice ?? obj.sellingPriceWholesale ?? obj.wholesalePrice ?? 0);
+
+  if (tier === 'loose') return loose > 0 ? loose : retail;
+  if (tier === 'wholesale') return wholesale > 0 ? wholesale : retail;
   return retail;
 };
 
-const getItemCost = (obj) => R2(obj?.buyingNetPrice || obj?.buyingPrice || obj?.costPrice || obj?.cost || 0);
-const getItemStock = (obj) => R2(obj?.stock ?? obj?.currentStock ?? obj?.qty ?? obj?.availableStock ?? 0);
+// Helper: Extract ONLY the Packs/Units actually saved in the item record
+const getItemSavedPacks = (item) => {
+  if (!item) return [];
+  const rawList = 
+    (Array.isArray(item.packs) && item.packs.length > 0 ? item.packs : null) ||
+    (Array.isArray(item.packList) && item.packList.length > 0 ? item.packList : null) ||
+    (Array.isArray(item.units) && item.units.length > 0 ? item.units : null) ||
+    (Array.isArray(item.packOptions) && item.packOptions.length > 0 ? item.packOptions : null) ||
+    (Array.isArray(item.packages) && item.packages.length > 0 ? item.packages : null) ||
+    [];
 
-// ─── 4. UNIVERSAL PACK / UNIT EXTRACTOR ───
-const getItemPacks = (item) => {
-  const list = [];
-  const baseUnitName = item?.unit || item?.unitType || item?.baseUnit || 'Unit (ඒකකය)';
-  list.push({ id: 'unit_1', name: `${baseUnitName} (×1)`, qty: 1, customPrice: 0 });
+  if (rawList.length === 0) return [];
 
-  // From arrays (packs / units / packaging)
-  const rawArr = item?.packs || item?.units || item?.packOptions || item?.packaging || item?.multiUnits || [];
-  if (Array.isArray(rawArr)) {
-    rawArr.forEach((p, i) => {
-      const q = R2(p.qty || p.multiplier || p.packSize || p.units || p.count || 0);
-      if (q > 0 && q !== 1) {
-        const nm = p.name || p.unit || p.label || `Pack ×${q}`;
-        list.push({
-          id: `pack_arr_${i}_${q}`,
-          name: `${nm} (×${q})`,
-          qty: q,
-          customPrice: R2(p.price || p.packPrice || p.sellingPrice || 0)
-        });
-      }
-    });
-  }
+  return rawList.map((p, idx) => {
+    if (typeof p === 'string') {
+      return {
+        id: `pk_${idx}_${p}`,
+        name: p,
+        multiplier: 1,
+        retailPrice: 0,
+        wholesalePrice: 0,
+        loosePrice: 0
+      };
+    }
+    const name = p.name || p.packName || p.title || p.unitName || p.label || `Pack ${idx + 1}`;
+    const multiplier = Number(p.multiplier || p.packSize || p.qty || p.packQty || p.unitsCount || p.count || 1);
+    const retailPrice = Number(p.retailYourPrice ?? p.sellingPriceRetail ?? p.retailPrice ?? p.sellingPrice ?? p.price ?? 0);
+    const wholesalePrice = Number(p.wholesaleYourPrice ?? p.sellingPriceWholesale ?? p.wholesalePrice ?? 0);
+    const loosePrice = Number(p.looseYourPrice ?? p.sellingPriceLoose ?? p.loosePrice ?? 0);
 
-  // From flat fields on item (packSize, boxQty, cartonQty, etc.)
-  const singlePackQty = R2(item?.packSize || item?.qtyPerPack || item?.unitsPerPack || item?.packQty || item?.piecesPerPack || 0);
-  if (singlePackQty > 1 && !list.some((x) => x.qty === singlePackQty)) {
-    list.push({
-      id: `pack_single_${singlePackQty}`,
-      name: `Pack / පැකට් (×${singlePackQty})`,
-      qty: singlePackQty,
-      customPrice: R2(item?.packPrice || item?.packSellingPrice || 0)
-    });
-  }
-
-  const boxQty = R2(item?.boxQty || item?.unitsPerBox || item?.piecesPerBox || item?.boxSize || 0);
-  if (boxQty > 1 && !list.some((x) => x.qty === boxQty)) {
-    list.push({
-      id: `box_${boxQty}`,
-      name: `Box / පෙට්ටිය (×${boxQty})`,
-      qty: boxQty,
-      customPrice: R2(item?.boxPrice || 0)
-    });
-  }
-
-  const cartonQty = R2(item?.cartonQty || item?.unitsPerCarton || item?.cartonSize || 0);
-  if (cartonQty > 1 && !list.some((x) => x.qty === cartonQty)) {
-    list.push({
-      id: `carton_${cartonQty}`,
-      name: `Carton / කාටූන් (×${cartonQty})`,
-      qty: cartonQty,
-      customPrice: R2(item?.cartonPrice || 0)
-    });
-  }
-
-  // Always provide convenient standard fractions & packs so cashier can ALWAYS choose Pack/Unit
-  const defaults = [
-    { id: 'std_0.25', name: 'Quarter / කාල (×0.25)', qty: 0.25, customPrice: 0 },
-    { id: 'std_0.5', name: 'Half / භාගය (×0.5)', qty: 0.5, customPrice: 0 },
-    { id: 'std_6', name: 'Pack ×6', qty: 6, customPrice: 0 },
-    { id: 'std_10', name: 'Pack ×10', qty: 10, customPrice: 0 },
-    { id: 'std_12', name: 'Dozen / දුසිම (×12)', qty: 12, customPrice: 0 },
-    { id: 'std_24', name: 'Box ×24', qty: 24, customPrice: 0 },
-    { id: 'std_50', name: 'Bag ×50', qty: 50, customPrice: 0 },
-  ];
-  defaults.forEach((d) => {
-    if (!list.some((x) => x.qty === d.qty)) list.push(d);
+    return {
+      id: p.id || `pk_${idx}_${name}`,
+      name: name,
+      multiplier: multiplier > 0 ? multiplier : 1,
+      retailPrice: retailPrice,
+      wholesalePrice: wholesalePrice,
+      loosePrice: loosePrice
+    };
   });
-
-  return list;
 };
 
-// ─── 5. UNIVERSAL BATCHES BUILDER (From Purchases + Item Batches + Master Stock) ───
+// Helper: Calculate pack price according to active tier
+const getPackPrice = (pack, baseUnitPrice, tier) => {
+  if (!pack) return baseUnitPrice;
+  if (tier === 'wholesale' && pack.wholesalePrice > 0) return pack.wholesalePrice;
+  if (tier === 'loose' && pack.loosePrice > 0) return pack.loosePrice;
+  if (pack.retailPrice > 0) return pack.retailPrice;
+  return baseUnitPrice * (pack.multiplier || 1);
+};
+
+// Helper: Build Batches from Item & Purchase history
 const buildItemBatches = (item, allPurchases = []) => {
   if (!item) return [];
   const batches = [];
-  const seenKeys = new Set();
+  const seen = new Set();
 
-  // A. Embedded batches on item document
-  const rawBatches = item.batches || item.stockBatches || item.lots || item.batchList || [];
-  if (Array.isArray(rawBatches)) {
-    rawBatches.forEach((b, idx) => {
-      const bNo = String(b.batchNo || b.batch || b.lotNo || b.id || `BATCH-${idx + 1}`).trim();
-      const key = `${bNo}_${b.expiryDate || ''}_${R2(b.retailYourPrice || b.retailPrice || b.sellingPrice || 0)}`;
-      if (seenKeys.has(key)) return;
-      seenKeys.add(key);
-
-      batches.push({
-        batchId: b.id || `emb_${idx}_${bNo}`,
-        batchNo: bNo,
-        date: b.date || b.createdAt || '',
-        supplierName: b.supplierName || '',
-        expiryDate: b.expiryDate || b.expiry || '',
-        stock: R2(b.stock ?? b.remainingQty ?? b.qty ?? b.currentStock ?? 0),
-        buyingPrice: getItemCost(b) || getItemCost(item),
-        retailPrice: getTierPrice(b, 'retail') || getTierPrice(item, 'retail'),
-        loosePrice: getTierPrice(b, 'loose') || getTierPrice(item, 'loose'),
-        wholesalePrice: getTierPrice(b, 'wholesale') || getTierPrice(item, 'wholesale'),
-        warranty: b.warranty || item.warranty || '',
-        source: 'item'
-      });
+  if (Array.isArray(item.batches)) {
+    item.batches.forEach((b, idx) => {
+      const bNo = b.batchNo || b.batch || `BATCH-${idx + 1}`;
+      if (!seen.has(bNo)) {
+        seen.add(bNo);
+        batches.push({
+          batchNo: bNo,
+          qty: Number(b.qty || b.stock || b.remainingQty || 0),
+          buyingPrice: Number(b.buyingPrice || b.buyingNetPrice || item.buyingPrice || 0),
+          retailPrice: Number(b.retailYourPrice || b.sellingPriceRetail || b.retailPrice || item.sellingPriceRetail || item.sellingPrice || 0),
+          wholesalePrice: Number(b.wholesaleYourPrice || b.sellingPriceWholesale || b.wholesalePrice || item.sellingPriceWholesale || 0),
+          loosePrice: Number(b.looseYourPrice || b.sellingPriceLoose || b.loosePrice || item.sellingPriceLoose || 0),
+          expiryDate: b.expiryDate || b.expDate || null,
+          source: 'Item Batches'
+        });
+      }
     });
   }
 
-  // B. Batches extracted from Purchase Invoices (localDb.purchases & localDb.purchaseInvoices)
-  const itemIdStr = String(item.id || item.docId || '');
-  const itemBarcode = String(item.barcode || '').trim();
+  const itemIdStr = String(item.id || item._id || '');
+  const itemBarcode = String(item.barcode || '');
 
-  allPurchases.forEach((pur) => {
-    if (!pur || pur.type === 'purchase-return' || pur.type === 'purchase_returns') return;
-    const purItems = Array.isArray(pur.items) ? pur.items : [];
-    purItems.forEach((pi, idx) => {
-      const piId = String(pi.itemId || pi.id || '');
-      const piBarcode = String(pi.barcode || '').trim();
-      const isMatch =
-        (itemIdStr && piId === itemIdStr) ||
-        (itemBarcode && piBarcode && piBarcode === itemBarcode);
-      if (!isMatch) return;
-
-      const bNo = String(pi.batchNo || pur.refNo || `PUR-${String(pur.date || '').slice(5)}-${idx + 1}`).trim();
-      const rPrice = getTierPrice(pi, 'retail') || getTierPrice(item, 'retail');
-      const key = `${pur.id}_${idx}_${bNo}_${rPrice}`;
-      if (seenKeys.has(key)) return;
-      seenKeys.add(key);
-
-      batches.push({
-        batchId: `${pur.id}_${idx}`,
-        purchaseId: pur.id,
-        batchNo: bNo,
-        date: pur.date || '',
-        supplierName: pur.supplierName || '',
-        expiryDate: pi.expiryDate || '',
-        stock: R2(pi.remainingQty ?? pi.qty ?? 0),
-        buyingPrice: getItemCost(pi) || getItemCost(item),
-        retailPrice: rPrice,
-        loosePrice: getTierPrice(pi, 'loose') || getTierPrice(item, 'loose'),
-        wholesalePrice: getTierPrice(pi, 'wholesale') || getTierPrice(item, 'wholesale'),
-        warranty: pi.warranty || item.warranty || '',
-        source: 'purchase'
-      });
+  allPurchases.forEach(p => {
+    const pItems = Array.isArray(p.items) ? p.items : (Array.isArray(p.lines) ? p.lines : []);
+    pItems.forEach((pi, idx) => {
+      const match = (pi.itemId && String(pi.itemId) === itemIdStr) ||
+                    (pi.id && String(pi.id) === itemIdStr) ||
+                    (itemBarcode && pi.barcode && String(pi.barcode) === itemBarcode) ||
+                    (pi.name && pi.name === item.name);
+      if (match) {
+        const bNo = pi.batchNo || pi.batch || p.invoiceNo || `PUR-${p.id ? String(p.id).slice(-4) : idx + 1}`;
+        if (!seen.has(bNo)) {
+          seen.add(bNo);
+          batches.push({
+            batchNo: bNo,
+            qty: Number(pi.remainingQty ?? pi.qty ?? pi.quantity ?? 0),
+            buyingPrice: Number(pi.buyingNetPrice ?? pi.buyingPrice ?? pi.costPrice ?? item.buyingPrice ?? 0),
+            retailPrice: Number(pi.retailYourPrice ?? pi.sellingPriceRetail ?? pi.retailPrice ?? item.sellingPriceRetail ?? item.sellingPrice ?? 0),
+            wholesalePrice: Number(pi.wholesaleYourPrice ?? pi.sellingPriceWholesale ?? pi.wholesalePrice ?? item.sellingPriceWholesale ?? 0),
+            loosePrice: Number(pi.looseYourPrice ?? pi.sellingPriceLoose ?? pi.loosePrice ?? item.sellingPriceLoose ?? 0),
+            expiryDate: pi.expiryDate || pi.expDate || p.expiryDate || null,
+            purchaseDate: p.purchaseDate || p.date || p.createdAt || null,
+            supplierName: p.supplierName || p.supplier || '',
+            source: 'Purchases'
+          });
+        }
+      }
     });
   });
 
-  // Sort batches: newest/earliest expiry first
-  batches.sort((a, b) => {
-    if (a.expiryDate && b.expiryDate) return new Date(a.expiryDate) - new Date(b.expiryDate);
-    if (a.date && b.date) return new Date(b.date) - new Date(a.date);
-    return 0;
+  if (batches.length === 0) {
+    batches.push({
+      batchNo: item.batchNo || 'MASTER-STOCK',
+      qty: Number(item.stockQty ?? item.stock ?? item.quantity ?? 0),
+      buyingPrice: Number(item.buyingPrice ?? 0),
+      retailPrice: Number(item.sellingPriceRetail ?? item.sellingPrice ?? item.retailPrice ?? item.price ?? 0),
+      wholesalePrice: Number(item.sellingPriceWholesale ?? item.wholesalePrice ?? 0),
+      loosePrice: Number(item.sellingPriceLoose ?? item.loosePrice ?? 0),
+      expiryDate: item.expiryDate || null,
+      source: 'Master'
+    });
+  }
+
+  return batches;
+};
+
+// Multi-Token Search Matcher (e.g. "සිමෙ ලං" matches "ලංවා සිමෙන්ති")
+const matchesMultiToken = (haystack, queryStr) => {
+  if (!queryStr || !queryStr.trim()) return true;
+  const tokens = queryStr.toLowerCase().trim().split(/\s+/).filter(Boolean);
+  const text = (haystack || '').toLowerCase();
+  return tokens.every(token => text.includes(token));
+};
+
+export default function POSInvoice() {
+  const { user } = useUserAuth();
+
+  // Master Data States
+  const [items, setItems] = useState([]);
+  const [customers, setCustomers] = useState([]);
+  const [purchases, setPurchases] = useState([]);
+  const [loading, setLoading] = useState(true);
+
+  // Cart & Transaction States
+  const [cart, setCart] = useState([]);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [selectedCustomer, setSelectedCustomer] = useState(null);
+  const [globalPriceTier, setGlobalPriceTier] = useState('retail'); // 'retail' | 'loose' | 'wholesale'
+  const [enableStockDeduction, setEnableStockDeduction] = useState(true);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
+  // Payment Form States
+  const [paidAmount, setPaidAmount] = useState('');
+  const [paymentMethod, setPaymentMethod] = useState('CASH'); // CASH, CARD, CREDIT, CHEQUE, ONLINE
+  const [discountPercent, setDiscountPercent] = useState('');
+  const [discountAmount, setDiscountAmount] = useState('');
+  const [notes, setNotes] = useState('');
+  const [lastInvoice, setLastInvoice] = useState(null);
+
+  // UI Modal States
+  const [showNewCustomerModal, setShowNewCustomerModal] = useState(false);
+  const [showQuickRestockModal, setShowQuickRestockModal] = useState(false);
+  const [restockItem, setRestockItem] = useState(null);
+  const [showBarcodeScanner, setShowBarcodeScanner] = useState(false);
+  const [popupImage, setPopupImage] = useState(null);
+  const [batchModalLineId, setBatchModalLineId] = useState(null);
+
+  // New Customer Form State
+  const [newCustomer, setNewCustomer] = useState({
+    name: '',
+    phone: '',
+    nic: '',
+    address: '',
+    creditLimit: 0,
+    photoUrl: ''
   });
 
-  // C. Always include the Master Item Record as a selectable option
-  const masterBatch = {
-    batchId: 'MASTER',
-    batchNo: item.batchNo || 'ප්‍රධාන තොගය (Main)',
-    date: '',
-    supplierName: '',
-    expiryDate: item.expiryDate || '',
-    stock: getItemStock(item),
-    buyingPrice: getItemCost(item),
-    retailPrice: getTierPrice(item, 'retail'),
-    loosePrice: getTierPrice(item, 'loose'),
-    wholesalePrice: getTierPrice(item, 'wholesale'),
-    warranty: item.warranty || item.warrantyPeriod || '',
-    source: 'master'
-  };
-
-  return [masterBatch, ...batches];
-};
-
-const getExpiryBadge = (expiryDate) => {
-  if (!expiryDate) return null;
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const exp = new Date(expiryDate);
-  if (isNaN(exp.getTime())) return null;
-  exp.setHours(0, 0, 0, 0);
-  const diff = Math.ceil((exp - today) / 86400000);
-  if (diff < 0) return { label: `🔴 කල් ඉකුත් (${expiryDate})`, color: '#991b1b', bg: '#fef2f2' };
-  if (diff <= 30) return { label: `🟠 දින ${diff} (${expiryDate})`, color: '#9a3412', bg: '#fff7ed' };
-  if (diff <= 90) return { label: `🟡 දින ${diff} (${expiryDate})`, color: '#854d0e', bg: '#fefce8' };
-  return { label: `🟢 ${expiryDate}`, color: '#166534', bg: '#f0fdf4' };
-};
-
-const WARRANTY_PRESETS = [
-  '',
-  'වගකීමක් නැත (No Warranty)',
-  'දින 7 (7 Days)',
-  'දින 14 (14 Days)',
-  'මාස 1 (1 Month)',
-  'මාස 3 (3 Months)',
-  'මාස 6 (6 Months)',
-  'වසර 1 (1 Year)',
-  'වසර 2 (2 Years)',
-  'වසර 3 (3 Years)',
-  'වසර 5 (5 Years)',
-  'Lifetime Warranty'
-];
-
-const compressImage = (file) => {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = (readerEvent) => {
-      const image = new Image();
-      image.onload = () => {
-        const canvas = document.createElement('canvas');
-        const maxSize = 200;
-        let width = image.width;
-        let height = image.height;
-        if (width > height) {
-          if (width > maxSize) {
-            height = Math.round((height * maxSize) / width);
-            width = maxSize;
-          }
-        } else {
-          if (height > maxSize) {
-            width = Math.round((width * maxSize) / height);
-            height = maxSize;
-          }
-        }
-        canvas.width = width;
-        canvas.height = height;
-        canvas.getContext('2d').drawImage(image, 0, 0, width, height);
-        resolve(canvas.toDataURL('image/jpeg', 0.7));
-      };
-      image.onerror = reject;
-      image.src = readerEvent.target.result;
-    };
-    reader.onerror = reject;
-    reader.readAsDataURL(file);
+  // Quick Restock Form State
+  const [restockForm, setRestockForm] = useState({
+    batchNo: '',
+    addQty: 10,
+    buyingPrice: 0,
+    retailPrice: 0,
+    wholesalePrice: 0,
+    loosePrice: 0,
+    rack: '',
+    expiryDate: '',
+    supplierName: 'Direct Cash Purchase'
   });
-};
 
-// Play beep sound on barcode scan
-const playScanBeep = () => {
-  try {
-    const ctx = new (window.AudioContext || window.webkitAudioContext)();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(1046, ctx.currentTime);
-    gain.gain.setValueAtTime(0.15, ctx.currentTime);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
-    osc.stop(ctx.currentTime + 0.1);
-  } catch (_) {}
-};
+  const searchInputRef = useRef(null);
 
-// ════════════════════════════════════════════════════════════════════════
-// ─── 📷 MOBILE & DESKTOP MULTI-ENGINE BARCODE SCANNER MODAL ───
-// ════════════════════════════════════════════════════════════════════════
-const BarcodeScannerModal = ({ isOpen, onClose, onScan }) => {
-  const videoRef = useRef(null);
-  const streamRef = useRef(null);
-  const photoInputRef = useRef(null);
-  const zxingReaderRef = useRef(null);
-
-  const [statusMsg, setStatusMsg] = useState('කැමරාව ආරම්භ වෙමින්...');
-  const [manualCode, setManualCode] = useState('');
-  const [facingMode, setFacingMode] = useState('environment');
-  const [torchOn, setTorchOn] = useState(false);
-  const [isScanning, setIsScanning] = useState(false);
-
-  const stopAll = useCallback(() => {
+  // 1. Initial Data Load from Dexie Hard Disk + Cloud Sync
+  const loadMasterData = useCallback(async () => {
     try {
-      if (zxingReaderRef.current) {
-        zxingReaderRef.current.reset();
-        zxingReaderRef.current = null;
+      setLoading(true);
+      
+      // Load from Local Hard Disk Dexie
+      let localItems = await localDb.items?.toArray() || [];
+      let localCusts = await localDb.customers?.toArray() || [];
+      let localPurchases = [];
+      if (localDb.purchases) {
+        localPurchases = await localDb.purchases.toArray();
       }
-    } catch (_) {}
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((tr) => tr.stop());
-      streamRef.current = null;
+      if (localDb.purchaseInvoices) {
+        const pInvs = await localDb.purchaseInvoices.toArray();
+        localPurchases = [...localPurchases, ...pInvs];
+      }
+
+      if (localItems.length > 0) setItems(localItems);
+      if (localCusts.length > 0) setCustomers(localCusts);
+      if (localPurchases.length > 0) setPurchases(localPurchases);
+
+      // Cloud Background Refresh
+      if (navigator.onLine) {
+        getDocs(collection(db, 'items')).then(snap => {
+          const cloudItems = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+          if (cloudItems.length > 0) {
+            setItems(cloudItems);
+            localDb.items?.bulkPut(cloudItems).catch(() => {});
+          }
+        }).catch(() => {});
+
+        getDocs(collection(db, 'customers')).then(snap => {
+          const cloudCusts = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+          if (cloudCusts.length > 0) {
+            setCustomers(cloudCusts);
+            localDb.customers?.bulkPut(cloudCusts).catch(() => {});
+          }
+        }).catch(() => {});
+
+        getDocs(collection(db, 'purchases')).then(snap => {
+          const cloudPurchases = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+          if (cloudPurchases.length > 0) {
+            setPurchases(cloudPurchases);
+            localDb.purchases?.bulkPut(cloudPurchases).catch(() => {});
+          }
+        }).catch(() => {});
+      }
+    } catch (err) {
+      console.error('Master data load error:', err);
+    } finally {
+      setLoading(false);
     }
-    setIsScanning(false);
   }, []);
 
-  // Load ZXing fallback dynamically if BarcodeDetector is missing on mobile browser
-  const ensureZXingLoaded = () => {
-    return new Promise((resolve) => {
-      if (typeof window !== 'undefined' && window.ZXing) return resolve(window.ZXing);
-      const existing = document.getElementById('zxing-cdn-script');
-      if (existing) {
-        existing.addEventListener('load', () => resolve(window.ZXing));
-        return;
+  useEffect(() => {
+    loadMasterData();
+  }, [loadMasterData]);
+
+  // Focus Search input on mount
+  useEffect(() => {
+    if (searchInputRef.current) {
+      searchInputRef.current.focus();
+    }
+  }, []);
+
+  // Multi-Token Search Filter (e.g. "සිමෙ ලං" matches "ලංවා සිමෙන්ති")
+  const filteredItems = useMemo(() => {
+    if (!searchQuery.trim()) return [];
+    
+    return items.filter(it => {
+      const name = it.name || it.itemName || '';
+      const sinhalaName = it.sinhalaName || it.itemSinhalaName || it.sinName || '';
+      const barcode = it.barcode || it.code || it.itemCode || '';
+      const category = it.category || '';
+      const rack = getItemRackLocation(it);
+      const generic = it.genericName || it.brand || '';
+      const description = it.description || '';
+
+      const haystack = `${name} ${sinhalaName} ${barcode} ${category} ${rack} ${generic} ${description}`;
+      return matchesMultiToken(haystack, searchQuery);
+    }).slice(0, 50);
+  }, [items, searchQuery]);
+
+  // Add Item to Cart
+  const addToCart = useCallback((item, customTier = null, customQty = 1) => {
+    const tier = customTier || globalPriceTier;
+    const unitPrice = getTierPrice(item, tier);
+    const availableBatches = buildItemBatches(item, purchases);
+    const defaultBatch = availableBatches[0] || null;
+    const rack = getItemRackLocation(item);
+    const img = getItemImg(item);
+    const savedPacks = getItemSavedPacks(item);
+
+    setCart(prev => {
+      const existingIdx = prev.findIndex(ci => ci.itemId === item.id && ci.selectedTier === tier && ci.selectedPackId === 'BASE_UNIT');
+      if (existingIdx > -1) {
+        const updated = [...prev];
+        const existing = updated[existingIdx];
+        const newQty = existing.qty + customQty;
+        updated[existingIdx] = {
+          ...existing,
+          qty: newQty,
+          lineTotal: newQty * existing.unitPrice - (existing.lineDiscount || 0)
+        };
+        return updated;
       }
-      const s = document.createElement('script');
-      s.id = 'zxing-cdn-script';
-      s.src = 'https://unpkg.com/@zxing/library@0.20.0/umd/index.min.js';
-      s.async = true;
-      s.onload = () => resolve(window.ZXing);
-      s.onerror = () => resolve(null);
-      document.head.appendChild(s);
+
+      const newLine = {
+        lineId: `${item.id}_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+        itemId: item.id,
+        name: item.name || item.itemName || 'භාණ්ඩය',
+        sinhalaName: item.sinhalaName || item.itemSinhalaName || '',
+        barcode: item.barcode || '',
+        rack: rack,
+        image: img,
+        unit: item.unit || 'Unit',
+        // Packs strictly from item master data:
+        hasPacks: savedPacks.length > 0,
+        availablePacks: savedPacks,
+        selectedPackId: 'BASE_UNIT',
+        selectedPackName: item.unit || 'Unit',
+        packMultiplier: 1,
+        qty: customQty,
+        selectedTier: tier,
+        baseUnitPrice: unitPrice,
+        unitPrice: unitPrice,
+        buyingPrice: Number(defaultBatch?.buyingPrice || item.buyingPrice || 0),
+        selectedBatch: defaultBatch ? defaultBatch.batchNo : 'DEFAULT',
+        availableBatches: availableBatches,
+        warrantyMonths: Number(item.warrantyMonths || item.warranty || 0),
+        serialNumbers: '',
+        lineDiscount: 0,
+        lineTotal: customQty * unitPrice,
+        maxStock: Number(item.stockQty ?? item.stock ?? item.quantity ?? 99999),
+        rawItem: item
+      };
+      return [newLine, ...prev];
     });
+
+    setSearchQuery('');
+    if (searchInputRef.current) {
+      searchInputRef.current.focus();
+    }
+  }, [globalPriceTier, purchases]);
+
+  // Barcode Auto Match
+  const handleBarcodeEntered = useCallback((code) => {
+    if (!code) return;
+    const clean = code.trim();
+    const matched = items.find(it => 
+      String(it.barcode || '').trim().toLowerCase() === clean.toLowerCase() ||
+      String(it.id || '').trim().toLowerCase() === clean.toLowerCase()
+    );
+    if (matched) {
+      addToCart(matched);
+      return true;
+    }
+    return false;
+  }, [items, addToCart]);
+
+  // Cart Line Updates
+  const updateCartLineQty = (lineId, newQty) => {
+    const q = Math.max(0.001, Number(newQty) || 0);
+    setCart(prev => prev.map(line => {
+      if (line.lineId === lineId) {
+        return {
+          ...line,
+          qty: q,
+          lineTotal: q * line.unitPrice - (line.lineDiscount || 0)
+        };
+      }
+      return line;
+    }));
   };
 
-  useEffect(() => {
-    if (!isOpen) return;
-    let alive = true;
-    let detectTimer = null;
-    setManualCode('');
-    setTorchOn(false);
+  const updateCartLinePrice = (lineId, newPrice) => {
+    const p = Math.max(0, Number(newPrice) || 0);
+    setCart(prev => prev.map(line => {
+      if (line.lineId === lineId) {
+        return {
+          ...line,
+          unitPrice: p,
+          lineTotal: line.qty * p - (line.lineDiscount || 0)
+        };
+      }
+      return line;
+    }));
+  };
 
-    const startScanner = async () => {
-      stopAll();
-      setStatusMsg('📷 කැමරාව සම්බන්ධ කරමින්...');
+  // Price Tier Change (Retail, Loose, Wholesale)
+  const updateCartLineTier = (lineId, newTier) => {
+    setCart(prev => prev.map(line => {
+      if (line.lineId === lineId) {
+        const basePrice = getTierPrice(line.rawItem, newTier);
+        let finalPrice = basePrice;
+        if (line.selectedPackId !== 'BASE_UNIT') {
+          const pack = line.availablePacks.find(p => p.id === line.selectedPackId);
+          finalPrice = getPackPrice(pack, basePrice, newTier);
+        }
+        return {
+          ...line,
+          selectedTier: newTier,
+          baseUnitPrice: basePrice,
+          unitPrice: finalPrice,
+          lineTotal: line.qty * finalPrice - (line.lineDiscount || 0)
+        };
+      }
+      return line;
+    }));
+  };
 
-      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        setStatusMsg('⚠️ මෙම Browser එකෙහි සජීවී කැමරාව අවහිර කර ඇත (HTTP). පහත "📸 ඡායාරූපයකින් Scan කරන්න" බොත්තම භාවිතා කරන්න.');
+  // Pack / Unit Selection Handler (Only for items that possess saved packs)
+  const handlePackChange = (lineId, packId) => {
+    setCart(prev => prev.map(line => {
+      if (line.lineId === lineId) {
+        if (packId === 'BASE_UNIT') {
+          const basePrice = getTierPrice(line.rawItem, line.selectedTier);
+          return {
+            ...line,
+            selectedPackId: 'BASE_UNIT',
+            selectedPackName: line.unit || 'Unit',
+            packMultiplier: 1,
+            unitPrice: basePrice,
+            lineTotal: line.qty * basePrice - (line.lineDiscount || 0)
+          };
+        } else {
+          const pack = line.availablePacks.find(p => p.id === packId);
+          if (pack) {
+            const basePrice = getTierPrice(line.rawItem, line.selectedTier);
+            const packPrice = getPackPrice(pack, basePrice, line.selectedTier);
+            return {
+              ...line,
+              selectedPackId: pack.id,
+              selectedPackName: pack.name,
+              packMultiplier: pack.multiplier,
+              unitPrice: packPrice,
+              lineTotal: line.qty * packPrice - (line.lineDiscount || 0)
+            };
+          }
+        }
+      }
+      return line;
+    }));
+  };
+
+  const updateCartLineBatch = (lineId, batchNo) => {
+    setCart(prev => prev.map(line => {
+      if (line.lineId === lineId) {
+        const found = line.availableBatches.find(b => b.batchNo === batchNo);
+        const p = found ? getTierPrice(found, line.selectedTier) : line.unitPrice;
+        const bp = found ? found.buyingPrice : line.buyingPrice;
+        return {
+          ...line,
+          selectedBatch: batchNo,
+          unitPrice: p > 0 ? p : line.unitPrice,
+          buyingPrice: bp,
+          lineTotal: line.qty * (p > 0 ? p : line.unitPrice) - (line.lineDiscount || 0)
+        };
+      }
+      return line;
+    }));
+  };
+
+  const updateCartLineWarranty = (lineId, months, serials) => {
+    setCart(prev => prev.map(line => {
+      if (line.lineId === lineId) {
+        return {
+          ...line,
+          warrantyMonths: months !== undefined ? Number(months) : line.warrantyMonths,
+          serialNumbers: serials !== undefined ? serials : line.serialNumbers
+        };
+      }
+      return line;
+    }));
+  };
+
+  const removeCartLine = (lineId) => {
+    setCart(prev => prev.filter(line => line.lineId !== lineId));
+  };
+
+  const clearCart = () => {
+    setCart([]);
+    setSelectedCustomer(null);
+    setPaidAmount('');
+    setDiscountPercent('');
+    setDiscountAmount('');
+    setNotes('');
+  };
+
+  // Inline Quick Rack Set
+  const handleQuickSetRack = async (itemId, newRack) => {
+    if (!newRack) return;
+    const rackClean = newRack.trim();
+    
+    // Update local state
+    setItems(prev => prev.map(it => it.id === itemId ? { ...it, rack: rackClean, location: rackClean } : it));
+    setCart(prev => prev.map(ci => ci.itemId === itemId ? { ...ci, rack: rackClean } : ci));
+
+    // Save Local Dexie + Firestore
+    try {
+      const it = items.find(i => i.id === itemId);
+      if (it) {
+        const updated = { ...it, rack: rackClean, location: rackClean };
+        await localDb.items?.put(updated);
+        if (navigator.onLine) {
+          await updateDoc(doc(db, 'items', itemId), { rack: rackClean, location: rackClean });
+        }
+      }
+    } catch (err) {
+      console.error('Rack update error:', err);
+    }
+  };
+
+  // Financial Computations
+  const subTotal = useMemo(() => {
+    return cart.reduce((sum, item) => sum + (Number(item.lineTotal) || 0), 0);
+  }, [cart]);
+
+  const totalDiscount = useMemo(() => {
+    let d = 0;
+    if (discountAmount && Number(discountAmount) > 0) {
+      d += Number(discountAmount);
+    }
+    if (discountPercent && Number(discountPercent) > 0) {
+      d += (subTotal * Number(discountPercent)) / 100;
+    }
+    return Math.min(d, subTotal);
+  }, [subTotal, discountAmount, discountPercent]);
+
+  const netTotal = useMemo(() => {
+    return Math.max(0, subTotal - totalDiscount);
+  }, [subTotal, totalDiscount]);
+
+  const effectivePaid = useMemo(() => {
+    if (paymentMethod === 'CREDIT') return 0;
+    if (!paidAmount) return netTotal; // Default full payment
+    return Number(paidAmount) || 0;
+  }, [paidAmount, paymentMethod, netTotal]);
+
+  const balanceDue = useMemo(() => {
+    return Math.max(0, netTotal - effectivePaid);
+  }, [netTotal, effectivePaid]);
+
+  const changeGiven = useMemo(() => {
+    return Math.max(0, effectivePaid - netTotal);
+  }, [effectivePaid, netTotal]);
+
+  // 2. Dual Save Customer Creation (IndexedDB + Firestore)
+  const handleSaveCustomer = async (e) => {
+    e.preventDefault();
+    if (!newCustomer.name.trim()) {
+      alert('කරුණාකර පාරිභෝගිකයාගේ නම ඇතුළත් කරන්න.');
+      return;
+    }
+
+    try {
+      const custDocRef = doc(collection(db, 'customers'));
+      const custId = custDocRef.id;
+
+      const custData = {
+        id: custId,
+        name: newCustomer.name.trim(),
+        phone: newCustomer.phone.trim(),
+        nic: newCustomer.nic.trim(),
+        address: newCustomer.address.trim(),
+        creditLimit: Number(newCustomer.creditLimit) || 0,
+        currentCredit: 0,
+        photoUrl: newCustomer.photoUrl || '',
+        createdAt: new Date().toISOString()
+      };
+
+      // 1. Instant Local Dexie Save (Works 100% Offline)
+      await localDb.customers?.put(custData);
+
+      // Optimistic UI update
+      setCustomers(prev => [custData, ...prev]);
+      setSelectedCustomer(custData);
+      setShowNewCustomerModal(false);
+      setNewCustomer({ name: '', phone: '', nic: '', address: '', creditLimit: 0, photoUrl: '' });
+
+      // 2. Cloud Firestore Save
+      if (navigator.onLine) {
+        setDoc(custDocRef, { ...custData, createdAt: serverTimestamp() }).catch(err => {
+          console.warn('Background customer cloud sync failed:', err);
+        });
+      }
+    } catch (err) {
+      console.error('Error saving customer:', err);
+      alert('පාරිභෝගිකයා සුරැකීමේදී දෝෂයක් ඇති විය.');
+    }
+  };
+
+  // Compress photo for customer
+  const handlePhotoUpload = (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      const img = new Image();
+      img.onload = () => {
+        const canvas = document.createElement('canvas');
+        const MAX_WIDTH = 300;
+        const scaleSize = MAX_WIDTH / img.width;
+        canvas.width = MAX_WIDTH;
+        canvas.height = img.height * scaleSize;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        const compressedBase64 = canvas.toDataURL('image/jpeg', 0.7);
+        setNewCustomer(prev => ({ ...prev, photoUrl: compressedBase64 }));
+      };
+      img.src = event.target.result;
+    };
+    reader.readAsDataURL(file);
+  };
+
+  // 3. Quick Stock Restock Execution (Dual Save)
+  const handleExecuteQuickRestock = async (e) => {
+    e.preventDefault();
+    if (!restockItem) return;
+
+    try {
+      const addQty = Number(restockForm.addQty) || 0;
+      if (addQty <= 0) {
+        alert('කරුණාකර වලංගු ප්‍රමාණයක් ඇතුළත් කරන්න.');
         return;
       }
 
+      const batchNo = restockForm.batchNo.trim() || `QUICK-RESTOCK-${Date.now().toString().slice(-6)}`;
+      const retailPrice = Number(restockForm.retailPrice) || Number(restockItem.sellingPriceRetail || restockItem.sellingPrice || 0);
+      const wholesalePrice = Number(restockForm.wholesalePrice) || Number(restockItem.sellingPriceWholesale || 0);
+      const loosePrice = Number(restockForm.loosePrice) || Number(restockItem.sellingPriceLoose || 0);
+      const buyingPrice = Number(restockForm.buyingPrice) || Number(restockItem.buyingPrice || 0);
+      const rack = restockForm.rack.trim() || getItemRackLocation(restockItem);
+
+      const newBatchObj = {
+        batchNo: batchNo,
+        qty: addQty,
+        remainingQty: addQty,
+        buyingPrice: buyingPrice,
+        buyingNetPrice: buyingPrice,
+        retailYourPrice: retailPrice,
+        wholesaleYourPrice: wholesalePrice,
+        looseYourPrice: loosePrice,
+        expiryDate: restockForm.expiryDate || null,
+        addedAt: new Date().toISOString()
+      };
+
+      const updatedBatches = [...(restockItem.batches || []), newBatchObj];
+      const newStockTotal = (Number(restockItem.stockQty || restockItem.stock || 0)) + addQty;
+
+      const updatedItem = {
+        ...restockItem,
+        stockQty: newStockTotal,
+        stock: newStockTotal,
+        sellingPriceRetail: retailPrice,
+        sellingPrice: retailPrice,
+        sellingPriceWholesale: wholesalePrice,
+        sellingPriceLoose: loosePrice,
+        buyingPrice: buyingPrice,
+        rack: rack,
+        location: rack,
+        batches: updatedBatches
+      };
+
+      // Purchase Record
+      const purchaseDocRef = doc(collection(db, 'purchases'));
+      const purchaseId = purchaseDocRef.id;
+      const purchaseRecord = {
+        id: purchaseId,
+        invoiceNo: `RESTOCK-${Date.now().toString().slice(-6)}`,
+        supplierName: restockForm.supplierName || 'Direct Restock',
+        purchaseDate: new Date().toISOString().split('T')[0],
+        totalAmount: addQty * buyingPrice,
+        items: [{
+          itemId: restockItem.id,
+          name: restockItem.name,
+          barcode: restockItem.barcode || '',
+          batchNo: batchNo,
+          qty: addQty,
+          remainingQty: addQty,
+          buyingNetPrice: buyingPrice,
+          retailYourPrice: retailPrice,
+          wholesaleYourPrice: wholesalePrice,
+          looseYourPrice: loosePrice,
+          expiryDate: restockForm.expiryDate || null
+        }],
+        createdAt: new Date().toISOString()
+      };
+
+      // 1. Instant Local Dexie Update
+      await localDb.items?.put(updatedItem);
+      await localDb.purchases?.put(purchaseRecord);
+
+      // Optimistic state updates
+      setItems(prev => prev.map(it => it.id === restockItem.id ? updatedItem : it));
+      setPurchases(prev => [purchaseRecord, ...prev]);
+
+      // If item is already in cart, update cart batch & maxStock
+      setCart(prev => prev.map(ci => {
+        if (ci.itemId === restockItem.id) {
+          const freshBatches = buildItemBatches(updatedItem, [purchaseRecord, ...purchases]);
+          return {
+            ...ci,
+            maxStock: newStockTotal,
+            availableBatches: freshBatches,
+            selectedBatch: batchNo,
+            unitPrice: retailPrice,
+            buyingPrice: buyingPrice,
+            rack: rack
+          };
+        }
+        return ci;
+      }));
+
+      // 2. Cloud Update
+      if (navigator.onLine) {
+        updateDoc(doc(db, 'items', restockItem.id), {
+          stockQty: increment(addQty),
+          sellingPriceRetail: retailPrice,
+          sellingPrice: retailPrice,
+          sellingPriceWholesale: wholesalePrice,
+          sellingPriceLoose: loosePrice,
+          buyingPrice: buyingPrice,
+          rack: rack,
+          location: rack,
+          batches: updatedBatches
+        }).catch(err => console.warn('Cloud item restock sync error:', err));
+
+        setDoc(purchaseDocRef, { ...purchaseRecord, createdAt: serverTimestamp() }).catch(err => {
+          console.warn('Cloud purchase sync error:', err);
+        });
+      }
+
+      setShowQuickRestockModal(false);
+      setRestockItem(null);
+      alert(`✅ ${restockItem.name} සඳහා අලුත් තොග ප්‍රමාණය (${addQty}) සාර්ථකව ඇතුළත් විය!`);
+    } catch (err) {
+      console.error('Quick restock error:', err);
+      alert('තොග යාවත්කාලීන කිරීමේදී දෝෂයක් ඇති විය.');
+    }
+  };
+
+  // 4. Submit & Print POS Invoice (Dual Save)
+  const handleCheckout = async () => {
+    if (cart.length === 0) {
+      alert('කරුණාකර බිල්පතට භාණ්ඩ ඇතුළත් කරන්න.');
+      return;
+    }
+
+    if (paymentMethod === 'CREDIT' && !selectedCustomer) {
+      alert('ණය (Credit) ගනුදෙනු සඳහා පාරිභෝගිකයෙකු තෝරා ගැනීම අනිවාර්ය වේ.');
+      return;
+    }
+
+    try {
+      setIsSubmitting(true);
+
+      const invoiceDocRef = doc(collection(db, 'invoices'));
+      const invoiceId = invoiceDocRef.id;
+      const invoiceNo = `INV-${Date.now().toString().slice(-6)}`;
+      const invoiceDate = new Date().toISOString();
+
+      const invoiceData = {
+        id: invoiceId,
+        invoiceNo: invoiceNo,
+        date: invoiceDate,
+        createdAt: invoiceDate,
+        cashierId: user?.uid || 'offline-cashier',
+        cashierName: user?.displayName || user?.name || 'Cashier',
+        customer: selectedCustomer ? {
+          id: selectedCustomer.id,
+          name: selectedCustomer.name,
+          phone: selectedCustomer.phone || '',
+          address: selectedCustomer.address || ''
+        } : null,
+        items: cart.map(item => ({
+          itemId: item.itemId,
+          name: item.name,
+          sinhalaName: item.sinhalaName,
+          barcode: item.barcode,
+          unit: item.unit,
+          selectedPackId: item.selectedPackId,
+          selectedPackName: item.selectedPackName,
+          packMultiplier: item.packMultiplier,
+          qty: item.qty,
+          effectiveDeductionQty: item.qty * item.packMultiplier,
+          unitPrice: item.unitPrice,
+          buyingPrice: item.buyingPrice,
+          lineDiscount: item.lineDiscount,
+          lineTotal: item.lineTotal,
+          selectedTier: item.selectedTier,
+          selectedBatch: item.selectedBatch,
+          rack: item.rack,
+          warrantyMonths: item.warrantyMonths,
+          serialNumbers: item.serialNumbers
+        })),
+        subTotal: subTotal,
+        totalDiscount: totalDiscount,
+        netTotal: netTotal,
+        paidAmount: effectivePaid,
+        balanceDue: balanceDue,
+        changeGiven: changeGiven,
+        paymentMethod: paymentMethod,
+        notes: notes,
+        stockDeducted: enableStockDeduction
+      };
+
+      // 1. Save Invoice to Local Dexie
+      await localDb.invoices?.put(invoiceData);
+
+      // 2. Deduct Stock if enabled
+      if (enableStockDeduction) {
+        for (const item of cart) {
+          const qtyToDeduct = item.qty * item.packMultiplier;
+          const currentItem = items.find(it => it.id === item.itemId);
+          if (currentItem) {
+            const currentStock = Number(currentItem.stockQty ?? currentItem.stock ?? 0);
+            const newStock = Math.max(0, currentStock - qtyToDeduct);
+            
+            // Adjust batch stock
+            let updatedBatches = Array.isArray(currentItem.batches) ? [...currentItem.batches] : [];
+            if (item.selectedBatch && item.selectedBatch !== 'DEFAULT' && item.selectedBatch !== 'MASTER-STOCK') {
+              updatedBatches = updatedBatches.map(b => {
+                if (b.batchNo === item.selectedBatch) {
+                  return { ...b, qty: Math.max(0, (Number(b.qty || 0)) - qtyToDeduct) };
+                }
+                return b;
+              });
+            }
+
+            const updatedItemRecord = {
+              ...currentItem,
+              stockQty: newStock,
+              stock: newStock,
+              batches: updatedBatches
+            };
+
+            await localDb.items?.put(updatedItemRecord);
+            setItems(prev => prev.map(it => it.id === item.itemId ? updatedItemRecord : it));
+
+            // Background Cloud Stock Sync
+            if (navigator.onLine) {
+              updateDoc(doc(db, 'items', item.itemId), {
+                stockQty: increment(-qtyToDeduct),
+                batches: updatedBatches
+              }).catch(() => {});
+            }
+          }
+        }
+      }
+
+      // 3. Update Customer Credit if balanceDue > 0
+      if (selectedCustomer && balanceDue > 0) {
+        const newCredit = (Number(selectedCustomer.currentCredit) || 0) + balanceDue;
+        const updatedCust = { ...selectedCustomer, currentCredit: newCredit };
+        await localDb.customers?.put(updatedCust);
+        setCustomers(prev => prev.map(c => c.id === selectedCustomer.id ? updatedCust : c));
+
+        if (navigator.onLine) {
+          updateDoc(doc(db, 'customers', selectedCustomer.id), {
+            currentCredit: increment(balanceDue)
+          }).catch(() => {});
+        }
+      }
+
+      // 4. Background Cloud Invoice Save
+      if (navigator.onLine) {
+        setDoc(invoiceDocRef, { ...invoiceData, createdAt: serverTimestamp() }).catch(err => {
+          console.warn('Background invoice cloud sync failed:', err);
+        });
+      }
+
+      setLastInvoice(invoiceData);
+      clearCart();
+    } catch (err) {
+      console.error('Checkout error:', err);
+      alert('බිල්පත නිකුත් කිරීමේදී දෝෂයක් ඇති විය.');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="flex flex-col lg:flex-row h-screen w-full bg-slate-100 dark:bg-slate-950 text-slate-800 dark:text-slate-100 overflow-hidden font-sans">
+      
+      {/* ================= LEFT SECTION: ITEM SEARCH & CATALOG ================= */}
+      <div className="flex-1 flex flex-col h-full border-r border-slate-200 dark:border-slate-800 overflow-hidden bg-slate-50 dark:bg-slate-900/50">
+        
+        {/* Top Control Bar */}
+        <div className="p-3 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 shadow-sm flex flex-col gap-2.5">
+          <div className="flex items-center justify-between gap-2">
+            
+            {/* Global Price Tier Selector */}
+            <div className="flex items-center bg-slate-100 dark:bg-slate-800 p-1 rounded-xl border border-slate-300 dark:border-slate-700">
+              <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 px-2 flex items-center gap-1">
+                <Tag className="w-3.5 h-3.5" /> මිළ:
+              </span>
+              <button
+                type="button"
+                onClick={() => setGlobalPriceTier('retail')}
+                className={`px-3 py-1 text-xs font-bold rounded-lg transition-all ${
+                  globalPriceTier === 'retail'
+                    ? 'bg-emerald-600 text-white shadow-sm'
+                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                }`}
+              >
+                RETAIL (සිල්ලර)
+              </button>
+              <button
+                type="button"
+                onClick={() => setGlobalPriceTier('loose')}
+                className={`px-3 py-1 text-xs font-bold rounded-lg transition-all ${
+                  globalPriceTier === 'loose'
+                    ? 'bg-amber-600 text-white shadow-sm'
+                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                }`}
+              >
+                LOOSE (ලිහිල්)
+              </button>
+              <button
+                type="button"
+                onClick={() => setGlobalPriceTier('wholesale')}
+                className={`px-3 py-1 text-xs font-bold rounded-lg transition-all ${
+                  globalPriceTier === 'wholesale'
+                    ? 'bg-indigo-600 text-white shadow-sm'
+                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                }`}
+              >
+                WHOLESALE (තොග)
+              </button>
+            </div>
+
+            {/* Quick Actions */}
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowBarcodeScanner(true)}
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 rounded-xl hover:bg-indigo-100 text-xs font-bold transition-all shadow-sm"
+              >
+                <Camera className="w-4 h-4 text-indigo-600" />
+                <span>📷 Barcode Scanner</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={loadMasterData}
+                title="Refresh Master Data"
+                className="p-2 text-slate-500 hover:text-slate-700 dark:hover:text-slate-300 rounded-xl bg-slate-100 dark:bg-slate-800"
+              >
+                <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+              </button>
+            </div>
+          </div>
+
+          {/* High-Visibility Mobile-Ready Search Bar (Multi-Token Search: "සිමෙ ලං" -> "ලංවා සිමෙන්ති") */}
+          <div className="relative w-full">
+            <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-indigo-600 dark:text-indigo-400">
+              <Search className="w-5 h-5" />
+            </div>
+            <input
+              ref={searchInputRef}
+              type="text"
+              inputMode="search"
+              autoComplete="off"
+              autoCorrect="off"
+              spellCheck="false"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && searchQuery.trim()) {
+                  const directMatched = handleBarcodeEntered(searchQuery);
+                  if (!directMatched && filteredItems.length > 0) {
+                    addToCart(filteredItems[0]);
+                  }
+                }
+              }}
+              placeholder="භාණ්ඩයේ නම, සිංහල නම (උදා: සිමෙ ලං), Barcode, Rack සොයන්න..."
+              className="w-full pl-11 pr-24 py-3.5 text-base md:text-sm bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 font-bold border-2 border-indigo-500/80 focus:border-indigo-600 focus:ring-4 focus:ring-indigo-500/20 rounded-xl shadow-inner outline-none transition-all"
+              style={{ fontSize: '16px' }}
+            />
+            {searchQuery && (
+              <div className="absolute inset-y-0 right-0 pr-2 flex items-center gap-1.5">
+                <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-indigo-100 dark:bg-indigo-900/80 text-indigo-700 dark:text-indigo-300 hidden sm:inline-block">
+                  {filteredItems.length} හමුවුණා
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  className="p-1.5 text-slate-400 hover:text-rose-500 transition-colors rounded-lg bg-slate-100 dark:bg-slate-800"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Active Search Query Tag */}
+          {searchQuery.trim() && (
+            <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-400 px-1 pt-0.5">
+              <span className="truncate">
+                🔍 සෙවුම: <strong className="text-indigo-600 dark:text-indigo-400 font-extrabold">"{searchQuery}"</strong> ({filteredItems.length} ක් හමුවිය)
+              </span>
+              <span className="text-[11px] text-slate-400 font-medium hidden md:inline">
+                Enter ඔබන්න (පළමු අයිතමය තෝරා ගැනීමට)
+              </span>
+            </div>
+          )}
+        </div>
+
+        {/* Search Results / Item Grid */}
+        <div className="flex-1 overflow-y-auto p-3">
+          {searchQuery.trim() ? (
+            filteredItems.length > 0 ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-2.5">
+                {filteredItems.map(item => {
+                  const img = getItemImg(item);
+                  const rack = getItemRackLocation(item);
+                  const retailP = getTierPrice(item, 'retail');
+                  const looseP = getTierPrice(item, 'loose');
+                  const wholesaleP = getTierPrice(item, 'wholesale');
+                  const currentTierPrice = getTierPrice(item, globalPriceTier);
+                  const stock = Number(item.stockQty ?? item.stock ?? item.quantity ?? 0);
+                  const isOutOfStock = stock <= 0;
+
+                  return (
+                    <div
+                      key={item.id}
+                      className={`flex flex-col justify-between p-3 rounded-xl border bg-white dark:bg-slate-900 transition-all hover:shadow-md ${
+                        isOutOfStock 
+                          ? 'border-rose-300 dark:border-rose-900/60 bg-rose-50/20 dark:bg-rose-950/10' 
+                          : 'border-slate-200 dark:border-slate-800 hover:border-indigo-400'
+                      }`}
+                    >
+                      <div className="flex gap-2.5">
+                        {/* Thumbnail */}
+                        <div 
+                          onClick={() => img && setPopupImage(img)}
+                          className={`w-14 h-14 rounded-lg flex-shrink-0 flex items-center justify-center overflow-hidden border border-slate-200 dark:border-slate-800 ${
+                            img ? 'cursor-pointer hover:opacity-80 bg-white' : 'bg-slate-100 dark:bg-slate-800 text-slate-400'
+                          }`}
+                        >
+                          {img ? (
+                            <img src={img} alt={item.name} className="w-full h-full object-cover" />
+                          ) : (
+                            <Layers className="w-6 h-6" />
+                          )}
+                        </div>
+
+                        {/* Details */}
+                        <div className="flex-1 min-w-0">
+                          <h4 className="text-sm font-bold text-slate-800 dark:text-slate-100 truncate" title={item.name}>
+                            {item.name}
+                          </h4>
+                          {item.sinhalaName && (
+                            <p className="text-xs text-indigo-600 dark:text-indigo-400 font-medium truncate">
+                              {item.sinhalaName}
+                            </p>
+                          )}
+                          
+                          {/* Rack & Stock */}
+                          <div className="flex items-center gap-2 mt-1 text-[11px] flex-wrap">
+                            <span className="flex items-center gap-1 font-semibold text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 rounded border border-slate-200 dark:border-slate-700">
+                              <MapPin className="w-3 h-3 text-rose-500" /> {rack}
+                            </span>
+                            <span className={`px-1.5 py-0.5 rounded font-bold ${
+                              stock > 5 
+                                ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400' 
+                                : stock > 0 
+                                ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-400' 
+                                : 'bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-400'
+                            }`}>
+                              තොග: {stock} {item.unit || 'Unit'}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Pricing Bar */}
+                      <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between">
+                        <div>
+                          <div className="text-[10px] text-slate-400 uppercase font-bold">
+                            {globalPriceTier} PRICE
+                          </div>
+                          <div className="text-sm font-extrabold text-indigo-600 dark:text-indigo-400">
+                            Rs. {formatCurrency(currentTierPrice)}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5">
+                          {isOutOfStock && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRestockItem(item);
+                                setRestockForm(prev => ({
+                                  ...prev,
+                                  retailPrice: retailP,
+                                  wholesalePrice: wholesaleP,
+                                  loosePrice: looseP,
+                                  buyingPrice: Number(item.buyingPrice || 0),
+                                  rack: rack !== 'නොමැත (Unassigned)' ? rack : ''
+                                }));
+                                setShowQuickRestockModal(true);
+                              }}
+                              className="px-2 py-1 text-xs font-bold rounded-lg bg-rose-600 text-white hover:bg-rose-700 flex items-center gap-1 shadow-sm"
+                            >
+                              <PackagePlus className="w-3.5 h-3.5" /> Restock
+                            </button>
+                          )}
+
+                          <button
+                            type="button"
+                            onClick={() => addToCart(item)}
+                            className="px-3 py-1 text-xs font-bold rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white flex items-center gap-1 shadow-sm"
+                          >
+                            <Plus className="w-3.5 h-3.5" /> එකතු කරන්න
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="h-full flex flex-col items-center justify-center text-slate-400 p-8 text-center">
+                <Search className="w-12 h-12 text-slate-300 dark:text-slate-700 mb-2" />
+                <p className="font-semibold text-slate-600 dark:text-slate-400">
+                  "{searchQuery}" සඳහා කිසිදු භාණ්ඩයක් හමු නොවීය.
+                </p>
+                <p className="text-xs text-slate-400 mt-1">
+                  භාණ්ඩයේ සිංහල නම, ඉංග්‍රීසි නම, Barcode හෝ Rack අංකය පරීක්ෂා කරන්න.
+                </p>
+              </div>
+            )
+          ) : (
+            <div className="h-full flex flex-col items-center justify-center text-slate-400 p-8 text-center">
+              <ShoppingCart className="w-16 h-16 text-indigo-300 dark:text-indigo-900/60 mb-3" />
+              <h3 className="text-base font-bold text-slate-700 dark:text-slate-300">
+                POS බිල්පත් කවුළුව සූදානම්
+              </h3>
+              <p className="text-xs text-slate-500 max-w-sm mt-1">
+                භාණ්ඩ සෙවීම සඳහා ඉහත සෙවුම් තීරුවේ ටයිප් කරන්න (උදා: <span className="font-bold text-indigo-500">සිමෙ ලං</span>), Barcode ස්කෑන් කරන්න, හෝ පාරිභෝගිකයා තෝරන්න.
+              </p>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* ================= RIGHT SECTION: BILLING CART & CHECKOUT ================= */}
+      <div className="w-full lg:w-[480px] xl:w-[540px] flex flex-col h-full bg-white dark:bg-slate-900 shadow-xl overflow-hidden">
+        
+        {/* Customer Header Bar */}
+        <div className="p-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 flex items-center justify-between gap-2">
+          <div className="flex-1 min-w-0">
+            {selectedCustomer ? (
+              <div className="flex items-center gap-2">
+                {selectedCustomer.photoUrl ? (
+                  <img 
+                    src={selectedCustomer.photoUrl} 
+                    alt={selectedCustomer.name} 
+                    onClick={() => setPopupImage(selectedCustomer.photoUrl)}
+                    className="w-8 h-8 rounded-full object-cover border border-indigo-400 cursor-pointer"
+                  />
+                ) : (
+                  <div className="w-8 h-8 rounded-full bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 flex items-center justify-center font-bold text-xs">
+                    {selectedCustomer.name.charAt(0).toUpperCase()}
+                  </div>
+                )}
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
+                      {selectedCustomer.name}
+                    </span>
+                    <button 
+                      onClick={() => setSelectedCustomer(null)}
+                      className="text-rose-500 hover:text-rose-700 text-[10px] font-bold"
+                    >
+                      (ඉවත් කරන්න)
+                    </button>
+                  </div>
+                  <div className="text-[10px] text-slate-500 flex gap-2">
+                    <span>📞 {selectedCustomer.phone || 'දුරකථන නැත'}</span>
+                    <span>ණය: Rs. {formatCurrency(selectedCustomer.currentCredit || 0)}</span>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="flex items-center gap-2">
+                <select
+                  value=""
+                  onChange={(e) => {
+                    const c = customers.find(cust => cust.id === e.target.value);
+                    if (c) setSelectedCustomer(c);
+                  }}
+                  className="w-full text-xs font-semibold py-1.5 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 focus:outline-none focus:border-indigo-500"
+                >
+                  <option value="">👤 පාරිභෝගිකයා තෝරන්න (Select Customer)</option>
+                  {customers.map(c => (
+                    <option key={c.id} value={c.id}>
+                      {c.name} {c.phone ? `(${c.phone})` : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setShowNewCustomerModal(true)}
+            className="px-2.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-bold flex items-center gap-1 shadow-sm whitespace-nowrap"
+          >
+            <UserPlus className="w-3.5 h-3.5" /> + අලුත්
+          </button>
+        </div>
+
+        {/* Cart Item Lines */}
+        <div className="flex-1 overflow-y-auto p-3 space-y-2.5">
+          {cart.length > 0 ? (
+            cart.map((line) => (
+              <div
+                key={line.lineId}
+                className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/70 space-y-2"
+              >
+                {/* Line Title & Delete */}
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-start gap-2 min-w-0">
+                    {line.image && (
+                      <img
+                        src={line.image}
+                        alt={line.name}
+                        onClick={() => setPopupImage(line.image)}
+                        className="w-10 h-10 rounded object-cover border border-slate-200 dark:border-slate-800 flex-shrink-0 cursor-pointer"
+                      />
+                    )}
+                    <div className="min-w-0">
+                      <h4 className="text-xs font-bold text-slate-800 dark:text-slate-100 truncate">
+                        {line.name}
+                      </h4>
+                      {line.sinhalaName && (
+                        <p className="text-[11px] text-indigo-600 dark:text-indigo-400 font-medium truncate">
+                          {line.sinhalaName}
+                        </p>
+                      )}
+                      <div className="flex items-center gap-2 mt-0.5 text-[10px] text-slate-500">
+                        <span className="flex items-center gap-0.5">
+                          <MapPin className="w-3 h-3 text-rose-500" /> {line.rack}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const newRack = prompt('අලුත් Rack / Shelf අංකය ඇතුළත් කරන්න:', line.rack !== 'නොමැත (Unassigned)' ? line.rack : '');
+                            if (newRack !== null) handleQuickSetRack(line.itemId, newRack);
+                          }}
+                          className="text-[10px] text-indigo-600 dark:text-indigo-400 hover:underline font-bold"
+                        >
+                          📍 Rack වෙනස්
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => removeCartLine(line.lineId)}
+                    className="p-1 text-slate-400 hover:text-rose-500 transition-colors"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
+
+                {/* 📦 Pack / Unit Selector (ONLY VISIBLE IF ITEM HAS SAVED PACKS IN MASTER RECORD) */}
+                {line.hasPacks && line.availablePacks && line.availablePacks.length > 0 && (
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 bg-indigo-50/60 dark:bg-indigo-950/30 p-2 rounded-lg border border-indigo-200/60 dark:border-indigo-800/60">
+                    <label className="text-[11px] font-bold text-indigo-900 dark:text-indigo-300 whitespace-nowrap flex items-center gap-1">
+                      <Layers className="w-3.5 h-3.5 text-indigo-600" /> 📦 Pack / Unit තෝරන්න:
+                    </label>
+                    <select
+                      value={line.selectedPackId || 'BASE_UNIT'}
+                      onChange={(e) => handlePackChange(line.lineId, e.target.value)}
+                      className="flex-1 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 text-xs font-bold py-1.5 px-2 rounded border border-indigo-300 dark:border-indigo-700 focus:ring-2 focus:ring-indigo-500 outline-none"
+                    >
+                      {/* Base Unit */}
+                      <option value="BASE_UNIT">
+                        🔹 {line.unit || 'Unit / Pcs'} (×1) - Rs. {formatCurrency(getTierPrice(line.rawItem, line.selectedTier))}
+                      </option>
+                      
+                      {/* Only saved packs belonging strictly to this item */}
+                      {line.availablePacks.map((pk) => {
+                        const pkPrice = getPackPrice(pk, getTierPrice(line.rawItem, line.selectedTier), line.selectedTier);
+                        return (
+                          <option key={pk.id} value={pk.id}>
+                            📦 {pk.name} (×{pk.multiplier}) - Rs. {formatCurrency(pkPrice)}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </div>
+                )}
+
+                {/* Batch Selector & Price Tier */}
+                <div className="grid grid-cols-2 gap-2 text-xs">
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-500 mb-0.5">
+                      📦 Batch (තොග කාණ්ඩය):
+                    </label>
+                    <div className="flex gap-1">
+                      <select
+                        value={line.selectedBatch}
+                        onChange={(e) => updateCartLineBatch(line.lineId, e.target.value)}
+                        className="w-full bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 text-xs font-semibold py-1 px-2 rounded border border-slate-300 dark:border-slate-700"
+                      >
+                        {line.availableBatches.map(b => (
+                          <option key={b.batchNo} value={b.batchNo}>
+                            {b.batchNo} ({b.qty} left)
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => setBatchModalLineId(line.lineId)}
+                        className="px-2 py-1 text-[10px] font-bold bg-slate-200 dark:bg-slate-700 hover:bg-slate-300 rounded"
+                        title="සියලුම Batches බලන්න"
+                      >
+                        තෝරන්න
+                      </button>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-500 mb-0.5">
+                      මිළ කාණ්ඩය (Tier):
+                    </label>
+                    <select
+                      value={line.selectedTier}
+                      onChange={(e) => updateCartLineTier(line.lineId, e.target.value)}
+                      className="w-full bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 text-xs font-bold py-1 px-2 rounded border border-slate-300 dark:border-slate-700"
+                    >
+                      <option value="retail">Retail (සිල්ලර)</option>
+                      <option value="loose">Loose (ලිහිල්)</option>
+                      <option value="wholesale">Wholesale (තොග)</option>
+                    </select>
+                  </div>
+                </div>
+
+                {/* Quantity & Unit Price & Total */}
+                <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-200 dark:border-slate-800">
+                  {/* Qty Counter */}
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => updateCartLineQty(line.lineId, line.qty - 1)}
+                      className="p-1 rounded bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 text-slate-700 dark:text-slate-200"
+                    >
+                      <Minus className="w-3.5 h-3.5" />
+                    </button>
+                    <input
+                      type="number"
+                      step="any"
+                      min="0.001"
+                      value={line.qty}
+                      onChange={(e) => updateCartLineQty(line.lineId, e.target.value)}
+                      className="w-16 text-center py-1 text-xs font-bold rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => updateCartLineQty(line.lineId, line.qty + 1)}
+                      className="p-1 rounded bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 text-slate-700 dark:text-slate-200"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+
+                  {/* Unit Price */}
+                  <div className="flex items-center gap-1">
+                    <span className="text-[10px] text-slate-400">@ Rs.</span>
+                    <input
+                      type="number"
+                      step="any"
+                      value={line.unitPrice}
+                      onChange={(e) => updateCartLinePrice(line.lineId, e.target.value)}
+                      className="w-20 text-right py-1 px-1.5 text-xs font-bold rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                    />
+                  </div>
+
+                  {/* Line Total */}
+                  <div className="text-right">
+                    <span className="text-xs font-extrabold text-indigo-600 dark:text-indigo-400">
+                      Rs. {formatCurrency(line.lineTotal)}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Warranty & Serial Number Entry */}
+                <div className="flex items-center gap-2 pt-1 border-t border-dashed border-slate-200 dark:border-slate-800">
+                  <div className="flex items-center gap-1">
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
+                    <input
+                      type="number"
+                      placeholder="Warranty (Months)"
+                      value={line.warrantyMonths || ''}
+                      onChange={(e) => updateCartLineWarranty(line.lineId, e.target.value, undefined)}
+                      className="w-20 py-0.5 px-1.5 text-[10px] font-semibold rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                    />
+                    <span className="text-[10px] text-slate-400">Months</span>
+                  </div>
+
+                  <input
+                    type="text"
+                    placeholder="Serial Nos / IMEI (Optional)..."
+                    value={line.serialNumbers || ''}
+                    onChange={(e) => updateCartLineWarranty(line.lineId, undefined, e.target.value)}
+                    className="flex-1 py-0.5 px-1.5 text-[10px] font-semibold rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                  />
+                </div>
+              </div>
+            ))
+          ) : (
+            <div className="h-full flex flex-col items-center justify-center text-slate-400 p-6 text-center">
+              <ShoppingCart className="w-12 h-12 text-slate-300 dark:text-slate-700 mb-2" />
+              <p className="text-xs font-bold text-slate-500">බිල්පත හිස්ව පවතී (Cart is empty)</p>
+            </div>
+          )}
+        </div>
+
+        {/* Financial Summary & Checkout Form */}
+        <div className="p-3 bg-slate-50 dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
+          
+          {/* Subtotal, Discount & Net Total */}
+          <div className="space-y-1 text-xs">
+            <div className="flex justify-between text-slate-600 dark:text-slate-400">
+              <span>එකතුව (Subtotal):</span>
+              <span className="font-bold">Rs. {formatCurrency(subTotal)}</span>
+            </div>
+
+            {/* Discount Row */}
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-600 dark:text-slate-400">වට්ටම (Discount):</span>
+              <div className="flex items-center gap-1">
+                <input
+                  type="number"
+                  placeholder="%"
+                  value={discountPercent}
+                  onChange={(e) => {
+                    setDiscountPercent(e.target.value);
+                    setDiscountAmount('');
+                  }}
+                  className="w-14 py-0.5 px-1.5 text-xs text-right font-bold rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                />
+                <span className="text-[11px] text-slate-400">% හෝ</span>
+                <input
+                  type="number"
+                  placeholder="Rs."
+                  value={discountAmount}
+                  onChange={(e) => {
+                    setDiscountAmount(e.target.value);
+                    setDiscountPercent('');
+                  }}
+                  className="w-20 py-0.5 px-1.5 text-xs text-right font-bold rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                />
+              </div>
+            </div>
+
+            {/* Net Total */}
+            <div className="flex justify-between items-center pt-1 border-t border-slate-300 dark:border-slate-700 text-sm font-extrabold text-slate-900 dark:text-slate-100">
+              <span>ශුද්ධ එකතුව (Net Total):</span>
+              <span className="text-lg text-indigo-600 dark:text-indigo-400 font-black">
+                Rs. {formatCurrency(netTotal)}
+              </span>
+            </div>
+          </div>
+
+          {/* Payment Method & Paid Amount */}
+          <div className="grid grid-cols-2 gap-2 text-xs">
+            <div>
+              <label className="block text-[10px] font-bold text-slate-500 mb-0.5">ගෙවීම් ක්‍රමය:</label>
+              <select
+                value={paymentMethod}
+                onChange={(e) => setPaymentMethod(e.target.value)}
+                className="w-full py-1.5 px-2 text-xs font-bold rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+              >
+                <option value="CASH">💵 මුදල් (Cash)</option>
+                <option value="CARD">💳 කාඩ්පත් (Card)</option>
+                <option value="CREDIT">📝 ණය (Credit)</option>
+                <option value="ONLINE">📱 Online / Transfer</option>
+                <option value="CHEQUE">🏛️ චෙක්පත් (Cheque)</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-[10px] font-bold text-slate-500 mb-0.5">ලැබුණු මුදල (Paid):</label>
+              <input
+                type="number"
+                step="any"
+                placeholder={formatCurrency(netTotal)}
+                value={paidAmount}
+                onChange={(e) => setPaidAmount(e.target.value)}
+                className="w-full py-1.5 px-2 text-xs font-bold text-right rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+              />
+            </div>
+          </div>
+
+          {/* Change & Balance */}
+          <div className="flex items-center justify-between text-xs px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800">
+            <span className="text-slate-500 font-semibold">
+              {paymentMethod === 'CREDIT' ? 'ණය එකතුව (Credit Due):' : 'ඉතිරි මුදල (Change):'}
+            </span>
+            <span className={`font-black ${paymentMethod === 'CREDIT' || balanceDue > 0 ? 'text-amber-600' : 'text-emerald-600'}`}>
+              Rs. {formatCurrency(paymentMethod === 'CREDIT' || balanceDue > 0 ? balanceDue : changeGiven)}
+            </span>
+          </div>
+
+          {/* Checkout & Stock Deduct Toggle */}
+          <div className="flex items-center justify-between gap-2 pt-1">
+            <label className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-600 dark:text-slate-400 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={enableStockDeduction}
+                onChange={(e) => setEnableStockDeduction(e.target.checked)}
+                className="rounded text-indigo-600 focus:ring-indigo-500"
+              />
+              <span>තොග අඩු කරන්න (Deduct Stock)</span>
+            </label>
+
+            <button
+              type="button"
+              onClick={clearCart}
+              className="text-xs text-rose-500 hover:text-rose-700 font-bold"
+            >
+              Cancel
+            </button>
+          </div>
+
+          <button
+            type="button"
+            disabled={cart.length === 0 || isSubmitting}
+            onClick={handleCheckout}
+            className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-400 text-white font-black text-sm rounded-xl shadow-lg transition-all flex items-center justify-center gap-2"
+          >
+            {isSubmitting ? (
+              <RefreshCw className="w-5 h-5 animate-spin" />
+            ) : (
+              <>
+                <CheckCircle className="w-5 h-5" />
+                <span>බිල්පත නිකුත් කරන්න (PRINT / ISSUE INVOICE)</span>
+              </>
+            )}
+          </button>
+        </div>
+      </div>
+
+      {/* ================= MODAL: 👤 CREATE NEW CUSTOMER (OFFLINE FIRST DUAL SAVE) ================= */}
+      {showNewCustomerModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl max-w-md w-full border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden animate-in fade-in zoom-in-95">
+            <div className="p-4 bg-indigo-600 text-white flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <UserPlus className="w-5 h-5" />
+                <h3 className="font-bold text-sm">අලුත් පාරිභෝගිකයෙකු එකතු කිරීම</h3>
+              </div>
+              <button 
+                onClick={() => setShowNewCustomerModal(false)}
+                className="text-white/80 hover:text-white"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveCustomer} className="p-4 space-y-3">
+              <div>
+                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  නම (Customer Name) *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={newCustomer.name}
+                  onChange={(e) => setNewCustomer({ ...newCustomer, name: e.target.value })}
+                  placeholder="පාරිභෝගිකයාගේ නම..."
+                  className="w-full py-2 px-3 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 outline-none focus:border-indigo-500"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                    දුරකථන අංකය
+                  </label>
+                  <input
+                    type="tel"
+                    value={newCustomer.phone}
+                    onChange={(e) => setNewCustomer({ ...newCustomer, phone: e.target.value })}
+                    placeholder="07xxxxxxxx"
+                    className="w-full py-2 px-3 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 outline-none focus:border-indigo-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                    ජා.හැ. අංකය (NIC)
+                  </label>
+                  <input
+                    type="text"
+                    value={newCustomer.nic}
+                    onChange={(e) => setNewCustomer({ ...newCustomer, nic: e.target.value })}
+                    placeholder="NIC..."
+                    className="w-full py-2 px-3 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 outline-none focus:border-indigo-500"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  ලිපිනය (Address)
+                </label>
+                <textarea
+                  rows={2}
+                  value={newCustomer.address}
+                  onChange={(e) => setNewCustomer({ ...newCustomer, address: e.target.value })}
+                  placeholder="ලිපිනය..."
+                  className="w-full py-1.5 px-3 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 outline-none focus:border-indigo-500"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 items-center">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                    ණය සීමාව (Credit Limit)
+                  </label>
+                  <input
+                    type="number"
+                    value={newCustomer.creditLimit}
+                    onChange={(e) => setNewCustomer({ ...newCustomer, creditLimit: e.target.value })}
+                    placeholder="0.00"
+                    className="w-full py-2 px-3 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 outline-none focus:border-indigo-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                    ඡායාරූපය (Photo)
+                  </label>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    onChange={handlePhotoUpload}
+                    className="w-full text-[10px] text-slate-500 file:py-1 file:px-2 file:rounded file:border-0 file:bg-indigo-50 file:text-indigo-700 font-semibold"
+                  />
+                </div>
+              </div>
+
+              <div className="pt-2 flex justify-end gap-2 border-t border-slate-200 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setShowNewCustomerModal(false)}
+                  className="px-3 py-1.5 text-xs font-bold text-slate-600 dark:text-slate-400 hover:bg-slate-100 rounded-lg"
+                >
+                  අවලංගුයි
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-1.5 text-xs font-bold bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 shadow-sm"
+                >
+                  සුරකින්න (Save Customer)
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ================= MODAL: 📦 QUICK RESTOCK / DIRECT PURCHASE ================= */}
+      {showQuickRestockModal && restockItem && (
+        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl max-w-lg w-full border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden animate-in fade-in zoom-in-95">
+            <div className="p-4 bg-rose-600 text-white flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <PackagePlus className="w-5 h-5" />
+                <h3 className="font-bold text-sm">ක්ෂණික තොග එකතු කිරීම (Quick Restock)</h3>
+              </div>
+              <button 
+                onClick={() => {
+                  setShowQuickRestockModal(false);
+                  setRestockItem(null);
+                }}
+                className="text-white/80 hover:text-white"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleExecuteQuickRestock} className="p-4 space-y-3">
+              <div className="p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 flex items-center gap-2.5">
+                {getItemImg(restockItem) && (
+                  <img src={getItemImg(restockItem)} alt={restockItem.name} className="w-10 h-10 rounded object-cover" />
+                )}
+                <div>
+                  <h4 className="text-xs font-bold text-slate-900 dark:text-slate-100">{restockItem.name}</h4>
+                  <p className="text-[11px] text-rose-600 font-semibold">වත්මන් තොගය: {Number(restockItem.stockQty || 0)} {restockItem.unit || 'Unit'}</p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                    එකතු කරන ප්‍රමාණය (Qty) *
+                  </label>
+                  <input
+                    type="number"
+                    step="any"
+                    required
+                    min="1"
+                    value={restockForm.addQty}
+                    onChange={(e) => setRestockForm({ ...restockForm, addQty: e.target.value })}
+                    className="w-full py-2 px-3 text-xs font-bold rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                    Batch අංකය
+                  </label>
+                  <input
+                    type="text"
+                    value={restockForm.batchNo}
+                    onChange={(e) => setRestockForm({ ...restockForm, batchNo: e.target.value })}
+                    placeholder={`BATCH-${Date.now().toString().slice(-4)}`}
+                    className="w-full py-2 px-3 text-xs font-bold rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2">
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-500 mb-1">ගැණුම් මිල (Cost):</label>
+                  <input
+                    type="number"
+                    step="any"
+                    value={restockForm.buyingPrice}
+                    onChange={(e) => setRestockForm({ ...restockForm, buyingPrice: e.target.value })}
+                    className="w-full py-1.5 px-2 text-xs font-bold rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-500 mb-1">සිල්ලර මිල (Retail):</label>
+                  <input
+                    type="number"
+                    step="any"
+                    value={restockForm.retailPrice}
+                    onChange={(e) => setRestockForm({ ...restockForm, retailPrice: e.target.value })}
+                    className="w-full py-1.5 px-2 text-xs font-bold rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-500 mb-1">තොග මිල (Wholesale):</label>
+                  <input
+                    type="number"
+                    step="any"
+                    value={restockForm.wholesalePrice}
+                    onChange={(e) => setRestockForm({ ...restockForm, wholesalePrice: e.target.value })}
+                    className="w-full py-1.5 px-2 text-xs font-bold rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                    Rack / Shelf ස්ථානය
+                  </label>
+                  <input
+                    type="text"
+                    value={restockForm.rack}
+                    onChange={(e) => setRestockForm({ ...restockForm, rack: e.target.value })}
+                    placeholder="Rack A1, Shelf 2..."
+                    className="w-full py-1.5 px-2.5 text-xs font-semibold rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                    කල් ඉකුත්වීමේ දිනය (Expiry)
+                  </label>
+                  <input
+                    type="date"
+                    value={restockForm.expiryDate}
+                    onChange={(e) => setRestockForm({ ...restockForm, expiryDate: e.target.value })}
+                    className="w-full py-1.5 px-2.5 text-xs font-semibold rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                  />
+                </div>
+              </div>
+
+              <div className="pt-2 flex justify-end gap-2 border-t border-slate-200 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setShowQuickRestockModal(false)}
+                  className="px-3 py-1.5 text-xs font-bold text-slate-600 dark:text-slate-400 hover:bg-slate-100 rounded-lg"
+                >
+                  අවලංගුයි
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-1.5 text-xs font-bold bg-rose-600 text-white rounded-lg hover:bg-rose-700 shadow-sm"
+                >
+                  තොග යාවත්කාලීන කරන්න (Update Stock)
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ================= MODAL: 📷 MOBILE BARCODE SCANNER ================= */}
+      {showBarcodeScanner && (
+        <BarcodeScannerModal
+          onClose={() => setShowBarcodeScanner(false)}
+          onScan={(code) => {
+            const found = handleBarcodeEntered(code);
+            if (found) {
+              setShowBarcodeScanner(false);
+            } else {
+              setSearchQuery(code);
+              setShowBarcodeScanner(false);
+            }
+          }}
+        />
+      )}
+
+      {/* ================= MODAL: 📦 BATCH SELECTION TABLE ================= */}
+      {batchModalLineId && (
+        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl max-w-xl w-full border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden">
+            <div className="p-4 bg-slate-800 text-white flex items-center justify-between">
+              <h3 className="font-bold text-sm flex items-center gap-2">
+                <Layers className="w-5 h-5 text-indigo-400" /> සියලුම තොග කාණ්ඩ (Available Batches)
+              </h3>
+              <button onClick={() => setBatchModalLineId(null)} className="text-white/80 hover:text-white">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-4 max-h-96 overflow-y-auto">
+              {(() => {
+                const line = cart.find(ci => ci.lineId === batchModalLineId);
+                if (!line || !line.availableBatches.length) {
+                  return <p className="text-center text-xs text-slate-500 py-4">Batches නොමැත.</p>;
+                }
+
+                return (
+                  <div className="space-y-2">
+                    {line.availableBatches.map(b => (
+                      <div
+                        key={b.batchNo}
+                        onClick={() => {
+                          updateCartLineBatch(line.lineId, b.batchNo);
+                          setBatchModalLineId(null);
+                        }}
+                        className={`p-3 rounded-xl border flex items-center justify-between cursor-pointer transition-all ${
+                          line.selectedBatch === b.batchNo
+                            ? 'border-indigo-600 bg-indigo-50/50 dark:bg-indigo-950/40'
+                            : 'border-slate-200 dark:border-slate-800 hover:border-slate-400'
+                        }`}
+                      >
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs font-bold text-slate-900 dark:text-slate-100">{b.batchNo}</span>
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-semibold">
+                              {b.source}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-slate-500 mt-1 flex gap-3">
+                            <span>තොගය: <strong>{b.qty}</strong></span>
+                            <span>ගැණුම්: Rs. {formatCurrency(b.buyingPrice)}</span>
+                            {b.expiryDate && <span className="text-rose-500">Exp: {b.expiryDate}</span>}
+                          </div>
+                        </div>
+
+                        <div className="text-right">
+                          <div className="text-xs font-black text-indigo-600 dark:text-indigo-400">
+                            Rs. {formatCurrency(getTierPrice(b, line.selectedTier))}
+                          </div>
+                          <button className="mt-1 text-[10px] px-2 py-0.5 bg-indigo-600 text-white font-bold rounded">
+                            තෝරන්න
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                );
+              })()}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ================= MODAL: 🖼️ IMAGE FULL VIEW ================= */}
+      {popupImage && (
+        <div 
+          onClick={() => setPopupImage(null)}
+          className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-4 cursor-pointer"
+        >
+          <div className="relative max-w-lg max-h-[80vh] p-2 bg-white dark:bg-slate-900 rounded-2xl shadow-2xl">
+            <img src={popupImage} alt="Preview" className="max-w-full max-h-[75vh] object-contain rounded-xl" />
+            <button 
+              onClick={() => setPopupImage(null)}
+              className="absolute top-4 right-4 p-1.5 bg-slate-950/70 text-white rounded-full hover:bg-slate-950"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* ================= MODAL: 🖨️ LAST INVOICE SUCCESS & PRINT RECEIPT ================= */}
+      {lastInvoice && (
+        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl max-w-md w-full border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden">
+            <div className="p-4 bg-emerald-600 text-white flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <CheckCircle className="w-5 h-5" />
+                <h3 className="font-bold text-sm">බිල්පත සාර්ථකව නිකුත් විය ({lastInvoice.invoiceNo})</h3>
+              </div>
+              <button onClick={() => setLastInvoice(null)} className="text-white/80 hover:text-white">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-4 space-y-3 text-xs">
+              <div className="text-center py-2 border-b border-slate-200 dark:border-slate-800">
+                <h4 className="font-extrabold text-sm text-slate-800 dark:text-slate-100">WEERAKKODI ENTERPRISES</h4>
+                <p className="text-[10px] text-slate-500">Invoice: {lastInvoice.invoiceNo} | {new Date(lastInvoice.date).toLocaleString()}</p>
+                {lastInvoice.customer && (
+                  <p className="text-[11px] font-bold text-indigo-600 mt-1">Customer: {lastInvoice.customer.name}</p>
+                )}
+              </div>
+
+              <div className="space-y-1 max-h-48 overflow-y-auto">
+                {lastInvoice.items.map((it, i) => (
+                  <div key={i} className="flex justify-between py-1 border-b border-dashed border-slate-200 dark:border-slate-800">
+                    <div>
+                      <span className="font-bold">{it.name}</span>
+                      <div className="text-[10px] text-slate-400">
+                        {it.qty} {it.selectedPackId !== 'BASE_UNIT' ? `[${it.selectedPackName}]` : (it.unit || '')} × Rs. {formatCurrency(it.unitPrice)}
+                      </div>
+                    </div>
+                    <span className="font-bold">Rs. {formatCurrency(it.lineTotal)}</span>
+                  </div>
+                ))}
+              </div>
+
+              <div className="pt-2 space-y-1 font-bold border-t border-slate-200 dark:border-slate-800">
+                <div className="flex justify-between text-slate-500">
+                  <span>Subtotal:</span>
+                  <span>Rs. {formatCurrency(lastInvoice.subTotal)}</span>
+                </div>
+                {lastInvoice.totalDiscount > 0 && (
+                  <div className="flex justify-between text-rose-500">
+                    <span>Discount:</span>
+                    <span>- Rs. {formatCurrency(lastInvoice.totalDiscount)}</span>
+                  </div>
+                )}
+                <div className="flex justify-between text-sm text-slate-900 dark:text-slate-100">
+                  <span>Net Total:</span>
+                  <span className="text-indigo-600">Rs. {formatCurrency(lastInvoice.netTotal)}</span>
+                </div>
+                <div className="flex justify-between text-emerald-600">
+                  <span>Paid ({lastInvoice.paymentMethod}):</span>
+                  <span>Rs. {formatCurrency(lastInvoice.paidAmount)}</span>
+                </div>
+                {lastInvoice.balanceDue > 0 && (
+                  <div className="flex justify-between text-amber-600">
+                    <span>Balance Due (Credit):</span>
+                    <span>Rs. {formatCurrency(lastInvoice.balanceDue)}</span>
+                  </div>
+                )}
+              </div>
+
+              <div className="pt-3 flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="flex-1 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-bold flex items-center justify-center gap-1.5 shadow"
+                >
+                  <Printer className="w-4 h-4" /> බිල්පත Print කරන්න
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLastInvoice(null)}
+                  className="px-4 py-2 bg-slate-200 dark:bg-slate-800 text-slate-800 dark:text-slate-200 rounded-lg font-bold"
+                >
+                  වසන්න
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+    </div>
+  );
+}
+
+// ================= COMPONENT: 📷 MOBILE PHONE BARCODE SCANNER MODAL =================
+function BarcodeScannerModal({ onClose, onScan }) {
+  const [scannerError, setScannerError] = useState(null);
+  const [manualCode, setManualCode] = useState('');
+  const videoRef = useRef(null);
+  const streamRef = useRef(null);
+  const fileInputRef = useRef(null);
+
+  useEffect(() => {
+    let active = true;
+
+    async function startCamera() {
       try {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          throw new Error('Camera access not supported on this browser.');
+        }
+
         const stream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            facingMode: { ideal: facingMode },
-            width: { ideal: 1280 },
-            height: { ideal: 720 }
-          },
+          video: { facingMode: { ideal: 'environment' } },
           audio: false
         });
 
-        if (!alive) {
-          stream.getTracks().forEach((tr) => tr.stop());
+        if (!active) {
+          stream.getTracks().forEach(t => t.stop());
           return;
         }
 
         streamRef.current = stream;
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
-          await videoRef.current.play().catch(() => {});
+          videoRef.current.setAttribute('playsinline', 'true');
+          videoRef.current.play();
         }
-        setIsScanning(true);
 
-        // Engine 1: Native BarcodeDetector
+        // Native BarcodeDetector API Check
         if ('BarcodeDetector' in window) {
-          setStatusMsg('🟢 Barcode එක කොටුව තුළට යොමු කරන්න...');
-          const detector = new window.BarcodeDetector({
-            formats: ['ean_13', 'ean_8', 'code_128', 'code_39', 'code_93', 'upc_a', 'upc_e', 'qr_code', 'itf', 'codabar']
+          const barcodeDetector = new window.BarcodeDetector({
+            formats: ['qr_code', 'ean_13', 'ean_8', 'code_128', 'code_39', 'upc_a', 'upc_e']
           });
 
-          detectTimer = setInterval(async () => {
-            if (!alive || !videoRef.current || videoRef.current.readyState < 2) return;
+          const detectInterval = setInterval(async () => {
+            if (!active || !videoRef.current) {
+              clearInterval(detectInterval);
+              return;
+            }
             try {
-              const results = await detector.detect(videoRef.current);
-              if (results && results.length > 0 && results[0].rawValue) {
-                const code = results[0].rawValue;
-                alive = false;
-                clearInterval(detectTimer);
-                playScanBeep();
-                stopAll();
-                onScan(code);
-                onClose();
+              if (videoRef.current.readyState === videoRef.current.HAVE_ENOUGH_DATA) {
+                const barcodes = await barcodeDetector.detect(videoRef.current);
+                if (barcodes.length > 0 && barcodes[0].rawValue) {
+                  clearInterval(detectInterval);
+                  onScan(barcodes[0].rawValue);
+                }
               }
             } catch (_) {}
-          }, 220);
+          }, 400);
         } else {
-          // Engine 2: ZXing Multi-Format Reader Fallback (for iOS / Firefox / WebView)
-          setStatusMsg('⏳ Barcode Engine සූදානම් කරමින්...');
-          const ZXing = await ensureZXingLoaded();
-          if (!alive) return;
-
-          if (ZXing && ZXing.BrowserMultiFormatReader && videoRef.current) {
-            setStatusMsg('🟢 Barcode එක කැමරාවට යොමු කරන්න...');
-            const codeReader = new ZXing.BrowserMultiFormatReader();
-            zxingReaderRef.current = codeReader;
-            codeReader.decodeFromVideoElement(videoRef.current, (result) => {
-              if (result && alive) {
-                alive = false;
-                playScanBeep();
-                stopAll();
-                onScan(result.getText());
-                onClose();
+          // Fallback: Dynamically load ZXing if BarcodeDetector is not native
+          if (!window.ZXing) {
+            const script = document.createElement('script');
+            script.src = 'https://unpkg.com/@zxing/library@0.20.0/umd/index.min.js';
+            script.onload = () => {
+              if (active && window.ZXing) {
+                const codeReader = new window.ZXing.BrowserMultiFormatReader();
+                codeReader.decodeFromVideoDevice(null, videoRef.current, (result, err) => {
+                  if (result && active) {
+                    codeReader.reset();
+                    onScan(result.getText());
+                  }
+                });
               }
-            });
-          } else {
-            setStatusMsg('ℹ️ පහත "📸 ඡායාරූපයකින් Scan" හෝ Barcode අංකය ඇතුළත් කරන්න.');
+            };
+            document.body.appendChild(script);
           }
         }
       } catch (err) {
-        setStatusMsg('⚠️ කැමරාව විවෘත කළ නොහැක: පහත "📸 ඡායාරූපයකින් Scan කරන්න" බොත්තම ඔබන්න.');
+        console.warn('Live camera stream error:', err);
+        setScannerError('කැමරාවට ඍජුවම සම්බන්ධ විය නොහැක. පහතින් ඡායාරූපයක් ගන්න හෝ Barcode අංකය ඇතුළත් කරන්න.');
       }
-    };
+    }
 
-    startScanner();
+    startCamera();
 
     return () => {
-      alive = false;
-      if (detectTimer) clearInterval(detectTimer);
-      stopAll();
+      active = false;
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach(t => t.stop());
+      }
     };
-  }, [isOpen, facingMode, onClose, onScan, stopAll]);
+  }, [onScan]);
 
-  const toggleTorch = async () => {
-    try {
-      const track = streamRef.current?.getVideoTracks()?.[0];
-      if (!track) return;
-      const next = !torchOn;
-      await track.applyConstraints({ advanced: [{ torch: next }] });
-      setTorchOn(next);
-    } catch (_) {
-      alert('මෙම දුරකථනයේ Flash/Torch පහසුකම Browser මගින් සහය නොදක්වයි.');
-    }
-  };
-
-  // Engine 3: Decode from Captured Mobile Photo (Works 100% even on HTTP local IP!)
-  const handlePhotoScan = async (e) => {
+  // Decode from file/photo capture fallback
+  const handlePhotoCaptured = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    setStatusMsg('⏳ ඡායාරූපයෙන් Barcode කියවමින්...');
 
     try {
-      const bitmap = await createImageBitmap(file);
       if ('BarcodeDetector' in window) {
-        const detector = new window.BarcodeDetector();
-        const codes = await detector.detect(bitmap);
-        if (codes && codes.length > 0 && codes[0].rawValue) {
-          playScanBeep();
-          stopAll();
-          onScan(codes[0].rawValue);
-          onClose();
+        const barcodeDetector = new window.BarcodeDetector({
+          formats: ['qr_code', 'ean_13', 'ean_8', 'code_128', 'code_39', 'upc_a', 'upc_e']
+        });
+        const img = await createImageBitmap(file);
+        const barcodes = await barcodeDetector.detect(img);
+        if (barcodes.length > 0 && barcodes[0].rawValue) {
+          onScan(barcodes[0].rawValue);
           return;
         }
       }
 
-      const ZXing = await ensureZXingLoaded();
-      if (ZXing && ZXing.BrowserMultiFormatReader) {
-        const reader = new ZXing.BrowserMultiFormatReader();
-        const imgUrl = URL.createObjectURL(file);
-        try {
-          const result = await reader.decodeFromImageUrl(imgUrl);
-          URL.revokeObjectURL(imgUrl);
-          if (result && result.getText()) {
-            playScanBeep();
-            stopAll();
-            onScan(result.getText());
-            onClose();
-            return;
-          }
-        } catch (_) {
-          URL.revokeObjectURL(imgUrl);
+      // If ZXing is loaded
+      if (window.ZXing) {
+        const codeReader = new window.ZXing.BrowserMultiFormatReader();
+        const url = URL.createObjectURL(file);
+        const result = await codeReader.decodeFromImageUrl(url);
+        if (result) {
+          onScan(result.getText());
+          return;
         }
       }
 
-      setStatusMsg('❌ ඡායාරූපයේ Barcode එක පැහැදිලි නැත. නැවත ලංකර ඡායාරූපයක් ගන්න.');
+      alert('ඡායාරූපයෙන් Barcode එකක් හඳුනා ගැනීමට නොහැකි විය. කරුණාකර අංකය ඇතුළත් කරන්න.');
     } catch (err) {
-      setStatusMsg('⚠️ ඡායාරූපය කියවීමට නොහැකි විය.');
+      alert('Barcode එකක් හඳුනා ගැනීමට නොහැකි විය. කරුණාකර අංකය ඇතුළත් කරන්න.');
     }
   };
 
-  if (!isOpen) return null;
-
-  const submitManual = () => {
-    const code = manualCode.trim();
-    if (!code) return;
-    playScanBeep();
-    stopAll();
-    onScan(code);
-    onClose();
-  };
-
   return (
-    <div className="no-print" style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.85)', zIndex: 10020, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 14 }}>
-      <div style={{ background: 'white', borderRadius: 16, width: '100%', maxWidth: 440, overflow: 'hidden', boxShadow: '0 20px 50px rgba(0,0,0,0.5)' }}>
-        <div style={{ background: '#0f172a', color: 'white', padding: '12px 16px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <b style={{ fontSize: 16 }}>📷 ජංගම දුරකථන Barcode Scanner</b>
-          <button onClick={() => { stopAll(); onClose(); }} style={{ background: '#ef4444', border: 'none', color: 'white', borderRadius: '50%', width: 32, height: 32, cursor: 'pointer', fontWeight: 'bold' }}>✕</button>
+    <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-4">
+      <div className="bg-white dark:bg-slate-900 rounded-2xl max-w-sm w-full border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden flex flex-col">
+        <div className="p-4 bg-indigo-600 text-white flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <Camera className="w-5 h-5" />
+            <h3 className="font-bold text-sm">ජංගම Barcode Scanner</h3>
+          </div>
+          <button onClick={onClose} className="text-white/80 hover:text-white">
+            <X className="w-5 h-5" />
+          </button>
         </div>
 
-        <div style={{ position: 'relative', background: '#000', minHeight: 240, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-          <video ref={videoRef} playsInline muted style={{ width: '100%', maxHeight: 300, objectFit: 'cover', display: 'block' }} />
-          {isScanning && (
-            <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', pointerEvents: 'none' }}>
-              <div style={{ width: '78%', height: 110, border: '3px solid #22c55e', borderRadius: 12, boxShadow: '0 0 0 9999px rgba(0,0,0,0.4)' }} />
-            </div>
+        <div className="p-4 space-y-3 flex flex-col items-center">
+          {/* Live Video Viewport */}
+          <div className="w-full h-56 bg-black rounded-xl overflow-hidden relative flex items-center justify-center">
+            <video ref={videoRef} className="w-full h-full object-cover" />
+            <div className="absolute inset-x-8 inset-y-12 border-2 border-indigo-400 border-dashed rounded-lg pointer-events-none animate-pulse"></div>
+          </div>
+
+          {scannerError && (
+            <p className="text-xs text-rose-500 text-center font-medium">{scannerError}</p>
           )}
-          <div style={{ position: 'absolute', bottom: 10, right: 10, display: 'flex', gap: 8 }}>
-            <button type="button" onClick={() => setFacingMode((p) => (p === 'environment' ? 'user' : 'environment'))} style={{ padding: '6px 12px', borderRadius: 8, border: 'none', background: 'rgba(15,23,42,0.85)', color: 'white', fontSize: 12, fontWeight: 'bold', cursor: 'pointer' }}>
-              🔄 Camera
-            </button>
-            <button type="button" onClick={toggleTorch} style={{ padding: '6px 12px', borderRadius: 8, border: 'none', background: torchOn ? '#eab308' : 'rgba(15,23,42,0.85)', color: torchOn ? '#000' : 'white', fontSize: 12, fontWeight: 'bold', cursor: 'pointer' }}>
-              🔦 Flash
-            </button>
-          </div>
-        </div>
 
-        <div style={{ padding: 16 }}>
-          <div style={{ fontSize: 12, fontWeight: 700, color: '#1e40af', background: '#eff6ff', padding: '8px 10px', borderRadius: 8, marginBottom: 12, textAlign: 'center' }}>
-            {statusMsg}
-          </div>
-
-          {/* Native Mobile Camera Capture Fallback */}
-          <input ref={photoInputRef} type="file" accept="image/*" capture="environment" onChange={handlePhotoScan} style={{ display: 'none' }} />
+          {/* Photo Capture Fallback Button */}
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/*"
+            capture="environment"
+            onChange={handlePhotoCaptured}
+            className="hidden"
+          />
+          
           <button
             type="button"
-            onClick={() => photoInputRef.current?.click()}
-            style={{ width: '100%', padding: 12, marginBottom: 12, borderRadius: 10, border: '2px solid #f59e0b', background: '#fffbeb', color: '#b45309', fontWeight: 800, fontSize: 14, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8 }}
+            onClick={() => fileInputRef.current?.click()}
+            className="w-full py-2 px-3 bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 font-bold text-xs rounded-xl border border-indigo-200 dark:border-indigo-800 flex items-center justify-center gap-2 shadow-sm"
           >
-            📸 කැමරා ඡායාරූපයකින් Scan කරන්න (Mobile Capture)
+            <Camera className="w-4 h-4" /> ඡායාරූපයක් ගෙන ස්කෑන් කරන්න (Photo Scan)
           </button>
 
-          <div style={{ display: 'flex', gap: 8 }}>
-            <input
-              value={manualCode}
-              onChange={(e) => setManualCode(e.target.value)}
-              onKeyDown={(e) => { if (e.key === 'Enter') submitManual(); }}
-              placeholder="Barcode අංකය Type කරන්න හෝ Scan කරන්න..."
-              style={{ flex: 1, padding: 12, borderRadius: 8, border: '2px solid #3b82f6', fontSize: 15, outline: 'none' }}
-            />
-            <button type="button" onClick={submitManual} style={{ padding: '12px 18px', background: '#2563eb', color: 'white', border: 'none', borderRadius: 8, fontWeight: 'bold', cursor: 'pointer' }}>
-              එක් කරන්න
-            </button>
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-};
-
-// ════════════════════════════════════════════════════════════════════════
-// ─── MAIN COMPONENT: POSInvoice ───
-// ════════════════════════════════════════════════════════════════════════
-export default function POSInvoice() {
-  const router = useRouter();
-  const authCtx = useUserAuth();
-  const user = authCtx?.user || null;
-
-  // ─── CORE DATA STATES ───
-  const [allItems, setAllItems] = useState([]);
-  const [allPurchases, setAllPurchases] = useState([]);
-  const [allCustomers, setAllCustomers] = useState([]);
-  const [suppliers, setSuppliers] = useState([]);
-  const [bankAccounts, setBankAccounts] = useState([]);
-  const [safeInvoiceItems, setSafeInvoiceItems] = useState([]);
-
-  // Customer States
-  const [selectedCustomer, setSelectedCustomer] = useState(null);
-  const [customerSearch, setCustomerSearch] = useState('');
-  const [showCustomerDropdown, setShowCustomerDropdown] = useState(false);
-  const [activeCustIdx, setActiveCustIdx] = useState(0);
-
-  // Item Search & Global Tier
-  const [itemSearch, setItemSearch] = useState('');
-  const [showItemDropdown, setShowItemDropdown] = useState(false);
-  const [activeItemIdx, setActiveItemIdx] = useState(0);
-  const [defaultPriceType, setDefaultPriceType] = useState('retail'); // 'retail' | 'loose' | 'wholesale'
-
-  // Billing & Payment States
-  const [paymentMethod, setPaymentMethod] = useState('cash');
-  const [selectedBankAccountId, setSelectedBankAccountId] = useState('');
-  const [payAmount, setPayAmount] = useState(0);
-  const [billDiscountPercent, setBillDiscountPercent] = useState(0);
-  const [exchangeAmount, setExchangeAmount] = useState(0);
-  const [invoiceRemark, setInvoiceRemark] = useState('');
-  const [showRemarkInput, setShowRemarkInput] = useState(false);
-  const [showProfit, setShowProfit] = useState(true);
-  const [stockManagement, setStockManagement] = useState(true);
-  const [saving, setSaving] = useState(false);
-  const [toastMsg, setToastMsg] = useState('');
-
-  // Modals
-  const [showScanner, setShowScanner] = useState(false);
-  const [showNewCustomerModal, setShowNewCustomerModal] = useState(false);
-  const [contactPickerAvailable, setContactPickerAvailable] = useState(false);
-  const [popupImage, setPopupImage] = useState(null);
-  const [newCustomer, setNewCustomer] = useState({ name: '', phone: '+94', address: '', creditLimit: 0, profilePicture: '' });
-
-  // Batch Picker Modal State (for selecting specific batch)
-  const [batchModalLineId, setBatchModalLineId] = useState(null);
-
-  // Quick Restock (Purchase) Modal States
-  const [showQuickRestockModal, setShowQuickRestockModal] = useState(false);
-  const [restockItem, setRestockItem] = useState(null);
-  const [restockQty, setRestockQty] = useState(10);
-  const [restockBuyingPrice, setRestockBuyingPrice] = useState(0);
-  const [restockSellingPrice, setRestockSellingPrice] = useState(0);
-  const [restockWholesalePrice, setRestockWholesalePrice] = useState(0);
-  const [restockLoosePrice, setRestockLoosePrice] = useState(0);
-  const [restockBatchNo, setRestockBatchNo] = useState('');
-  const [restockExpiryDate, setRestockExpiryDate] = useState('');
-  const [restockRack, setRestockRack] = useState('');
-  const [restockSupplierId, setRestockSupplierId] = useState('');
-  const [restockPaymentMethod, setRestockPaymentMethod] = useState('cash');
-  const [isRestocking, setIsRestocking] = useState(false);
-
-  // Refs
-  const customerSearchInputRef = useRef(null);
-  const customerSearchContainerRef = useRef(null);
-  const itemSearchInputRef = useRef(null);
-  const payAmountInputRef = useRef(null);
-  const saveBtnRef = useRef(null);
-  const printBtnRef = useRef(null);
-  const photoInputRef = useRef(null);
-
-  const showToast = (msg) => {
-    setToastMsg(msg);
-    setTimeout(() => setToastMsg(''), 3500);
-  };
-  const onFocusSel = (e) => e.target.select();
-
-  // ─── LOAD ALL DATA (Items + Purchases for Batches + Customers + Suppliers) ───
-  const loadInitialData = useCallback(async () => {
-    try {
-      await ensureDbOpen();
-      const currentUid = user?.uid || 'offline_user';
-
-      if (localDb.items) {
-        const diskItems = await localDb.items.toArray();
-        setAllItems(diskItems || []);
-      }
-
-      // Load Purchases & PurchaseInvoices to build accurate Batches
-      const combinedPurchases = [];
-      if (localDb.purchases) {
-        const p1 = await localDb.purchases.toArray();
-        combinedPurchases.push(...p1);
-      }
-      if (localDb.purchaseInvoices) {
-        const p2 = await localDb.purchaseInvoices.toArray();
-        combinedPurchases.push(...p2);
-      }
-      setAllPurchases(combinedPurchases);
-
-      if (localDb.customers) {
-        const dc = await localDb.customers.toArray();
-        setAllCustomers(dc.filter((c) => !c.uid || c.uid === currentUid || c.uid === 'offline_user'));
-      }
-      if (localDb.suppliers) setSuppliers((await localDb.suppliers.toArray()) || []);
-      if (localDb.bankAccounts) setBankAccounts((await localDb.bankAccounts.toArray()) || []);
-
-      // Background Cloud Sync if Online
-      if (typeof window !== 'undefined' && navigator.onLine && user?.uid) {
-        getDocs(query(collection(db, 'items'), where('uid', '==', user.uid)))
-          .then((snap) => {
-            if (!snap.empty) {
-              const remote = snap.docs.map((d) => ({ ...d.data(), id: d.id, docId: d.id, synced: true }));
-              localDb.items.bulkPut(remote);
-              setAllItems(remote);
-            }
-          })
-          .catch(() => {});
-
-        getDocs(query(collection(db, 'purchases'), where('uid', '==', user.uid)))
-          .then((snap) => {
-            if (!snap.empty && localDb.purchases) {
-              const remoteP = snap.docs.map((d) => ({ ...d.data(), id: d.id, docId: d.id, synced: true }));
-              localDb.purchases.bulkPut(remoteP);
-              setAllPurchases((prev) => {
-                const map = new Map();
-                [...prev, ...remoteP].forEach((x) => map.set(x.id, x));
-                return Array.from(map.values());
-              });
-            }
-          })
-          .catch(() => {});
-
-        getDocs(query(collection(db, 'customers'), where('uid', '==', user.uid)))
-          .then((snap) => {
-            if (!snap.empty) {
-              const remoteC = snap.docs.map((d) => ({ ...d.data(), id: d.id, customerId: d.id, synced: 1 }));
-              localDb.customers.bulkPut(remoteC);
-              setAllCustomers((prev) => {
-                const map = new Map();
-                prev.forEach((c) => map.set(c.id, c));
-                remoteC.forEach((c) => map.set(c.id, { ...c, ...map.get(c.id) }));
-                return Array.from(map.values());
-              });
-            }
-          })
-          .catch(() => {});
-      }
-    } catch (err) {
-      console.warn('Initial data load warning:', err);
-    }
-  }, [user]);
-
-  useEffect(() => {
-    loadInitialData();
-    if (typeof window !== 'undefined' && 'contacts' in navigator) {
-      setContactPickerAvailable(true);
-    }
-  }, [loadInitialData]);
-
-  // ─── KEYBOARD SHORTCUTS ───
-  useEffect(() => {
-    const handleKeyDown = (e) => {
-      if (showNewCustomerModal || showQuickRestockModal || showScanner || batchModalLineId) {
-        if (e.key === 'Escape') {
-          setShowNewCustomerModal(false);
-          setShowQuickRestockModal(false);
-          setShowScanner(false);
-          setBatchModalLineId(null);
-        }
-        return;
-      }
-      if (e.key === 'F1') { e.preventDefault(); itemSearchInputRef.current?.focus(); }
-      else if (e.key === 'F2') {
-        e.preventDefault();
-        if (selectedCustomer) {
-          setSelectedCustomer(null);
-          setTimeout(() => customerSearchInputRef.current?.focus(), 50);
-        } else {
-          customerSearchInputRef.current?.focus();
-        }
-      }
-      else if (e.key === 'F3') { e.preventDefault(); setPaymentMethod('cash'); }
-      else if (e.key === 'F4') { e.preventDefault(); payAmountInputRef.current?.focus(); }
-      else if (e.key === 'F5') { e.preventDefault(); setPayAmount(finalNetAmount); showToast(`💵 සම්පූර්ණ ගෙවීම: Rs.${fmt(finalNetAmount)}`); }
-      else if (e.key === 'F6') { e.preventDefault(); setShowScanner(true); }
-      else if (e.key === 'F7') { e.preventDefault(); handleSaveInvoice('draft'); }
-      else if (e.key === 'F8') { e.preventDefault(); handleSaveInvoice('save'); }
-      else if (e.key === 'F9') { e.preventDefault(); handleSaveInvoice('link'); }
-      else if (e.key === 'F10') { e.preventDefault(); handleSaveInvoice('print'); }
-      else if (e.key === 'Escape') {
-        setShowCustomerDropdown(false);
-        setShowItemDropdown(false);
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  });
-
-  // ─── SEARCH FILTERS ───
-  const filteredCustomers = useMemo(() => {
-    const s = customerSearch.trim().toLowerCase();
-    if (!s) return allCustomers.slice(0, 30);
-    return allCustomers
-      .filter((c) => (c.name || '').toLowerCase().includes(s) || (c.phone || '').includes(s))
-      .slice(0, 40);
-  }, [allCustomers, customerSearch]);
-
-  const filteredItems = useMemo(() => {
-    const s = itemSearch.trim().toLowerCase();
-    if (!s) return allItems.slice(0, 25);
-    return allItems
-      .filter(
-        (i) =>
-          (i.name || i.itemName || '').toLowerCase().includes(s) ||
-          (i.barcode || '').toLowerCase().includes(s) ||
-          (i.itemCode || '').toLowerCase().includes(s) ||
-          getItemLocation(i).toLowerCase().includes(s)
-      )
-      .slice(0, 35);
-  }, [allItems, itemSearch]);
-
-  // ─── TOTALS & PROFIT CALCULATIONS ───
-  const subTotal = useMemo(
-    () => safeInvoiceItems.reduce((acc, it) => acc + R2(it.price) * R2(it.qty), 0),
-    [safeInvoiceItems]
-  );
-
-  const totalDiscount = useMemo(() => {
-    const itemDisc = safeInvoiceItems.reduce((acc, it) => acc + R2(it.discountAmount || 0) * R2(it.qty), 0);
-    return itemDisc + (subTotal * R2(billDiscountPercent)) / 100;
-  }, [safeInvoiceItems, subTotal, billDiscountPercent]);
-
-  const finalNetAmount = useMemo(
-    () => Math.max(0, subTotal - totalDiscount - R2(exchangeAmount)),
-    [subTotal, totalDiscount, exchangeAmount]
-  );
-
-  const balance = useMemo(() => R2(payAmount) - finalNetAmount, [payAmount, finalNetAmount]);
-
-  const invoiceProfitVal = useMemo(() => {
-    const totalCost = safeInvoiceItems.reduce(
-      (acc, it) => acc + R2(it.cost) * R2(it.qty) * R2(it.packQty || 1),
-      0
-    );
-    return finalNetAmount - totalCost;
-  }, [safeInvoiceItems, finalNetAmount]);
-
-  // ─── ADD ITEM TO CART (With Full Batches, Packs, Location, Warranty, R/L/W Prices) ───
-  const handleAddItemToCart = (item, chosenTier = defaultPriceType, chosenBatch = null) => {
-    const currentStock = getItemStock(item);
-    if (stockManagement && currentStock <= 0) {
-      openQuickRestockModal(item);
-      return;
-    }
-
-    const itemBatches = buildItemBatches(item, allPurchases);
-    const activeBatch =
-      chosenBatch ||
-      itemBatches.find((b) => b.source === 'purchase' && b.stock > 0) ||
-      itemBatches[0];
-
-    const packOptions = getItemPacks(item);
-    const tierPrice =
-      chosenTier === 'wholesale'
-        ? activeBatch?.wholesalePrice || getTierPrice(item, 'wholesale')
-        : chosenTier === 'loose'
-        ? activeBatch?.loosePrice || getTierPrice(item, 'loose')
-        : activeBatch?.retailPrice || getTierPrice(item, 'retail');
-
-    const unitCost = activeBatch?.buyingPrice || getItemCost(item);
-
-    setSafeInvoiceItems((prev) => {
-      const existIdx = prev.findIndex(
-        (x) =>
-          x.itemId === item.id &&
-          x.priceType === chosenTier &&
-          x.packQty === 1 &&
-          x.batchId === activeBatch?.batchId
-      );
-      if (existIdx >= 0) {
-        const updated = [...prev];
-        const newQty = R2(updated[existIdx].qty + 1);
-        if (stockManagement && newQty * (updated[existIdx].packQty || 1) > currentStock) {
-          showToast(`⚠️ තොග සීමාව ඉක්මවා ඇත! ඉතිරි: ${currentStock}`);
-        }
-        updated[existIdx] = { ...updated[existIdx], qty: newQty };
-        return updated;
-      }
-
-      return [
-        ...prev,
-        {
-          lineId: `ln_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-          itemId: item.id,
-          name: item.name || item.itemName || 'Item',
-          barcode: item.barcode || item.itemCode || '',
-          image: getItemImg(item),
-          location: getItemLocation(item),
-          priceType: chosenTier,
-          baseRetailPrice: activeBatch?.retailPrice || getTierPrice(item, 'retail'),
-          baseLoosePrice: activeBatch?.loosePrice || getTierPrice(item, 'loose'),
-          baseWholesalePrice: activeBatch?.wholesalePrice || getTierPrice(item, 'wholesale'),
-          price: tierPrice,
-          cost: unitCost,
-          qty: 1,
-          packId: packOptions[0]?.id || 'unit_1',
-          unitName: packOptions[0]?.name || 'Unit (×1)',
-          packQty: 1,
-          packs: packOptions,
-          batches: itemBatches,
-          batchId: activeBatch?.batchId || 'MASTER',
-          batchNo: activeBatch?.batchNo || 'ප්‍රධාන තොගය',
-          expiryDate: activeBatch?.expiryDate || item.expiryDate || '',
-          warranty: activeBatch?.warranty || item.warranty || item.warrantyPeriod || '',
-          discountAmount: 0,
-          maxStock: currentStock,
-        },
-      ];
-    });
-
-    setItemSearch('');
-    setShowItemDropdown(false);
-  };
-
-  // Update Rack / Location inline & persist to Hard Disk + Cloud
-  const handleQuickSetRack = async (itemId, currentLoc) => {
-    const newLoc = prompt('📍 භාණ්ඩය තිබෙන ස්ථානය / රාක්ක අංකය ඇතුළත් කරන්න (උදා: Rack A-02):', currentLoc || '');
-    if (newLoc === null) return;
-    const trimmed = newLoc.trim();
-    try {
-      await ensureDbOpen();
-      await localDb.items.update(itemId, { location: trimmed, rack: trimmed, synced: false });
-      setAllItems((prev) => prev.map((it) => (it.id === itemId ? { ...it, location: trimmed, rack: trimmed } : it)));
-      setSafeInvoiceItems((prev) => prev.map((l) => (l.itemId === itemId ? { ...l, location: trimmed } : l)));
-      if (navigator.onLine && user?.uid) {
-        setDoc(doc(db, 'items', String(itemId)), { location: trimmed, rack: trimmed, syncedAt: serverTimestamp() }, { merge: true }).catch(() => {});
-      }
-      showToast(`📍 රාක්කය "${trimmed}" ලෙස සුරැකිණි!`);
-    } catch (e) {
-      alert('රාක්කය සුරැකීමේ දෝෂයක්: ' + e.message);
-    }
-  };
-
-  // Cart Line Updaters
-  const updateLine = (lineId, patch) => {
-    setSafeInvoiceItems((prev) => prev.map((l) => (l.lineId === lineId ? { ...l, ...patch } : l)));
-  };
-
-  const changeLineQty = (lineId, qty) => {
-    const q = Math.max(0.01, R2(qty));
-    setSafeInvoiceItems((prev) =>
-      prev.map((l) => {
-        if (l.lineId !== lineId) return l;
-        if (stockManagement && l.maxStock != null && q * (l.packQty || 1) > l.maxStock) {
-          showToast(`⚠️ තොග සීමාව ඉක්මවා ඇත! ඉතිරි: ${l.maxStock}`);
-        }
-        return { ...l, qty: q };
-      })
-    );
-  };
-
-  const changeLinePriceType = (lineId, tier) => {
-    setSafeInvoiceItems((prev) =>
-      prev.map((l) => {
-        if (l.lineId !== lineId) return l;
-        const unitBase =
-          tier === 'wholesale'
-            ? l.baseWholesalePrice
-            : tier === 'loose'
-            ? l.baseLoosePrice
-            : l.baseRetailPrice;
-        return {
-          ...l,
-          priceType: tier,
-          price: R2(unitBase * (l.packQty || 1))
-        };
-      })
-    );
-  };
-
-  const changeLinePack = (lineId, packId) => {
-    setSafeInvoiceItems((prev) =>
-      prev.map((l) => {
-        if (l.lineId !== lineId) return l;
-        if (packId === 'CUSTOM_PACK') {
-          const customQ = parseFloat(prompt('📦 පැකට්ටුවක ඇති ඒකක ගණන (Units per Pack) ඇතුළත් කරන්න:', String(l.packQty || 1)));
-          if (!customQ || customQ <= 0) return l;
-          const unitBase =
-            l.priceType === 'wholesale'
-              ? l.baseWholesalePrice
-              : l.priceType === 'loose'
-              ? l.baseLoosePrice
-              : l.baseRetailPrice;
-          return {
-            ...l,
-            packId: `custom_${customQ}`,
-            unitName: `Custom Pack (×${customQ})`,
-            packQty: R2(customQ),
-            price: R2(unitBase * customQ)
-          };
-        }
-
-        const foundPack = (l.packs || []).find((p) => p.id === packId);
-        if (!foundPack) return l;
-        const unitBase =
-          l.priceType === 'wholesale'
-            ? l.baseWholesalePrice
-            : l.priceType === 'loose'
-            ? l.baseLoosePrice
-            : l.baseRetailPrice;
-        const nextPrice = foundPack.customPrice > 0 ? foundPack.customPrice : R2(unitBase * foundPack.qty);
-        return {
-          ...l,
-          packId: foundPack.id,
-          unitName: foundPack.name,
-          packQty: foundPack.qty,
-          price: nextPrice
-        };
-      })
-    );
-  };
-
-  const changeLineBatch = (lineId, batchId) => {
-    setSafeInvoiceItems((prev) =>
-      prev.map((l) => {
-        if (l.lineId !== lineId) return l;
-        const b = (l.batches || []).find((x) => x.batchId === batchId);
-        if (!b) return l;
-        const unitBase =
-          l.priceType === 'wholesale'
-            ? b.wholesalePrice
-            : l.priceType === 'loose'
-            ? b.loosePrice
-            : b.retailPrice;
-        return {
-          ...l,
-          batchId: b.batchId,
-          batchNo: b.batchNo,
-          expiryDate: b.expiryDate || '',
-          baseRetailPrice: b.retailPrice,
-          baseLoosePrice: b.loosePrice,
-          baseWholesalePrice: b.wholesalePrice,
-          cost: b.buyingPrice,
-          price: R2(unitBase * (l.packQty || 1)),
-          warranty: b.warranty || l.warranty
-        };
-      })
-    );
-  };
-
-  const removeCartItem = (lineId) => setSafeInvoiceItems((prev) => prev.filter((l) => l.lineId !== lineId));
-
-  // Barcode scan handler
-  const handleScanResult = (code) => {
-    const s = String(code).trim().toLowerCase();
-    const found = allItems.find(
-      (i) => (i.barcode || '').toLowerCase() === s || (i.itemCode || '').toLowerCase() === s
-    );
-    if (found) {
-      handleAddItemToCart(found);
-      showToast(`✅ ${found.name || found.itemName} බිල්පතට එක් විය!`);
-    } else {
-      setItemSearch(code);
-      setShowItemDropdown(true);
-      showToast(`⚠️ Barcode "${code}" හමු නොවීය`);
-    }
-  };
-
-  const handleItemSearchKeyDown = (e) => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      const s = itemSearch.trim().toLowerCase();
-      if (!s) return;
-      const exact = allItems.find(
-        (i) => (i.barcode || '').toLowerCase() === s || (i.itemCode || '').toLowerCase() === s
-      );
-      if (exact) handleAddItemToCart(exact);
-      else if (filteredItems.length === 1) handleAddItemToCart(filteredItems[0]);
-    } else if (e.key === 'ArrowDown' && showItemDropdown) {
-      e.preventDefault();
-      setActiveItemIdx((p) => (p + 1) % Math.max(1, filteredItems.length));
-    } else if (e.key === 'ArrowUp' && showItemDropdown) {
-      e.preventDefault();
-      setActiveItemIdx((p) => (p - 1 + filteredItems.length) % Math.max(1, filteredItems.length));
-    }
-  };
-
-  // ─── QUICK RESTOCK (PURCHASE) ENGINE ───
-  const openQuickRestockModal = (item) => {
-    setRestockItem(item);
-    setRestockQty(10);
-    setRestockBuyingPrice(getItemCost(item));
-    setRestockSellingPrice(getTierPrice(item, 'retail'));
-    setRestockWholesalePrice(getTierPrice(item, 'wholesale'));
-    setRestockLoosePrice(getTierPrice(item, 'loose'));
-    setRestockBatchNo(`BATCH-${localISODate().replace(/-/g, '')}`);
-    setRestockExpiryDate(item.expiryDate || '');
-    setRestockRack(getItemLocation(item));
-    setRestockSupplierId('');
-    setRestockPaymentMethod('cash');
-    setShowQuickRestockModal(true);
-    setShowItemDropdown(false);
-  };
-
-  const handleSaveQuickRestock = async (andAddToCart = true) => {
-    if (!restockItem) return;
-    const addQty = R2(restockQty);
-    if (addQty <= 0) {
-      alert('කරුණාකර මිලදී ගන්නා ප්‍රමාණය ඇතුළත් කරන්න!');
-      return;
-    }
-
-    setIsRestocking(true);
-    try {
-      await ensureDbOpen();
-      const currentUid = user?.uid || 'offline_user';
-      const currentUserEmail = user?.email || 'admin@pos.local';
-      const nowIso = new Date().toISOString();
-      const purId = `purchase_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
-      const newStock = getItemStock(restockItem) + addQty;
-      const totalCost = addQty * R2(restockBuyingPrice);
-
-      const newBatchEntry = {
-        id: purId,
-        batchNo: restockBatchNo || `B-${Date.now().toString().slice(-4)}`,
-        date: localISODate(),
-        expiryDate: restockExpiryDate || '',
-        stock: addQty,
-        qty: addQty,
-        remainingQty: addQty,
-        buyingPrice: R2(restockBuyingPrice),
-        buyingNetPrice: R2(restockBuyingPrice),
-        retailPrice: R2(restockSellingPrice),
-        retailYourPrice: R2(restockSellingPrice),
-        wholesalePrice: R2(restockWholesalePrice || restockSellingPrice),
-        wholesaleYourPrice: R2(restockWholesalePrice || restockSellingPrice),
-        loosePrice: R2(restockLoosePrice || restockSellingPrice),
-        looseYourPrice: R2(restockLoosePrice || restockSellingPrice),
-      };
-
-      const existingBatches = Array.isArray(restockItem.batches) ? restockItem.batches : [];
-      const updatedItemFields = {
-        stock: newStock,
-        currentStock: newStock,
-        buyingPrice: R2(restockBuyingPrice),
-        buyingNetPrice: R2(restockBuyingPrice),
-        sellingPriceRetail: R2(restockSellingPrice),
-        retailPrice: R2(restockSellingPrice),
-        retailYourPrice: R2(restockSellingPrice),
-        wholesalePrice: R2(restockWholesalePrice || restockSellingPrice),
-        wholesaleYourPrice: R2(restockWholesalePrice || restockSellingPrice),
-        loosePrice: R2(restockLoosePrice || restockSellingPrice),
-        looseYourPrice: R2(restockLoosePrice || restockSellingPrice),
-        location: restockRack || getItemLocation(restockItem),
-        rack: restockRack || getItemLocation(restockItem),
-        batches: [newBatchEntry, ...existingBatches],
-        synced: false,
-        updatedAt: nowIso
-      };
-
-      await localDb.items.update(restockItem.id, updatedItemFields);
-
-      const purchaseDoc = {
-        id: purId,
-        docId: purId,
-        uid: currentUid,
-        userId: currentUid,
-        type: 'purchase',
-        date: localISODate(),
-        refNo: restockBatchNo || '',
-        supplierId: restockSupplierId || 'cash_supplier',
-        supplierName: suppliers.find((s) => s.id === restockSupplierId)?.name || 'Quick POS Purchase',
-        items: [
-          {
-            id: restockItem.id,
-            itemId: restockItem.id,
-            name: restockItem.name || restockItem.itemName,
-            barcode: restockItem.barcode || '',
-            batchNo: newBatchEntry.batchNo,
-            expiryDate: restockExpiryDate || '',
-            qty: addQty,
-            remainingQty: addQty,
-            buyingPrice: R2(restockBuyingPrice),
-            buyingNetPrice: R2(restockBuyingPrice),
-            retailPrice: R2(restockSellingPrice),
-            retailYourPrice: R2(restockSellingPrice),
-            wholesalePrice: R2(restockWholesalePrice || restockSellingPrice),
-            wholesaleYourPrice: R2(restockWholesalePrice || restockSellingPrice),
-            loosePrice: R2(restockLoosePrice || restockSellingPrice),
-            looseYourPrice: R2(restockLoosePrice || restockSellingPrice),
-            totalCost
-          }
-        ],
-        totalAmount: totalCost,
-        paidAmount: restockPaymentMethod === 'cash' ? totalCost : 0,
-        balanceAmount: restockPaymentMethod === 'cash' ? 0 : totalCost,
-        currentBalance: restockPaymentMethod === 'cash' ? 0 : totalCost,
-        paymentMethod: restockPaymentMethod,
-        notes: 'POS Quick Restock',
-        createdAt: nowIso,
-        updatedAt: nowIso,
-        createdBy: currentUserEmail,
-        synced: false
-      };
-
-      if (localDb.purchases) await localDb.purchases.put(purchaseDoc);
-
-      if (navigator.onLine && currentUid !== 'offline_user') {
-        (async () => {
-          try {
-            const batch = writeBatch(db);
-            batch.set(doc(db, 'items', String(restockItem.id)), {
-              ...updatedItemFields,
-              stock: increment(addQty),
-              currentStock: increment(addQty),
-              syncedAt: serverTimestamp()
-            }, { merge: true });
-            batch.set(doc(db, 'purchases', purId), { ...purchaseDoc, synced: true, serverCreatedAt: serverTimestamp() });
-            await batch.commit();
-            await localDb.items.update(restockItem.id, { synced: true });
-          } catch (_) {}
-        })();
-      }
-
-      const updatedItem = { ...restockItem, ...updatedItemFields };
-      setAllItems((prev) => prev.map((it) => (it.id === restockItem.id ? updatedItem : it)));
-      setAllPurchases((prev) => [purchaseDoc, ...prev]);
-      setShowQuickRestockModal(false);
-      showToast(`📦 තොග එකතු විය! නව තොගය: ${newStock}`);
-
-      if (andAddToCart) {
-        handleAddItemToCart(updatedItem, defaultPriceType);
-      }
-    } catch (err) {
-      alert('තොග මිලදී ගැනීම සුරැකීමේ දෝෂයක්: ' + err.message);
-    } finally {
-      setIsRestocking(false);
-    }
-  };
-
-  // ─── NEW CUSTOMER CREATION (Dual Save: PC Hard Disk + Firestore Cloud) ───
-  const handleShowNewCustomerWithPreFill = (text) => {
-    const isNum = /^[\d+\-\s]+$/.test(text);
-    setNewCustomer({
-      name: isNum ? '' : text,
-      phone: isNum ? text : '+94',
-      address: '',
-      creditLimit: 0,
-      profilePicture: ''
-    });
-    setShowCustomerDropdown(false);
-    setShowNewCustomerModal(true);
-  };
-
-  const handlePickContact = async () => {
-    if (!('contacts' in navigator)) return;
-    try {
-      const contacts = await navigator.contacts.select(['name', 'tel'], { multiple: false });
-      if (contacts?.[0]) {
-        setNewCustomer((p) => ({
-          ...p,
-          name: contacts[0].name?.[0] || p.name,
-          phone: contacts[0].tel?.[0] || p.phone
-        }));
-      }
-    } catch (_) {}
-  };
-
-  const handlePhotoCapture = async (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    try {
-      const b64 = await compressImage(file);
-      setNewCustomer((p) => ({ ...p, profilePicture: b64 }));
-    } catch (_) {}
-  };
-
-  const handleCreateCustomer = async () => {
-    const custName = (newCustomer.name || '').trim();
-    const custPhone = (newCustomer.phone || '').trim();
-    if (!custName || !custPhone || custPhone === '+94') {
-      return alert('කරුණාකර පාරිබෝගිකයාගේ නම සහ දුරකථන අංකය ඇතුළත් කරන්න!');
-    }
-
-    setSaving(true);
-    try {
-      await ensureDbOpen();
-      const currentUid = user?.uid || 'offline_user';
-      const custId = doc(collection(db, 'customers')).id;
-      const nowIso = new Date().toISOString();
-
-      const cd = {
-        id: custId,
-        customerId: custId,
-        uid: currentUid,
-        name: custName,
-        phone: custPhone,
-        address: (newCustomer.address || '').trim(),
-        creditLimit: R2(newCustomer.creditLimit),
-        currentBalance: 0,
-        balance: 0,
-        advanceBalance: 0,
-        excessAmount: 0,
-        profilePicture: newCustomer.profilePicture || '',
-        synced: 0,
-        _synced: false,
-        createdAt: nowIso,
-        updatedAt: nowIso
-      };
-
-      setSelectedCustomer(cd);
-      setAllCustomers((prev) => [cd, ...prev.filter((c) => c.id !== custId)]);
-      setShowNewCustomerModal(false);
-      setNewCustomer({ name: '', phone: '+94', address: '', creditLimit: 0, profilePicture: '' });
-      showToast('✅ පාරිබෝගිකයා PC Hard Disk සහ Cloud හි සුරැකිණි!');
-
-      if (localDb?.customers) await localDb.customers.put(cd);
-
-      (async () => {
-        try {
-          if (user?.uid && navigator.onLine) {
-            await setDoc(
-              doc(db, 'customers', custId),
-              { ...cd, createdAt: serverTimestamp(), updatedAt: serverTimestamp() },
-              { merge: true }
-            );
-            if (localDb?.customers) await localDb.customers.update(custId, { synced: 1, _synced: true });
-          }
-        } catch (e) {
-          console.warn('Cloud customer sync deferred:', e);
-        }
-      })();
-    } catch (err) {
-      alert('පාරිබෝගිකයා සුරැකීමේ දෝෂයක්: ' + err.message);
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const openCustomerDetail = (id, e) => {
-    if (e) e.stopPropagation();
-    router.push(`/customers/view?id=${encodeURIComponent(id)}`);
-  };
-
-  // ─── SAVE INVOICE (Dual Save: Hard Disk + Firestore Cloud) ───
-  const handleSaveInvoice = async (mode = 'save') => {
-    if (!safeInvoiceItems.length) {
-      alert('කරුණාකර බිල්පතට භාණ්ඩයක් ඇතුළත් කරන්න!');
-      return;
-    }
-
-    setSaving(true);
-    try {
-      await ensureDbOpen();
-      const currentUid = user?.uid || 'offline_user';
-      const currentUserEmail = user?.email || 'admin@pos.local';
-      const nowIso = new Date().toISOString();
-      const invId = `inv_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
-      const netPay = R2(payAmount);
-      const isDraft = mode === 'draft';
-
-      const cleanLines = safeInvoiceItems.map((l) => ({
-        itemId: l.itemId,
-        name: l.name,
-        barcode: l.barcode,
-        image: l.image,
-        location: l.location || '',
-        priceType: l.priceType,
-        price: R2(l.price),
-        cost: R2(l.cost),
-        qty: R2(l.qty),
-        unitName: l.unitName,
-        packQty: R2(l.packQty || 1),
-        totalUnitsDeducted: R2(l.qty) * R2(l.packQty || 1),
-        batchId: l.batchId || '',
-        batchNo: l.batchNo || '',
-        expiryDate: l.expiryDate || '',
-        warranty: l.warranty || '',
-        discountAmount: R2(l.discountAmount || 0),
-        total: R2(l.price) * R2(l.qty)
-      }));
-
-      const invoiceData = {
-        id: invId,
-        docId: invId,
-        uid: currentUid,
-        invoiceNumber: `INV-${Date.now().toString().slice(-6)}`,
-        date: localISODate(),
-        time: new Date().toLocaleTimeString(),
-        customerId: selectedCustomer?.id || 'cash_customer',
-        customerName: selectedCustomer?.name || 'Cash Customer',
-        customerPhone: selectedCustomer?.phone || '',
-        items: cleanLines,
-        subTotal,
-        discountTotal: totalDiscount,
-        exchangeAmount: R2(exchangeAmount),
-        netAmount: finalNetAmount,
-        paidAmount: netPay,
-        balance,
-        paymentMethod,
-        bankAccountId: selectedBankAccountId || '',
-        notes: invoiceRemark || '',
-        status: isDraft ? 'draft' : 'completed',
-        profit: invoiceProfitVal,
-        createdAt: nowIso,
-        updatedAt: nowIso,
-        createdBy: currentUserEmail,
-        synced: false
-      };
-
-      if (localDb.invoices) await localDb.invoices.put(invoiceData);
-
-      // Deduct Stock from localDb.items & Purchase Batch
-      if (!isDraft && stockManagement) {
-        for (const line of cleanLines) {
-          const localItem = await localDb.items.get(line.itemId);
-          if (localItem) {
-            const deduct = line.totalUnitsDeducted;
-            const newStock = getItemStock(localItem) - deduct;
-            await localDb.items.update(localItem.id, {
-              stock: newStock,
-              currentStock: newStock,
-              updatedAt: nowIso,
-              synced: false
-            });
-          }
-        }
-      }
-
-      // Update Customer Balance if Credit
-      if (!isDraft && selectedCustomer && isPersistedCustomer(selectedCustomer) && balance < 0) {
-        const debt = Math.abs(balance);
-        const nb = R2(selectedCustomer.currentBalance ?? selectedCustomer.balance ?? 0) + debt;
-        await localDb.customers.update(selectedCustomer.id, {
-          currentBalance: nb,
-          balance: nb,
-          updatedAt: nowIso,
-          synced: 0
-        });
-      }
-
-      // Cloud Sync
-      if (navigator.onLine && currentUid !== 'offline_user') {
-        (async () => {
-          try {
-            const batch = writeBatch(db);
-            batch.set(doc(db, 'invoices', invId), {
-              ...invoiceData,
-              synced: true,
-              serverCreatedAt: serverTimestamp()
-            });
-            if (!isDraft && stockManagement) {
-              for (const line of cleanLines) {
-                batch.set(
-                  doc(db, 'items', String(line.itemId)),
-                  {
-                    stock: increment(-line.totalUnitsDeducted),
-                    currentStock: increment(-line.totalUnitsDeducted),
-                    syncedAt: serverTimestamp()
-                  },
-                  { merge: true }
-                );
-              }
-            }
-            if (!isDraft && selectedCustomer && isPersistedCustomer(selectedCustomer) && balance < 0) {
-              batch.set(
-                doc(db, 'customers', String(selectedCustomer.id)),
-                {
-                  currentBalance: increment(Math.abs(balance)),
-                  balance: increment(Math.abs(balance)),
-                  syncedAt: serverTimestamp()
-                },
-                { merge: true }
-              );
-            }
-            await batch.commit();
-            if (localDb.invoices) await localDb.invoices.update(invId, { synced: true });
-          } catch (_) {}
-        })();
-      }
-
-      showToast('✅ බිල්පත සාර්ථකව සුරැකිණි!');
-      if (mode === 'print') window.print();
-      else if (mode === 'link' && selectedCustomer?.phone) {
-        const cleanPhone = selectedCustomer.phone.replace(/[^0-9]/g, '');
-        const msg = encodeURIComponent(
-          `ගරු ${selectedCustomer.name},\nඔබගේ බිල්පත #${invoiceData.invoiceNumber}\nමුදල: Rs.${fmt(finalNetAmount)}\nස්තූතියි!`
-        );
-        window.open(`https://wa.me/${cleanPhone}?text=${msg}`, '_blank');
-      }
-
-      setSafeInvoiceItems([]);
-      setSelectedCustomer(null);
-      setPayAmount(0);
-      setBillDiscountPercent(0);
-      setExchangeAmount(0);
-      setInvoiceRemark('');
-      setShowRemarkInput(false);
-      loadInitialData();
-    } catch (err) {
-      alert('බිල්පත සුරැකීමේ දෝෂයක්: ' + err.message);
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const activeBatchLine = useMemo(
-    () => safeInvoiceItems.find((l) => l.lineId === batchModalLineId) || null,
-    [safeInvoiceItems, batchModalLineId]
-  );
-
-  // ════════════════════════════════════════════════════════════════════════
-  // ─── RENDER ───
-  // ════════════════════════════════════════════════════════════════════════
-  return (
-    <div style={{ maxWidth: 1420, margin: '0 auto', padding: '10px 14px', fontFamily: 'system-ui, -apple-system, sans-serif' }}>
-      {toastMsg && (
-        <div className="no-print" style={{ position: 'fixed', bottom: 25, right: 25, zIndex: 100000, background: '#0f172a', color: 'white', padding: '12px 24px', borderRadius: 10, boxShadow: '0 10px 25px rgba(0,0,0,0.3)', fontWeight: 'bold', fontSize: 14 }}>
-          {toastMsg}
-        </div>
-      )}
-
-      {/* ─── TOP HEADER BAR WITH GLOBAL RETAIL / LOOSE / WHOLESALE SELECTOR ─── */}
-      <div className="no-print" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, background: 'white', padding: '10px 16px', borderRadius: 12, boxShadow: '0 1px 3px rgba(0,0,0,0.08)', flexWrap: 'wrap', gap: 10 }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <h2 style={{ margin: 0, fontSize: 18, color: '#0f172a' }}>🛒 POS Billing</h2>
-          <span style={{ fontSize: 11, background: '#eff6ff', color: '#2563eb', padding: '4px 8px', borderRadius: 6, fontWeight: 'bold' }}>
-            {typeof window !== 'undefined' && navigator.onLine ? '🟢 Online' : '🟠 Offline'}
-          </span>
-        </div>
-
-        {/* 5. GLOBAL RETAIL / LOOSE / WHOLESALE SELECTOR */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, background: '#f1f5f9', padding: 4, borderRadius: 10 }}>
-          {[
-            { id: 'retail', label: '🏪 RETAIL (සිල්ලර)', color: '#2563eb' },
-            { id: 'loose', label: '📦 LOOSE (ලූස්)', color: '#ea580c' },
-            { id: 'wholesale', label: '🏭 WHOLESALE (තොග)', color: '#7c3aed' }
-          ].map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => setDefaultPriceType(t.id)}
-              style={{
-                padding: '7px 14px',
-                fontSize: 12,
-                fontWeight: 800,
-                borderRadius: 8,
-                border: 'none',
-                cursor: 'pointer',
-                background: defaultPriceType === t.id ? t.color : 'transparent',
-                color: defaultPriceType === t.id ? 'white' : '#475569',
-                transition: 'all 0.15s'
-              }}
-            >
-              {t.label}
-            </button>
-          ))}
-        </div>
-
-        <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 'bold', color: '#334155', cursor: 'pointer' }}>
-          <input type="checkbox" checked={stockManagement} onChange={(e) => setStockManagement(e.target.checked)} />
-          තොග පාලනය (Stock On/Off)
-        </label>
-      </div>
-
-      <div style={{ display: 'grid', gridTemplateColumns: '1.38fr 1fr', gap: 16 }}>
-        {/* ═══════ LEFT COLUMN: SEARCH + CART ═══════ */}
-        <div>
-          {/* SEARCH BAR + MOBILE CAMERA BARCODE BUTTON */}
-          <div className="no-print" style={{ position: 'relative', marginBottom: 12 }}>
-            <div style={{ display: 'flex', gap: 8 }}>
-              <div style={{ position: 'relative', flex: 1 }}>
-                <input
-                  ref={itemSearchInputRef}
-                  value={itemSearch}
-                  onChange={(e) => {
-                    setItemSearch(e.target.value);
-                    setShowItemDropdown(true);
-                    setActiveItemIdx(0);
-                  }}
-                  onFocus={() => setShowItemDropdown(true)}
-                  onKeyDown={handleItemSearchKeyDown}
-                  placeholder="භාණ්ඩයේ නම, Barcode හෝ රාක්කය සොයන්න... [F1]"
-                  style={{ width: '100%', padding: 14, paddingRight: 48, borderRadius: 10, border: '2px solid #3b82f6', fontSize: 15, boxSizing: 'border-box', outline: 'none' }}
-                />
-                <span style={{ position: 'absolute', right: 10, top: '50%', transform: 'translateY(-50%)', fontSize: 11, color: '#64748b', fontWeight: 800, background: '#f1f5f9', padding: '3px 6px', borderRadius: 4 }}>
-                  F1
-                </span>
-              </div>
-
-              {/* 1. MOBILE BARCODE SCANNER BUTTON */}
-              <button
-                type="button"
-                onClick={() => setShowScanner(true)}
-                title="ජංගම දුරකථන Barcode Scanner [F6]"
-                style={{ padding: '0 18px', background: 'linear-gradient(135deg,#f59e0b,#d97706)', color: 'white', border: 'none', borderRadius: 10, fontSize: 15, fontWeight: 800, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}
-              >
-                📷 Scan
-              </button>
-            </div>
-
-            {/* ITEM SEARCH DROPDOWN (Shows Image, Rack, Batches, Retail/Loose/Wholesale) */}
-            {showItemDropdown && (
-              <div style={{ position: 'absolute', top: '105%', left: 0, right: 0, zIndex: 9000, background: 'white', borderRadius: 12, border: '2px solid #cbd5e1', boxShadow: '0 12px 30px rgba(0,0,0,0.18)', maxHeight: 410, overflowY: 'auto' }}>
-                <div style={{ padding: '8px 14px', background: '#f8fafc', borderBottom: '1px solid #e2e8f0', display: 'flex', justifyContent: 'space-between', fontSize: 12, color: '#475569', fontWeight: 'bold', position: 'sticky', top: 0, zIndex: 2 }}>
-                  <span>📦 භාණ්ඩ {filteredItems.length} ක් හමුවිය</span>
-                  <button onClick={() => setShowItemDropdown(false)} style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: 16, color: '#64748b' }}>✕</button>
-                </div>
-
-                {filteredItems.map((item, idx) => {
-                  const stock = getItemStock(item);
-                  const isOut = stock <= 0;
-                  const loc = getItemLocation(item);
-                  const itemBatches = buildItemBatches(item, allPurchases);
-                  const rPrice = getTierPrice(item, 'retail');
-                  const lPrice = getTierPrice(item, 'loose');
-                  const wPrice = getTierPrice(item, 'wholesale');
-
-                  return (
-                    <div
-                      key={item.id}
-                      onClick={() => handleAddItemToCart(item, defaultPriceType)}
-                      style={{ padding: '10px 14px', borderBottom: '1px solid #f1f5f9', display: 'flex', gap: 12, alignItems: 'center', cursor: 'pointer', background: idx === activeItemIdx ? '#eff6ff' : 'white' }}
-                    >
-                      {/* 2. ITEM IMAGE */}
-                      <img
-                        src={getItemImg(item)}
-                        alt=""
-                        onError={(e) => onImgErr(e, 'item')}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          const img = getItemImg(item);
-                          if (img !== DAI) setPopupImage(img);
-                        }}
-                        style={{ width: 54, height: 54, borderRadius: 10, objectFit: 'cover', border: '2px solid #e2e8f0', flexShrink: 0 }}
-                      />
-
-                      <div style={{ flex: 1, minWidth: 0 }}>
-                        <div style={{ fontWeight: 800, fontSize: 15, color: '#0f172a', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                          <span>{item.name || item.itemName}</span>
-                          {/* 6. RACK / LOCATION BADGE */}
-                          {loc ? (
-                            <span style={{ fontSize: 11, background: '#f3e8ff', color: '#6b21a8', padding: '2px 8px', borderRadius: 6, fontWeight: 800 }}>
-                              📍 රාක්කය: {loc}
-                            </span>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleQuickSetRack(item.id, '');
-                              }}
-                              style={{ fontSize: 10, background: '#f8fafc', color: '#64748b', border: '1px dashed #cbd5e1', padding: '1px 6px', borderRadius: 4, cursor: 'pointer' }}
-                            >
-                              📍 +Rack
-                            </button>
-                          )}
-                        </div>
-
-                        {/* Clickable Price Tiers right in dropdown */}
-                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 5 }}>
-                          <span
-                            onClick={(e) => { e.stopPropagation(); handleAddItemToCart(item, 'retail'); }}
-                            style={{ fontSize: 11, background: '#dbeafe', color: '#1e40af', padding: '2px 7px', borderRadius: 5, fontWeight: 700 }}
-                          >
-                            🏪 Retail: Rs.{fmt(rPrice)}
-                          </span>
-                          <span
-                            onClick={(e) => { e.stopPropagation(); handleAddItemToCart(item, 'loose'); }}
-                            style={{ fontSize: 11, background: '#ffedd5', color: '#c2410c', padding: '2px 7px', borderRadius: 5, fontWeight: 700 }}
-                          >
-                            📦 Loose: Rs.{fmt(lPrice)}
-                          </span>
-                          <span
-                            onClick={(e) => { e.stopPropagation(); handleAddItemToCart(item, 'wholesale'); }}
-                            style={{ fontSize: 11, background: '#f3e8ff', color: '#6b21a8', padding: '2px 7px', borderRadius: 5, fontWeight: 700 }}
-                          >
-                            🏭 Wholesale: Rs.{fmt(wPrice)}
-                          </span>
-                          <span style={{ fontSize: 11, background: '#fef3c7', color: '#92400e', padding: '2px 7px', borderRadius: 5, fontWeight: 700 }}>
-                            📦 Batches: {itemBatches.length}
-                          </span>
-                        </div>
-                      </div>
-
-                      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 5, flexShrink: 0 }}>
-                        <span style={{ fontSize: 12, fontWeight: 800, padding: '3px 9px', borderRadius: 6, background: isOut ? '#fef2f2' : '#f0fdf4', color: isOut ? '#dc2626' : '#16a34a' }}>
-                          Stock: {stock}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            openQuickRestockModal(item);
-                          }}
-                          style={{ background: '#2563eb', color: 'white', border: 'none', padding: '4px 8px', borderRadius: 6, fontSize: 11, fontWeight: 'bold', cursor: 'pointer' }}
-                        >
-                          ➕ තොග ගන්න
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
-          {/* ─── CART ITEMS LIST (With All 7 Features Clearly Accessible) ─── */}
-          <div style={{ background: 'white', borderRadius: 12, padding: 12, boxShadow: '0 1px 3px rgba(0,0,0,0.08)' }}>
-            {!safeInvoiceItems.length ? (
-              <div style={{ textAlign: 'center', padding: 45, color: '#94a3b8', fontSize: 15 }}>
-                🛒 බිල්පත හිස්. භාණ්ඩයක් සොයන්න [F1] හෝ 📷 Scan කරන්න [F6].
-              </div>
-            ) : (
-              safeInvoiceItems.map((l, idx) => {
-                const expBadge = getExpiryBadge(l.expiryDate);
-                return (
-                  <div key={l.lineId} style={{ border: '1px solid #e2e8f0', borderRadius: 12, padding: 12, marginBottom: 10, background: '#ffffff' }}>
-                    {/* ROW 1: Image + Title + Rack + Price Input + Line Total + Delete */}
-                    <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
-                      {/* 2. ITEM IMAGE */}
-                      <img
-                        src={l.image || DAI}
-                        alt=""
-                        onError={(e) => onImgErr(e, 'item')}
-                        onClick={() => { if (l.image && l.image !== DAI) setPopupImage(l.image); }}
-                        style={{ width: 56, height: 56, borderRadius: 10, objectFit: 'cover', border: '2px solid #cbd5e1', cursor: 'pointer', flexShrink: 0 }}
-                      />
-
-                      <div style={{ flex: 1, minWidth: 160 }}>
-                        <div style={{ fontWeight: 800, fontSize: 15, color: '#0f172a' }}>
-                          {idx + 1}. {l.name}
-                        </div>
-                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 4, alignItems: 'center' }}>
-                          {l.barcode && <span style={{ fontSize: 11, color: '#64748b' }}>#{l.barcode}</span>}
-                          {/* 6. RACK / LOCATION */}
-                          <span
-                            onClick={() => handleQuickSetRack(l.itemId, l.location)}
-                            title="රාක්ක අංකය වෙනස් කිරීමට Click කරන්න"
-                            style={{ fontSize: 11, background: l.location ? '#f3e8ff' : '#f1f5f9', color: l.location ? '#6b21a8' : '#64748b', padding: '2px 8px', borderRadius: 6, fontWeight: 800, cursor: 'pointer' }}
-                          >
-                            📍 {l.location ? `රාක්කය: ${l.location}` : '+ රාක්කය එක් කරන්න'}
-                          </span>
-                          {expBadge && (
-                            <span style={{ fontSize: 11, background: expBadge.bg, color: expBadge.color, padding: '2px 7px', borderRadius: 6, fontWeight: 800 }}>
-                              {expBadge.label}
-                            </span>
-                          )}
-                        </div>
-                      </div>
-
-                      {/* Editable Unit Price */}
-                      <div style={{ textAlign: 'right' }}>
-                        <div style={{ fontSize: 10, color: '#64748b', fontWeight: 700 }}>ඒකක මිල (Rs.)</div>
-                        <input
-                          type="number"
-                          value={l.price}
-                          onChange={(e) => updateLine(l.lineId, { price: R2(e.target.value) })}
-                          onFocus={onFocusSel}
-                          style={{ width: 88, padding: '5px 6px', textAlign: 'right', fontWeight: 800, fontSize: 14, border: '1px solid #93c5fd', borderRadius: 6 }}
-                        />
-                      </div>
-
-                      {/* Qty Stepper */}
-                      <div style={{ display: 'inline-flex', alignItems: 'center', border: '2px solid #3b82f6', borderRadius: 8, overflow: 'hidden', background: '#eff6ff' }}>
-                        <button type="button" onClick={() => changeLineQty(l.lineId, l.qty - 1)} style={{ padding: '6px 11px', border: 'none', background: '#dbeafe', cursor: 'pointer', fontWeight: 900, fontSize: 15 }}>−</button>
-                        <input
-                          type="number"
-                          value={l.qty}
-                          onChange={(e) => changeLineQty(l.lineId, e.target.value)}
-                          onFocus={onFocusSel}
-                          style={{ width: 48, textAlign: 'center', border: 'none', background: 'transparent', fontWeight: 900, fontSize: 15, outline: 'none' }}
-                        />
-                        <button type="button" onClick={() => changeLineQty(l.lineId, l.qty + 1)} style={{ padding: '6px 11px', border: 'none', background: '#dbeafe', cursor: 'pointer', fontWeight: 900, fontSize: 15 }}>+</button>
-                      </div>
-
-                      {/* Line Total */}
-                      <div style={{ textAlign: 'right', minWidth: 90 }}>
-                        <div style={{ fontWeight: 900, fontSize: 17, color: '#1e40af' }}>Rs.{fmt(l.price * l.qty)}</div>
-                        {l.packQty !== 1 && (
-                          <div style={{ fontSize: 10, color: '#0891b2', fontWeight: 700 }}>
-                            මුළු ඒකක: {R2(l.qty * l.packQty)}
-                          </div>
-                        )}
-                      </div>
-
-                      <button type="button" onClick={() => removeCartItem(l.lineId)} style={{ background: '#fee2e2', border: 'none', color: '#dc2626', borderRadius: 8, width: 32, height: 32, fontSize: 16, cursor: 'pointer', fontWeight: 'bold' }}>✕</button>
-                    </div>
-
-                    {/* ROW 2: 5. RETAIL / LOOSE / WHOLESALE + 3. PACK/UNIT + 7. BATCHES */}
-                    <div className="no-print" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: 8, marginTop: 10, paddingTop: 8, borderTop: '1px dashed #e2e8f0' }}>
-                      {/* 5. RETAIL / LOOSE / WHOLESALE BUTTONS */}
-                      <div>
-                        <div style={{ fontSize: 10, fontWeight: 800, color: '#64748b', marginBottom: 3 }}>මිල කාණ්ඩය (Price Tier)</div>
-                        <div style={{ display: 'flex', gap: 4 }}>
-                          {[
-                            { id: 'retail', label: 'RETAIL', color: '#2563eb' },
-                            { id: 'loose', label: 'LOOSE', color: '#ea580c' },
-                            { id: 'wholesale', label: 'WHOLESALE', color: '#7c3aed' }
-                          ].map((tier) => (
-                            <button
-                              key={tier.id}
-                              type="button"
-                              onClick={() => changeLinePriceType(l.lineId, tier.id)}
-                              style={{
-                                flex: 1,
-                                padding: '6px 4px',
-                                fontSize: 10,
-                                fontWeight: 900,
-                                borderRadius: 6,
-                                border: l.priceType === tier.id ? `2px solid ${tier.color}` : '1px solid #cbd5e1',
-                                background: l.priceType === tier.id ? tier.color : '#f8fafc',
-                                color: l.priceType === tier.id ? 'white' : '#475569',
-                                cursor: 'pointer'
-                              }}
-                            >
-                              {tier.label}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-
-                      {/* 3. PACK / UNIT SELECTOR (Always Visible) */}
-                      <div>
-                        <div style={{ fontSize: 10, fontWeight: 800, color: '#0891b2', marginBottom: 3 }}>📦 Pack / Unit තෝරන්න</div>
-                        <select
-                          value={l.packId}
-                          onChange={(e) => changeLinePack(l.lineId, e.target.value)}
-                          style={{ width: '100%', padding: '6px 8px', borderRadius: 6, border: '2px solid #06b6d4', background: '#ecfeff', color: '#0e7490', fontSize: 12, fontWeight: 800, cursor: 'pointer' }}
-                        >
-                          {(l.packs || []).map((p) => (
-                            <option key={p.id} value={p.id}>
-                              📦 {p.name}
-                            </option>
-                          ))}
-                          <option value="CUSTOM_PACK">⚙️ වෙනත් Pack ප්‍රමාණයක් (Custom ×N)...</option>
-                        </select>
-                      </div>
-
-                      {/* 7. BATCHES SELECTOR + MODAL BUTTON (Always Visible) */}
-                      <div>
-                        <div style={{ fontSize: 10, fontWeight: 800, color: '#b45309', marginBottom: 3 }}>
-                          📦 Batches (තොග කාණ්ඩ: {(l.batches || []).length})
-                        </div>
-                        <div style={{ display: 'flex', gap: 4 }}>
-                          <select
-                            value={l.batchId}
-                            onChange={(e) => changeLineBatch(l.lineId, e.target.value)}
-                            style={{ flex: 1, padding: '6px 8px', borderRadius: 6, border: '2px solid #f59e0b', background: '#fffbeb', color: '#92400e', fontSize: 12, fontWeight: 800, cursor: 'pointer' }}
-                          >
-                            {(l.batches || []).map((b) => (
-                              <option key={b.batchId} value={b.batchId}>
-                                🏷️ {b.batchNo} | Stock:{b.stock} | Rs.{fmt(b.retailPrice)} {b.expiryDate ? `| Exp:${b.expiryDate}` : ''}
-                              </option>
-                            ))}
-                          </select>
-                          <button
-                            type="button"
-                            onClick={() => setBatchModalLineId(l.lineId)}
-                            title="සියලුම Batches ලැයිස්තුව බලන්න"
-                            style={{ padding: '6px 10px', borderRadius: 6, border: '2px solid #f59e0b', background: '#fef3c7', color: '#92400e', fontWeight: 900, fontSize: 11, cursor: 'pointer', flexShrink: 0 }}
-                          >
-                            📦 තෝරන්න
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* ROW 3: 4. WARRANTY SELECTOR & CUSTOM TEXT INPUT (Always Visible) */}
-                    <div className="no-print" style={{ display: 'flex', gap: 8, marginTop: 8, alignItems: 'center', flexWrap: 'wrap', background: '#f8fafc', padding: '6px 8px', borderRadius: 8 }}>
-                      <span style={{ fontSize: 11, fontWeight: 800, color: '#0f766e' }}>🛡️ වගකීම (Warranty):</span>
-                      <select
-                        value={WARRANTY_PRESETS.includes(l.warranty) ? l.warranty : ''}
-                        onChange={(e) => updateLine(l.lineId, { warranty: e.target.value })}
-                        style={{ padding: '5px 8px', borderRadius: 6, border: '1px solid #99f6e4', background: '#f0fdfa', color: '#0f766e', fontSize: 12, fontWeight: 700, cursor: 'pointer' }}
-                      >
-                        <option value="">-- වගකීම් කාලය තෝරන්න --</option>
-                        {WARRANTY_PRESETS.filter(Boolean).map((w) => (
-                          <option key={w} value={w}>{w}</option>
-                        ))}
-                      </select>
-                      <input
-                        value={l.warranty || ''}
-                        onChange={(e) => updateLine(l.lineId, { warranty: e.target.value })}
-                        placeholder="වගකීම් විස්තරය හෝ Serial / IMEI අංකය..."
-                        style={{ flex: 1, minWidth: 160, padding: '5px 10px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 12 }}
-                      />
-                    </div>
-                  </div>
-                );
-              })
-            )}
-          </div>
-        </div>
-
-        {/* ═══════ RIGHT COLUMN: CUSTOMER + TOTALS + PAYMENT ═══════ */}
-        <div>
-          {/* CUSTOMER SECTION */}
-          <div className="no-print" style={{ background: 'white', padding: 12, borderRadius: 12, marginBottom: 14, boxShadow: '0 1px 3px rgba(0,0,0,0.08)' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-              <span style={{ fontSize: 13, fontWeight: 'bold', color: '#64748b' }}>👤 පාරිබෝගිකයා [F2]</span>
-              <button
-                type="button"
-                onClick={() => handleShowNewCustomerWithPreFill('')}
-                style={{ background: '#eff6ff', color: '#2563eb', border: '1px solid #bfdbfe', borderRadius: 6, padding: '3px 10px', fontSize: 12, fontWeight: 800, cursor: 'pointer' }}
-              >
-                ➕ නව පාරිබෝගිකයෙකු
-              </button>
-            </div>
-
-            {selectedCustomer ? (
-              <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-                <img
-                  src={getCustImg(selectedCustomer)}
-                  alt=""
-                  onError={(e) => onImgErr(e, 'a')}
-                  onClick={() => { const img = getCustImg(selectedCustomer); if (img !== DA) setPopupImage(img); }}
-                  style={{ width: 54, height: 54, borderRadius: '50%', objectFit: 'cover', border: '3px solid #3b82f6', cursor: 'pointer' }}
-                />
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                    <span
-                      onClick={(e) => isPersistedCustomer(selectedCustomer) && openCustomerDetail(selectedCustomer.id, e)}
-                      style={{ fontWeight: 800, fontSize: 16, color: '#2563eb', cursor: 'pointer' }}
-                    >
-                      {selectedCustomer.name} ↗
-                    </span>
-                    {isPersistedCustomer(selectedCustomer) && (
-                      <button
-                        type="button"
-                        onClick={(e) => openCustomerDetail(selectedCustomer.id, e)}
-                        style={{ background: '#eff6ff', color: '#1d4ed8', border: '1px solid #bfdbfe', padding: '2px 8px', borderRadius: 4, fontSize: 11, fontWeight: 800, cursor: 'pointer' }}
-                      >
-                        👤 විස්තර ↗
-                      </button>
-                    )}
-                  </div>
-                  {selectedCustomer.phone && <div style={{ fontSize: 13, color: '#64748b' }}>📞 {selectedCustomer.phone}</div>}
-                  <div style={{ fontSize: 12, marginTop: 2 }}>
-                    {(() => {
-                      const st = getBalSt(selectedCustomer.currentBalance);
-                      return <span style={{ color: st.color, fontWeight: 'bold' }}>{st.icon} {st.text}</span>;
-                    })()}
-                  </div>
-                </div>
-                <button
-                  onClick={() => setSelectedCustomer(null)}
-                  style={{ background: '#fee2e2', color: '#dc2626', border: 'none', padding: '6px 12px', borderRadius: 6, cursor: 'pointer', fontWeight: 'bold', fontSize: 12 }}
-                >
-                  මාරු කරන්න
-                </button>
-              </div>
-            ) : (
-              <div ref={customerSearchContainerRef} style={{ position: 'relative' }}>
-                <input
-                  ref={customerSearchInputRef}
-                  placeholder="පාරිබෝගිකයා සොයන්න (නම / දුරකථන)... [F2]"
-                  value={customerSearch}
-                  onChange={(e) => {
-                    setCustomerSearch(e.target.value);
-                    setShowCustomerDropdown(true);
-                    setActiveCustIdx(0);
-                  }}
-                  onFocus={() => setShowCustomerDropdown(true)}
-                  style={{ width: '100%', padding: 11, borderRadius: 8, border: '1px solid #cbd5e1', fontSize: 14, boxSizing: 'border-box' }}
-                />
-                {showCustomerDropdown && (
-                  <div style={{ position: 'absolute', top: '105%', left: 0, right: 0, zIndex: 9000, background: 'white', borderRadius: 8, border: '1px solid #cbd5e1', boxShadow: '0 8px 20px rgba(0,0,0,0.12)', maxHeight: 260, overflowY: 'auto' }}>
-                    {customerSearch.trim().length > 0 && (
-                      <div
-                        onClick={() => handleShowNewCustomerWithPreFill(customerSearch)}
-                        style={{ padding: '10px 14px', background: '#eff6ff', fontWeight: 'bold', color: '#2563eb', borderBottom: '2px solid #bfdbfe', cursor: 'pointer' }}
-                      >
-                        ➕ &quot;{customerSearch.trim()}&quot; නව පාරිබෝගිකයෙකු ලෙස එක් කරන්න
-                      </div>
-                    )}
-                    {filteredCustomers.map((c, idx) => {
-                      const st = getBalSt(c.currentBalance);
-                      return (
-                        <div
-                          key={c.id}
-                          onClick={() => {
-                            setSelectedCustomer(c);
-                            setShowCustomerDropdown(false);
-                            setCustomerSearch('');
-                          }}
-                          style={{ padding: '8px 12px', borderBottom: '1px solid #f1f5f9', display: 'flex', alignItems: 'center', gap: 10, cursor: 'pointer', background: idx === activeCustIdx ? '#dbeafe' : 'white' }}
-                        >
-                          <img src={getCustImg(c)} alt="" onError={(e) => onImgErr(e, 'a')} style={{ width: 36, height: 36, borderRadius: '50%', objectFit: 'cover' }} />
-                          <div style={{ flex: 1 }}>
-                            <div style={{ fontWeight: 700, fontSize: 14 }}>{c.name}</div>
-                            <div style={{ fontSize: 12, color: '#64748b' }}>
-                              {c.phone} | <span style={{ color: st.color, fontWeight: 'bold' }}>{st.text}</span>
-                            </div>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-
-          {/* TOTALS & PAYMENT SECTION */}
-          <div style={{ background: 'white', padding: 15, borderRadius: 12, boxShadow: '0 1px 3px rgba(0,0,0,0.08)' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 15, marginBottom: 6 }}>
-              <span>මුළු එකතුව (Gross Total)</span>
-              <b>{subTotal.toFixed(2)}</b>
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 15, marginBottom: 6, color: '#ef4444' }}>
-              <span>වට්ටම් (Discount)</span>
-              <span>-{totalDiscount.toFixed(2)}</span>
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 14, marginBottom: 8 }}>
-              <span>බිල්පත් වට්ටම %</span>
+          {/* Manual Input Fallback */}
+          <div className="w-full pt-2 border-t border-slate-200 dark:border-slate-800">
+            <label className="block text-[11px] font-bold text-slate-500 mb-1">හෝ Barcode අංකය ඇතුළත් කරන්න:</label>
+            <div className="flex gap-1.5">
               <input
-                type="number"
-                value={billDiscountPercent}
-                onChange={(e) => setBillDiscountPercent(Math.min(100, Math.max(0, R2(e.target.value))))}
-                onFocus={onFocusSel}
-                style={{ width: 65, textAlign: 'right', border: '1px solid #cbd5e1', borderRadius: 6, padding: '4px 6px' }}
+                type="text"
+                value={manualCode}
+                onChange={(e) => setManualCode(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && manualCode.trim()) {
+                    onScan(manualCode.trim());
+                  }
+                }}
+                placeholder="Barcode අංකය..."
+                className="flex-1 py-1.5 px-2.5 text-xs font-bold rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
               />
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 14, marginBottom: 8 }}>
-              <span>භාණ්ඩ හුවමාරු (Exchange)</span>
-              <input
-                type="number"
-                value={exchangeAmount}
-                onChange={(e) => setExchangeAmount(Math.max(0, R2(e.target.value)))}
-                onFocus={onFocusSel}
-                style={{ width: 90, textAlign: 'right', border: '1px solid #cbd5e1', borderRadius: 6, padding: '4px 6px' }}
-              />
-            </div>
-
-            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 19, fontWeight: 900, borderTop: '2px solid #e2e8f0', paddingTop: 10, marginTop: 6, color: '#0f172a' }}>
-              <span>ශුද්ධ මුදල (Net)</span>
-              <span>Rs. {finalNetAmount.toFixed(2)}</span>
-            </div>
-
-            {showProfit && invoiceProfitVal !== 0 && (
-              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, fontWeight: 'bold', marginTop: 6, padding: '6px 8px', borderRadius: 6, background: invoiceProfitVal >= 0 ? '#f0fdf4' : '#fef2f2', color: invoiceProfitVal >= 0 ? '#16a34a' : '#dc2626' }}>
-                <span>{invoiceProfitVal >= 0 ? '📈' : '📉'} ලාභය (Profit):</span>
-                <span>{invoiceProfitVal >= 0 ? '+' : ''}{fmt(invoiceProfitVal)}</span>
-              </div>
-            )}
-
-            <div className="no-print" style={{ marginTop: 14 }}>
-              <div style={{ display: 'flex', gap: 5, marginBottom: 10 }}>
-                {[
-                  ['cash', '💵 මුදල්'],
-                  ['card', '💳 කාඩ්'],
-                  ['etransfer', '🏦 බැංකු'],
-                  ['cheque', '📜 චෙක්']
-                ].map(([pm, label]) => (
-                  <button
-                    key={pm}
-                    type="button"
-                    onClick={() => setPaymentMethod(pm)}
-                    style={{
-                      flex: 1,
-                      padding: 8,
-                      fontSize: 12,
-                      fontWeight: 'bold',
-                      borderRadius: 6,
-                      border: paymentMethod === pm ? '2px solid #2563eb' : '1px solid #cbd5e1',
-                      background: paymentMethod === pm ? '#eff6ff' : 'white',
-                      color: paymentMethod === pm ? '#2563eb' : '#475569',
-                      cursor: 'pointer'
-                    }}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-
-              <div style={{ position: 'relative' }}>
-                <input
-                  ref={payAmountInputRef}
-                  type="number"
-                  value={payAmount}
-                  onChange={(e) => setPayAmount(R2(e.target.value))}
-                  onFocus={onFocusSel}
-                  placeholder="ගෙවූ මුදල [F4]"
-                  style={{ width: '100%', padding: 14, paddingRight: 95, borderRadius: 8, border: '2px solid #2563eb', fontSize: 20, fontWeight: 900, boxSizing: 'border-box' }}
-                />
-                <button
-                  type="button"
-                  onClick={() => setPayAmount(finalNetAmount)}
-                  style={{ position: 'absolute', right: 8, top: '50%', transform: 'translateY(-50%)', fontSize: 11, color: '#16a34a', fontWeight: 800, background: '#dcfce7', padding: '6px 10px', borderRadius: 6, border: '1px solid #86efac', cursor: 'pointer' }}
-                >
-                  F5 Full
-                </button>
-              </div>
-            </div>
-
-            <div style={{ marginTop: 10, padding: 10, background: balance >= 0 ? '#f0fdf4' : '#fef2f2', borderRadius: 8, textAlign: 'center' }}>
-              <div style={{ fontSize: 12, color: '#64748b' }}>ඉතිරි / හිඟ ශේෂය (Balance)</div>
-              <div style={{ fontSize: 22, fontWeight: 900, color: balance >= 0 ? '#16a34a' : '#dc2626' }}>
-                {balance >= 0 ? `Rs. ${balance.toFixed(2)}` : `- Rs. ${Math.abs(balance).toFixed(2)} (ණය)`}
-              </div>
-            </div>
-
-            <div className="no-print" style={{ marginTop: 14, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-              <button
-                ref={saveBtnRef}
-                type="button"
-                onClick={() => handleSaveInvoice('save')}
-                disabled={saving || !safeInvoiceItems.length}
-                style={{ padding: 14, background: !safeInvoiceItems.length ? '#cbd5e1' : '#2563eb', color: 'white', border: 'none', borderRadius: 8, fontSize: 15, fontWeight: 'bold', cursor: 'pointer' }}
-              >
-                💾 සුරකින්න [F8]
-              </button>
-              <button
-                ref={printBtnRef}
-                type="button"
-                onClick={() => handleSaveInvoice('print')}
-                disabled={saving || !safeInvoiceItems.length}
-                style={{ padding: 14, background: !safeInvoiceItems.length ? '#cbd5e1' : '#16a34a', color: 'white', border: 'none', borderRadius: 8, fontSize: 15, fontWeight: 'bold', cursor: 'pointer' }}
-              >
-                🖨️ මුද්‍රණය [F10]
-              </button>
               <button
                 type="button"
-                onClick={() => handleSaveInvoice('link')}
-                disabled={saving || !safeInvoiceItems.length}
-                style={{ padding: 12, background: !safeInvoiceItems.length ? '#cbd5e1' : '#059669', color: 'white', border: 'none', borderRadius: 8, fontSize: 14, fontWeight: 'bold', cursor: 'pointer' }}
+                onClick={() => manualCode.trim() && onScan(manualCode.trim())}
+                className="px-3 py-1.5 bg-indigo-600 text-white text-xs font-bold rounded-lg"
               >
-                🔗 WhatsApp [F9]
-              </button>
-              <button
-                type="button"
-                onClick={() => handleSaveInvoice('draft')}
-                disabled={saving || !safeInvoiceItems.length}
-                style={{ padding: 12, background: '#f59e0b', color: 'white', border: 'none', borderRadius: 8, fontSize: 14, fontWeight: 'bold', cursor: 'pointer' }}
-              >
-                📝 Draft [F7]
+                හරි
               </button>
             </div>
           </div>
         </div>
       </div>
-
-      {/* ─── MODAL: 7. 📦 FULL BATCH SELECTION MODAL ─── */}
-      {activeBatchLine && (
-        <div className="no-print" style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.65)', zIndex: 10015, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}>
-          <div style={{ background: 'white', borderRadius: 16, width: '100%', maxWidth: 640, maxHeight: '88vh', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
-            <div style={{ background: '#0f172a', color: 'white', padding: '14px 18px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <b>📦 තොග කාණ්ඩය (Batch) තෝරන්න — {activeBatchLine.name}</b>
-              <button onClick={() => setBatchModalLineId(null)} style={{ background: '#ef4444', border: 'none', color: 'white', borderRadius: '50%', width: 30, height: 30, cursor: 'pointer' }}>✕</button>
-            </div>
-            <div style={{ padding: 16, overflowY: 'auto' }}>
-              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
-                <thead>
-                  <tr style={{ background: '#f1f5f9', textAlign: 'left' }}>
-                    <th style={{ padding: 10 }}>Batch / දිනය</th>
-                    <th style={{ padding: 10 }}>කල් ඉකුත්වීම</th>
-                    <th style={{ padding: 10, textAlign: 'center' }}>තොගය</th>
-                    <th style={{ padding: 10, textAlign: 'right' }}>Retail</th>
-                    <th style={{ padding: 10, textAlign: 'right' }}>Loose</th>
-                    <th style={{ padding: 10, textAlign: 'right' }}>Wholesale</th>
-                    <th style={{ padding: 10, textAlign: 'center' }}>තෝරන්න</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {(activeBatchLine.batches || []).map((b) => (
-                    <tr key={b.batchId} style={{ borderBottom: '1px solid #e2e8f0', background: activeBatchLine.batchId === b.batchId ? '#eff6ff' : 'white' }}>
-                      <td style={{ padding: 10 }}>
-                        <b>{b.batchNo}</b>
-                        {b.date && <div style={{ fontSize: 11, color: '#64748b' }}>📅 {b.date}</div>}
-                        {b.supplierName && <div style={{ fontSize: 11, color: '#64748b' }}>🏢 {b.supplierName}</div>}
-                      </td>
-                      <td style={{ padding: 10 }}>{b.expiryDate || '-'}</td>
-                      <td style={{ padding: 10, textAlign: 'center', fontWeight: 800, color: b.stock > 0 ? '#16a34a' : '#dc2626' }}>{b.stock}</td>
-                      <td style={{ padding: 10, textAlign: 'right', fontWeight: 700 }}>Rs.{fmt(b.retailPrice)}</td>
-                      <td style={{ padding: 10, textAlign: 'right', color: '#ea580c', fontWeight: 700 }}>Rs.{fmt(b.loosePrice)}</td>
-                      <td style={{ padding: 10, textAlign: 'right', color: '#7c3aed', fontWeight: 700 }}>Rs.{fmt(b.wholesalePrice)}</td>
-                      <td style={{ padding: 10, textAlign: 'center' }}>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            changeLineBatch(activeBatchLine.lineId, b.batchId);
-                            setBatchModalLineId(null);
-                          }}
-                          style={{ padding: '6px 12px', background: '#2563eb', color: 'white', border: 'none', borderRadius: 6, fontWeight: 'bold', cursor: 'pointer' }}
-                        >
-                          ✔ තෝරන්න
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ─── MODAL: 1. 📷 CAMERA BARCODE SCANNER ─── */}
-      <BarcodeScannerModal isOpen={showScanner} onClose={() => setShowScanner(false)} onScan={handleScanResult} />
-
-      {/* ─── MODAL: NEW CUSTOMER (Dual Save Hard Disk + Cloud) ─── */}
-      {showNewCustomerModal && (
-        <div className="no-print" style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.55)', zIndex: 10002, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 20 }}>
-          <div style={{ background: 'white', padding: 20, borderRadius: 16, width: '100%', maxWidth: 380 }}>
-            <h3 style={{ margin: '0 0 14px', textAlign: 'center' }}>➕ නව පාරිබෝගිකයෙකු ලියාපදිංචි කිරීම</h3>
-            {contactPickerAvailable && (
-              <button onClick={handlePickContact} style={{ width: '100%', padding: 10, marginBottom: 12, background: '#2563eb', color: 'white', border: 'none', borderRadius: 8, fontWeight: 'bold', cursor: 'pointer' }}>
-                📱 දුරකථනයෙන් තෝරන්න
-              </button>
-            )}
-            <div style={{ textAlign: 'center', marginBottom: 12 }}>
-              <div style={{ position: 'relative', display: 'inline-block' }}>
-                <img src={newCustomer.profilePicture || DA} alt="" onError={(e) => onImgErr(e, 'a')} style={{ width: 76, height: 76, borderRadius: '50%', objectFit: 'cover', border: '3px solid #3b82f6' }} />
-                <button type="button" onClick={() => photoInputRef.current?.click()} style={{ position: 'absolute', bottom: -2, right: -2, width: 28, height: 28, borderRadius: '50%', background: '#2563eb', color: 'white', border: '2px solid white', cursor: 'pointer' }}>📷</button>
-              </div>
-              <input ref={photoInputRef} type="file" accept="image/*" capture="environment" onChange={handlePhotoCapture} style={{ display: 'none' }} />
-            </div>
-            <input value={newCustomer.name} onChange={(e) => setNewCustomer((p) => ({ ...p, name: e.target.value }))} placeholder="පාරිබෝගිකයාගේ නම *" style={{ width: '100%', padding: 11, marginBottom: 10, border: '1px solid #cbd5e1', borderRadius: 8, boxSizing: 'border-box' }} />
-            <input value={newCustomer.phone} onChange={(e) => setNewCustomer((p) => ({ ...p, phone: e.target.value }))} placeholder="දුරකථන අංකය *" style={{ width: '100%', padding: 11, marginBottom: 10, border: '1px solid #cbd5e1', borderRadius: 8, boxSizing: 'border-box' }} />
-            <input value={newCustomer.address} onChange={(e) => setNewCustomer((p) => ({ ...p, address: e.target.value }))} placeholder="ලිපිනය" style={{ width: '100%', padding: 11, marginBottom: 14, border: '1px solid #cbd5e1', borderRadius: 8, boxSizing: 'border-box' }} />
-            <div style={{ display: 'flex', gap: 10 }}>
-              <button type="button" onClick={() => setShowNewCustomerModal(false)} style={{ flex: 1, padding: 12, background: '#f1f5f9', border: 'none', borderRadius: 8, fontWeight: 'bold', cursor: 'pointer' }}>අවලංගුයි</button>
-              <button type="button" onClick={handleCreateCustomer} disabled={saving} style={{ flex: 1, padding: 12, background: '#2563eb', color: 'white', border: 'none', borderRadius: 8, fontWeight: 'bold', cursor: 'pointer' }}>
-                {saving ? '⏳' : 'සුරකින්න'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ─── MODAL: QUICK STOCK PURCHASE / RESTOCK ─── */}
-      {showQuickRestockModal && restockItem && (
-        <div className="no-print" style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.6)', zIndex: 10012, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}>
-          <div style={{ background: 'white', padding: 20, borderRadius: 16, width: '100%', maxWidth: 480, maxHeight: '92vh', overflowY: 'auto' }}>
-            <h3 style={{ margin: '0 0 12px', color: '#0f172a' }}>📦 ඉක්මන් තොග මිලදී ගැනීම (Quick Restock)</h3>
-            <div style={{ display: 'flex', gap: 10, alignItems: 'center', background: '#f8fafc', padding: 10, borderRadius: 10, marginBottom: 12, border: '1px solid #e2e8f0' }}>
-              <img src={getItemImg(restockItem)} alt="" onError={(e) => onImgErr(e, 'item')} style={{ width: 48, height: 48, borderRadius: 8, objectFit: 'cover' }} />
-              <div>
-                <div style={{ fontWeight: 800 }}>{restockItem.name || restockItem.itemName}</div>
-                <div style={{ fontSize: 12, color: '#dc2626', fontWeight: 700 }}>දැනට පවතින තොගය: {getItemStock(restockItem)}</div>
-              </div>
-            </div>
-
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginBottom: 10 }}>
-              <div>
-                <label style={{ display: 'block', fontSize: 11, fontWeight: 800, marginBottom: 4 }}>මිලදී ගන්නා ප්‍රමාණය (Qty) *</label>
-                <input type="number" value={restockQty} onChange={(e) => setRestockQty(e.target.value)} onFocus={onFocusSel} style={{ width: '100%', padding: 10, borderRadius: 8, border: '2px solid #2563eb', fontWeight: 900, fontSize: 16, boxSizing: 'border-box' }} />
-              </div>
-              <div>
-                <label style={{ display: 'block', fontSize: 11, fontWeight: 800, marginBottom: 4 }}>ගැනුම් මිල (Buying Cost)</label>
-                <input type="number" value={restockBuyingPrice} onChange={(e) => setRestockBuyingPrice(e.target.value)} onFocus={onFocusSel} style={{ width: '100%', padding: 10, borderRadius: 8, border: '1px solid #cbd5e1', fontWeight: 800, boxSizing: 'border-box' }} />
-              </div>
-            </div>
-
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8, marginBottom: 10 }}>
-              <div>
-                <label style={{ display: 'block', fontSize: 11, fontWeight: 800, color: '#2563eb', marginBottom: 4 }}>🏪 Retail මිල</label>
-                <input type="number" value={restockSellingPrice} onChange={(e) => setRestockSellingPrice(e.target.value)} onFocus={onFocusSel} style={{ width: '100%', padding: 8, borderRadius: 8, border: '1px solid #93c5fd', fontWeight: 800, boxSizing: 'border-box' }} />
-              </div>
-              <div>
-                <label style={{ display: 'block', fontSize: 11, fontWeight: 800, color: '#ea580c', marginBottom: 4 }}>📦 Loose මිල</label>
-                <input type="number" value={restockLoosePrice} onChange={(e) => setRestockLoosePrice(e.target.value)} onFocus={onFocusSel} style={{ width: '100%', padding: 8, borderRadius: 8, border: '1px solid #fdba74', fontWeight: 800, boxSizing: 'border-box' }} />
-              </div>
-              <div>
-                <label style={{ display: 'block', fontSize: 11, fontWeight: 800, color: '#7c3aed', marginBottom: 4 }}>🏭 Wholesale</label>
-                <input type="number" value={restockWholesalePrice} onChange={(e) => setRestockWholesalePrice(e.target.value)} onFocus={onFocusSel} style={{ width: '100%', padding: 8, borderRadius: 8, border: '1px solid #c4b5fd', fontWeight: 800, boxSizing: 'border-box' }} />
-              </div>
-            </div>
-
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8, marginBottom: 12 }}>
-              <div>
-                <label style={{ display: 'block', fontSize: 11, fontWeight: 800, marginBottom: 4 }}>🏷️ Batch අංකය</label>
-                <input value={restockBatchNo} onChange={(e) => setRestockBatchNo(e.target.value)} style={{ width: '100%', padding: 8, borderRadius: 8, border: '1px solid #cbd5e1', boxSizing: 'border-box' }} />
-              </div>
-              <div>
-                <label style={{ display: 'block', fontSize: 11, fontWeight: 800, marginBottom: 4 }}>📅 කල් ඉකුත්වීම</label>
-                <input type="date" value={restockExpiryDate} onChange={(e) => setRestockExpiryDate(e.target.value)} style={{ width: '100%', padding: 8, borderRadius: 8, border: '1px solid #cbd5e1', boxSizing: 'border-box' }} />
-              </div>
-              <div>
-                <label style={{ display: 'block', fontSize: 11, fontWeight: 800, marginBottom: 4 }}>📍 රාක්කය (Rack)</label>
-                <input value={restockRack} onChange={(e) => setRestockRack(e.target.value)} placeholder="Rack A1" style={{ width: '100%', padding: 8, borderRadius: 8, border: '1px solid #cbd5e1', boxSizing: 'border-box' }} />
-              </div>
-            </div>
-
-            <div style={{ display: 'flex', gap: 10 }}>
-              <button type="button" onClick={() => setShowQuickRestockModal(false)} style={{ flex: 1, padding: 12, background: '#f1f5f9', border: 'none', borderRadius: 8, fontWeight: 'bold', cursor: 'pointer' }}>අවලංගුයි</button>
-              <button type="button" onClick={() => handleSaveQuickRestock(true)} disabled={isRestocking} style={{ flex: 2, padding: 12, background: '#16a34a', color: 'white', border: 'none', borderRadius: 8, fontWeight: 'bold', cursor: 'pointer' }}>
-                {isRestocking ? '⏳ සුරැකෙමින්...' : '➕ තොගය එක් කර බිල්පතට ගන්න'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* FULLSCREEN IMAGE POPUP */}
-      {popupImage && (
-        <div onClick={() => setPopupImage(null)} style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.85)', zIndex: 10050, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 20 }}>
-          <img src={popupImage} alt="" style={{ maxWidth: '92%', maxHeight: '85vh', borderRadius: 12 }} />
-        </div>
-      )}
     </div>
   );
 }
