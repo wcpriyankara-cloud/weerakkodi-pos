@@ -1,5 +1,4 @@
-﻿﻿'use client';
-import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
+﻿﻿import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import {
   Search, Plus, Minus, Trash2, ShoppingCart, User, CreditCard,
   Printer, CheckCircle2, AlertTriangle, RefreshCw, X, ChevronDown,
@@ -25,7 +24,7 @@ import InvoiceOutputManager from './InvoiceOutputManager';
 const R2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
 const FNum = (v) => Number(v || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
-// --- Dynamic Pack & Unit Calculator according to RETAIL / WHOLESALE / LOOSE ---
+// --- Dynamic Pack & Unit Calculator (Retail vs Wholesale) ---
 export const getItemPacks = (item, tier = 'retail') => {
   if (!item) return [];
   const rawRetailPrice = Number(item.sellingPrice || item.retailPrice || item.price || item.unitPrice || 0);
@@ -50,13 +49,10 @@ export const getItemPacks = (item, tier = 'retail') => {
 
   const packs = [];
 
-  const resolvePrice = (pRetail, pWholesale, pLoose) => {
+  const resolvePrice = (pRetail, pWholesale) => {
     const ret = Number(pRetail || 0);
     const who = Number(pWholesale || (ret > 0 ? ret : 0));
-    const loo = Number(pLoose || (ret > 0 ? ret : 0));
-    if (tier === 'wholesale') return who > 0 ? who : ret;
-    if (tier === 'loose') return loo > 0 ? loo : ret;
-    return ret;
+    return tier === 'wholesale' ? (who > 0 ? who : ret) : ret;
   };
 
   const rawPacks = Array.isArray(item.packs) && item.packs.length > 0 ? item.packs
@@ -73,9 +69,8 @@ export const getItemPacks = (item, tier = 'retail') => {
       
       const pRetail = Number(p.retailPrice ?? p.price ?? p.sellingPrice ?? (rawRetailPrice * (pMult / packMultiplier)));
       const pWholesale = Number(p.wholesalePrice ?? p.tradePrice ?? (rawWholesalePrice * (pMult / packMultiplier)));
-      const pLoose = Number(p.loosePrice ?? (rawLoosePrice > 0 ? rawLoosePrice * pMult : (pRetail / (pMult > 0 ? pMult : 1))));
 
-      const activePrice = resolvePrice(pRetail, pWholesale, pLoose);
+      const activePrice = resolvePrice(pRetail, pWholesale);
 
       packs.push({
         id: String(p.id || p.barcode || `${item.id}_pack_${idx}`),
@@ -85,19 +80,16 @@ export const getItemPacks = (item, tier = 'retail') => {
         barcode: p.barcode || '',
         retailPrice: pRetail,
         wholesalePrice: pWholesale,
-        loosePrice: pLoose,
         price: activePrice,
         isBase: idx === 0 && pMult === 1,
-        isLoose: pName.toLowerCase().includes('loose') || pMult < packMultiplier,
         tier: tier
       });
     });
   } else {
-    // 1. Base Pack (e.g., 50kg Bag, Box, etc.)
+    // 1. Base Pack (e.g., Bag 50kg / Box)
     const basePackRetail = rawRetailPrice;
     const basePackWholesale = rawWholesalePrice;
-    const basePackLoose = rawLoosePrice > 0 ? (rawLoosePrice * packMultiplier) : rawRetailPrice;
-    const baseActivePrice = resolvePrice(basePackRetail, basePackWholesale, basePackLoose);
+    const baseActivePrice = resolvePrice(basePackRetail, basePackWholesale);
 
     packs.push({
       id: `${item.id}_base`,
@@ -107,34 +99,29 @@ export const getItemPacks = (item, tier = 'retail') => {
       barcode: item.barcode || '',
       retailPrice: basePackRetail,
       wholesalePrice: basePackWholesale,
-      loosePrice: basePackLoose,
       price: baseActivePrice,
       isBase: true,
-      isLoose: false,
       tier: tier
     });
 
-    // 2. Auto Loose Unit if item has loosePrice or packMultiplier > 1 or distinct loose unit
+    // 2. Loose / Sub-unit (e.g., 1 kg)
     const hasLooseDefinition = (rawLoosePrice > 0) || (packMultiplier > 1) || (item.hasLoose === true) || (item.allowLoose === true) || (looseUnit && looseUnit.toLowerCase() !== baseUnit.toLowerCase());
     
     if (hasLooseDefinition) {
       const looseRetail = rawLoosePrice > 0 ? rawLoosePrice : (packMultiplier > 0 ? (rawRetailPrice / packMultiplier) : rawRetailPrice);
       const looseWholesale = rawWholesaleLoosePrice > 0 ? rawWholesaleLoosePrice : (packMultiplier > 0 ? (rawWholesalePrice / packMultiplier) : rawWholesalePrice);
-      const looseLoose = looseRetail;
-      const looseActivePrice = resolvePrice(looseRetail, looseWholesale, looseLoose);
+      const looseActivePrice = resolvePrice(looseRetail, looseWholesale);
 
       packs.push({
         id: `${item.id}_loose`,
-        name: `1 ${looseUnit} (Loose / ලිහිල්)`,
+        name: `1 ${looseUnit}`,
         unit: looseUnit,
         multiplier: 1,
         barcode: item.looseBarcode || item.barcode || '',
         retailPrice: looseRetail,
         wholesalePrice: looseWholesale,
-        loosePrice: looseLoose,
         price: looseActivePrice,
         isBase: false,
-        isLoose: true,
         tier: tier
       });
     }
@@ -153,33 +140,20 @@ export default function POSInvoice() {
   const [customerSearch, setCustomerSearch] = useState('');
   const [selectedCustomer, setSelectedCustomer] = useState(null);
   const [invoiceItems, setInvoiceItems] = useState([]); // LIFO: newest index 0
-  const [heldInvoices, setHeldInvoices] = useState([]);
-  const [recentInvoices, setRecentInvoices] = useState([]);
 
   // Modes & Calculations
-  const [globalPriceTier, setGlobalPriceTier] = useState('retail'); // 'retail' | 'wholesale' | 'loose'
-  const [paymentMethod, setPaymentMethod] = useState('cash'); // cash, card, credit, multiple
+  const [globalPriceTier, setGlobalPriceTier] = useState('retail'); // 'retail' | 'wholesale'
+  const [paymentMethod, setPaymentMethod] = useState('cash'); // cash, card, credit
   const [paidAmount, setPaidAmount] = useState('');
   const [invoiceDiscount, setInvoiceDiscount] = useState(0);
   const [invoiceDiscountType, setInvoiceDiscountType] = useState('amount'); // 'amount' | 'percent'
-  const [salesRep, setSalesRep] = useState('');
-  const [salesRepsList, setSalesRepsList] = useState([]);
-  const [deliveryNotes, setDeliveryNotes] = useState('');
   const [notes, setNotes] = useState('');
 
   // UI / Modals
   const [showItemDropdown, setShowItemDropdown] = useState(false);
   const [showCustomerDropdown, setShowCustomerDropdown] = useState(false);
   const [showPaymentModal, setShowPaymentModal] = useState(false);
-  const [showCustomerModal, setShowCustomerModal] = useState(false);
-  const [showHoldModal, setShowHoldModal] = useState(false);
-  const [showRecentModal, setShowRecentModal] = useState(false);
-  const [showReturnModal, setShowReturnModal] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
-  const [activeBarcode, setActiveBarcode] = useState('');
-
-  // Upfront Pack Selection Modal with Tier Tabs
-  const [packModalData, setPackModalData] = useState(null); // { item, packs, selectedTier }
 
   // Print & Receipt
   const [lastInvoiceData, setLastInvoiceData] = useState(null);
@@ -213,7 +187,7 @@ export default function POSInvoice() {
     };
     loadLocalData();
 
-    // Firestore Sync
+    // Firestore Realtime Sync
     try {
       const qItems = query(collection(db, 'items'), where('status', '==', 'active'), limit(800));
       unsubscribeItems = onSnapshot(qItems, (snap) => {
@@ -243,7 +217,7 @@ export default function POSInvoice() {
   }, []);
 
   // -------------------------------------------------------------
-  // 2. Hardware Barcode Scanner & F1-F12 Keyboard Shortcuts
+  // 2. Hardware Barcode Scanner & F1-F12 Shortcuts
   // -------------------------------------------------------------
   useEffect(() => {
     const handleKeyDown = (e) => {
@@ -257,20 +231,12 @@ export default function POSInvoice() {
         if (invoiceItems.length > 0) setShowPaymentModal(true);
         return;
       }
-      if (e.key === 'F8') {
-        e.preventDefault();
-        setShowHoldModal(true);
-        return;
-      }
       if (e.key === 'Escape') {
         setShowPaymentModal(false);
-        setShowCustomerModal(false);
-        setPackModalData(null);
         setShowItemDropdown(false);
         return;
       }
 
-      // Scanner fast buffer detection
       const now = Date.now();
       if (now - lastKeyTimeRef.current > 80) {
         barcodeBufferRef.current = '';
@@ -296,7 +262,6 @@ export default function POSInvoice() {
     if (!code) return;
     const clean = code.toLowerCase().trim();
     
-    // Find matching item or pack barcode
     for (const item of items) {
       const itemBarcode = String(item.barcode || '').toLowerCase().trim();
       const packs = getItemPacks(item, globalPriceTier);
@@ -307,18 +272,14 @@ export default function POSInvoice() {
         return;
       }
       if (itemBarcode === clean) {
-        if (packs.length > 1) {
-          setPackModalData({ item, packs, selectedTier: globalPriceTier });
-        } else {
-          handleAddItem(item, packs[0], globalPriceTier);
-        }
+        handleAddItem(item, packs[0], globalPriceTier);
         return;
       }
     }
   };
 
   // -------------------------------------------------------------
-  // 3. Line Enrichment & Adding Items (LIFO Prepend)
+  // 3. Line Enrichment & Adding Items (LIFO Prepend - Instant Add)
   // -------------------------------------------------------------
   const enrichLine = (line) => {
     const qty = R2(line.qty || line.quantity || 1);
@@ -356,15 +317,6 @@ export default function POSInvoice() {
   const handleAddItem = (item, chosenPack = null, tier = globalPriceTier) => {
     if (!item) return;
     const packs = getItemPacks(item, tier);
-
-    // If multiple packs exist and none chosen yet, show Upfront Pack Modal
-    if (!chosenPack && packs.length > 1) {
-      setItemSearch('');
-      setShowItemDropdown(false);
-      setPackModalData({ item, packs, selectedTier: tier });
-      return;
-    }
-
     const chosen = chosenPack || packs[0] || {
       id: `${item.id}_base`,
       name: item.uom || 'Unit',
@@ -398,19 +350,16 @@ export default function POSInvoice() {
       discount: 0,
       discountType: 'amount',
       availableStock: Number(item.stockQty ?? item.quantityOnHand ?? item.currentStock ?? 999),
-      warrantyMonths: item.warrantyMonths || 0,
-      hasBatches: Boolean(item.hasBatches || item.batches?.length > 0),
       allPacks: packs
     });
 
-    // LIFO Insertion: New item placed at index 0 (Top of bill)
+    // LIFO Insertion: Newest item prepended to index 0 (Top of bill)
     setInvoiceItems(prev => {
       if (!Array.isArray(prev)) return [newLine];
       const existIdx = prev.findIndex(i =>
         i && i.itemId === item.id &&
         (i.packId || i.uom) === (chosen.id || chosen.unit) &&
-        (i.tier || 'retail') === tier &&
-        !i.warrantyCode?.trim()
+        (i.tier || 'retail') === tier
       );
       if (existIdx >= 0) {
         const existing = prev[existIdx];
@@ -427,7 +376,6 @@ export default function POSInvoice() {
 
     setItemSearch('');
     setShowItemDropdown(false);
-    setPackModalData(null);
   };
 
   const handleLineQtyChange = (index, delta) => {
@@ -541,7 +489,7 @@ export default function POSInvoice() {
   }, [paidAmount, grandTotal]);
 
   // -------------------------------------------------------------
-  // 5. Filtered Search Results
+  // 5. Search Filters
   // -------------------------------------------------------------
   const filteredItems = useMemo(() => {
     if (!itemSearch.trim()) return [];
@@ -565,7 +513,7 @@ export default function POSInvoice() {
   }, [customers, customerSearch]);
 
   // -------------------------------------------------------------
-  // 6. Complete Invoice & Dual Local/Cloud Save
+  // 6. Complete Invoice & Dual Local/Cloud Save (No 0-price bug)
   // -------------------------------------------------------------
   const handleCompleteSale = async () => {
     if (invoiceItems.length === 0) return;
@@ -575,7 +523,6 @@ export default function POSInvoice() {
       const invoiceNumber = `INV-${Date.now().toString().slice(-6)}`;
       const timestamp = new Date().toISOString();
 
-      // Build payload with all price aliases populated
       const invoicePayload = {
         invoiceNumber,
         invoiceDate: timestamp,
@@ -634,7 +581,7 @@ export default function POSInvoice() {
         }
       };
 
-      // 1. Instant save to Dexie LocalDb (Hard Disk)
+      // 1. Instant save to Dexie (Hard Disk)
       try {
         if (localDb?.invoices) {
           await localDb.invoices.put({ ...invoicePayload, synced: false });
@@ -651,7 +598,6 @@ export default function POSInvoice() {
         console.warn('Firestore cloud sync pending (saved locally):', cloudErr.message);
       }
 
-      // Confetti & Open Thermal Print
       confetti({ particleCount: 45, spread: 60, origin: { y: 0.85 } });
       setLastInvoiceData(invoicePayload);
       setShowOutputManager(true);
@@ -709,7 +655,7 @@ export default function POSInvoice() {
               </button>
             )}
 
-            {/* Search Dropdown with Quick Pack Pills */}
+            {/* Instant Search Dropdown with Direct Unit Buttons */}
             <AnimatePresence>
               {showItemDropdown && filteredItems.length > 0 && (
                 <motion.div
@@ -734,7 +680,7 @@ export default function POSInvoice() {
                           </div>
                         </div>
 
-                        {/* Quick Pack/Unit Pill Buttons */}
+                        {/* Direct Pack/Unit Click Buttons */}
                         <div className="flex items-center gap-1.5 flex-wrap justify-end" onClick={(e) => e.stopPropagation()}>
                           {packs.map((p) => (
                             <button
@@ -754,30 +700,24 @@ export default function POSInvoice() {
             </AnimatePresence>
           </div>
 
-          {/* Pricing Tier Selector (Retail / Wholesale / Loose) */}
+          {/* Pricing Tier Selector (Retail & Wholesale only) */}
           <div className="flex items-center bg-slate-800 p-1 rounded-lg border border-slate-700 text-xs font-semibold">
             <button
               onClick={() => setGlobalPriceTier('retail')}
               className={`px-3 py-1.5 rounded-md transition-all ${globalPriceTier === 'retail' ? 'bg-emerald-600 text-white shadow' : 'text-slate-400 hover:text-slate-200'}`}
             >
-              🏷️ Retail
+              🏷️ Retail (සිල්ලර)
             </button>
             <button
               onClick={() => setGlobalPriceTier('wholesale')}
               className={`px-3 py-1.5 rounded-md transition-all ${globalPriceTier === 'wholesale' ? 'bg-blue-600 text-white shadow' : 'text-slate-400 hover:text-slate-200'}`}
             >
-              📦 Wholesale
-            </button>
-            <button
-              onClick={() => setGlobalPriceTier('loose')}
-              className={`px-3 py-1.5 rounded-md transition-all ${globalPriceTier === 'loose' ? 'bg-amber-600 text-white shadow' : 'text-slate-400 hover:text-slate-200'}`}
-            >
-              ⚖️ Loose
+              📦 Wholesale (තොග)
             </button>
           </div>
         </div>
 
-        {/* INVOICE ITEMS TABLE (LIFO Display) */}
+        {/* INVOICE ITEMS TABLE (LIFO Display - Newest at Top) */}
         <div className="flex-1 overflow-y-auto p-2">
           {invoiceItems.length === 0 ? (
             <div className="h-full flex flex-col items-center justify-center text-slate-500 space-y-3">
@@ -794,22 +734,20 @@ export default function POSInvoice() {
                   key={line.id || idx}
                   className="bg-slate-800/80 border border-slate-700/80 rounded-xl p-3 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 hover:border-slate-600 transition-all shadow-sm"
                 >
-                  {/* Item Details & Unit Selector */}
+                  {/* Item Details & In-cart Pack/Unit Switcher */}
                   <div className="flex-1 min-w-[200px]">
                     <div className="flex items-center gap-2">
                       <span className="font-bold text-sm text-slate-100">{line.itemName}</span>
                       
-                      {/* Line Tier Badge Toggle */}
                       <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider ${
                         line.tier === 'wholesale' ? 'bg-blue-500/20 text-blue-300 border border-blue-500/30' :
-                        line.tier === 'loose' ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30' :
                         'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
                       }`}>
                         {line.tier || 'retail'}
                       </span>
                     </div>
 
-                    {/* Unit / Pack Switcher */}
+                    {/* Pack/Unit Selector Dropdown inside the cart row */}
                     <div className="flex items-center gap-2 mt-1.5">
                       {line.allPacks && line.allPacks.length > 1 ? (
                         <select
@@ -835,19 +773,13 @@ export default function POSInvoice() {
                           onClick={() => handleLineTierChange(idx, 'retail')}
                           className={`px-1.5 py-0.5 rounded text-[10px] ${line.tier === 'retail' ? 'bg-emerald-600 text-white font-bold' : 'text-slate-400 hover:bg-slate-700'}`}
                         >
-                          Ret
+                          Retail
                         </button>
                         <button
                           onClick={() => handleLineTierChange(idx, 'wholesale')}
                           className={`px-1.5 py-0.5 rounded text-[10px] ${line.tier === 'wholesale' ? 'bg-blue-600 text-white font-bold' : 'text-slate-400 hover:bg-slate-700'}`}
                         >
-                          Who
-                        </button>
-                        <button
-                          onClick={() => handleLineTierChange(idx, 'loose')}
-                          className={`px-1.5 py-0.5 rounded text-[10px] ${line.tier === 'loose' ? 'bg-amber-600 text-white font-bold' : 'text-slate-400 hover:bg-slate-700'}`}
-                        >
-                          Loo
+                          Wholesale
                         </button>
                       </div>
                     </div>
@@ -855,7 +787,6 @@ export default function POSInvoice() {
 
                   {/* Price & Qty Controls */}
                   <div className="flex items-center gap-3">
-                    {/* Price Input */}
                     <div className="text-right">
                       <div className="text-[11px] text-slate-400">Unit Price</div>
                       <input
@@ -1011,7 +942,7 @@ export default function POSInvoice() {
             </div>
           </div>
 
-          {/* Payment Method Quick Selector */}
+          {/* Payment Method Selector */}
           <div className="grid grid-cols-3 gap-2">
             {['cash', 'card', 'credit'].map((method) => (
               <button
@@ -1076,111 +1007,6 @@ export default function POSInvoice() {
           </button>
         </div>
       </div>
-
-      {/* ========================================================= */}
-      {/* UPFRONT PACK / UNIT MODAL WITH RETAIL / WHOLESALE / LOOSE */}
-      {/* ========================================================= */}
-      <AnimatePresence>
-        {packModalData && (
-          <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-            <motion.div
-              initial={{ opacity: 0, scale: 0.95 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.95 }}
-              className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-lg overflow-hidden shadow-2xl"
-            >
-              {/* Modal Header */}
-              <div className="p-4 bg-slate-800/80 border-b border-slate-700 flex items-center justify-between">
-                <div>
-                  <h3 className="font-bold text-base text-slate-100">{packModalData.item.itemName || packModalData.item.name}</h3>
-                  <p className="text-xs text-slate-400">Select required Unit, Pack & Pricing Mode</p>
-                </div>
-                <button
-                  onClick={() => setPackModalData(null)}
-                  className="p-1.5 text-slate-400 hover:text-white rounded-lg bg-slate-700/50"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-
-              {/* Dynamic Pricing Tier Tabs (Retail / Wholesale / Loose) */}
-              <div className="p-4 bg-slate-950/60 border-b border-slate-800">
-                <div className="text-xs font-semibold text-slate-400 mb-2">Select Pricing Tier:</div>
-                <div className="grid grid-cols-3 gap-2">
-                  <button
-                    onClick={() => {
-                      const updatedPacks = getItemPacks(packModalData.item, 'retail');
-                      setPackModalData(prev => ({ ...prev, selectedTier: 'retail', packs: updatedPacks }));
-                    }}
-                    className={`py-2 px-3 rounded-xl border text-xs font-bold transition-all flex items-center justify-center gap-1.5 ${
-                      packModalData.selectedTier === 'retail'
-                        ? 'bg-emerald-600 border-emerald-500 text-white shadow-lg'
-                        : 'bg-slate-800 border-slate-700 text-slate-400 hover:bg-slate-700'
-                    }`}
-                  >
-                    🏷️ Retail (සිල්ලර)
-                  </button>
-
-                  <button
-                    onClick={() => {
-                      const updatedPacks = getItemPacks(packModalData.item, 'wholesale');
-                      setPackModalData(prev => ({ ...prev, selectedTier: 'wholesale', packs: updatedPacks }));
-                    }}
-                    className={`py-2 px-3 rounded-xl border text-xs font-bold transition-all flex items-center justify-center gap-1.5 ${
-                      packModalData.selectedTier === 'wholesale'
-                        ? 'bg-blue-600 border-blue-500 text-white shadow-lg'
-                        : 'bg-slate-800 border-slate-700 text-slate-400 hover:bg-slate-700'
-                    }`}
-                  >
-                    📦 Wholesale (තොග)
-                  </button>
-
-                  <button
-                    onClick={() => {
-                      const updatedPacks = getItemPacks(packModalData.item, 'loose');
-                      setPackModalData(prev => ({ ...prev, selectedTier: 'loose', packs: updatedPacks }));
-                    }}
-                    className={`py-2 px-3 rounded-xl border text-xs font-bold transition-all flex items-center justify-center gap-1.5 ${
-                      packModalData.selectedTier === 'loose'
-                        ? 'bg-amber-600 border-amber-500 text-white shadow-lg'
-                        : 'bg-slate-800 border-slate-700 text-slate-400 hover:bg-slate-700'
-                    }`}
-                  >
-                    ⚖️ Loose (ලිහිල්)
-                  </button>
-                </div>
-              </div>
-
-              {/* Calculated Pack & Unit Options List */}
-              <div className="p-4 space-y-2.5 max-h-80 overflow-y-auto">
-                {packModalData.packs.map((pack) => (
-                  <div
-                    key={pack.id}
-                    onClick={() => handleAddItem(packModalData.item, pack, packModalData.selectedTier)}
-                    className="p-3 bg-slate-800 border border-slate-700 hover:border-emerald-500 rounded-xl cursor-pointer transition-all flex items-center justify-between group"
-                  >
-                    <div>
-                      <div className="font-bold text-sm text-slate-100 group-hover:text-emerald-300">
-                        {pack.name}
-                      </div>
-                      <div className="text-xs text-slate-400 mt-0.5">
-                        Multiplier: <strong className="text-slate-300 font-mono">{pack.multiplier}</strong> | Tier: <strong className="text-emerald-400 uppercase">{packModalData.selectedTier}</strong>
-                      </div>
-                    </div>
-
-                    <div className="text-right">
-                      <div className="font-mono font-bold text-base text-emerald-400">
-                        රු. {FNum(pack.price)}
-                      </div>
-                      <span className="text-[10px] text-slate-400">Click to Select</span>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </motion.div>
-          </div>
-        )}
-      </AnimatePresence>
 
       {/* Print Receipt / Output Modal */}
       {showOutputManager && lastInvoiceData && (
