@@ -1,4 +1,5 @@
 ﻿﻿'use client';
+
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
 import { db } from '@/lib/firebase';
@@ -215,69 +216,109 @@ const getItemStock = (obj) => R2(obj?.stock ?? obj?.currentStock ?? obj?.qty ?? 
 
 // ─── 4. ITEM PACKS / UNITS EXTRACTOR (STRICTLY SAVED PACKS ONLY) ───
 const getItemPacks = (item) => {
+  if (!item || typeof item !== 'object') return [];
   const list = [];
-  const baseUnitName = item?.unit || item?.unitType || item?.baseUnit || 'Unit (ඒකකය)';
-  list.push({ id: 'unit_1', name: `${baseUnitName} (×1)`, qty: 1, customPrice: 0 });
+  const seenNames = new Set();
 
-  // 1. From saved array fields (packs / units / packOptions / packaging / multiUnits)
-  const rawArr = item?.packs || item?.units || item?.packOptions || item?.packaging || item?.multiUnits || item?.packList || [];
-  if (Array.isArray(rawArr)) {
-    rawArr.forEach((p, i) => {
+  const addPack = (id, name, qty, price) => {
+    const cleanName = String(name || '').trim();
+    if (!cleanName) return;
+    const lower = cleanName.toLowerCase();
+    if (seenNames.has(lower)) return;
+    seenNames.add(lower);
+    list.push({
+      id: String(id),
+      name: cleanName,
+      qty: R2(qty) > 0 ? R2(qty) : 1,
+      customPrice: R2(price) > 0 ? R2(price) : 0,
+    });
+  };
+
+  const baseUnitName = String(item.unit || item.unitType || item.baseUnit || '').trim();
+
+  // 1. Array fields: packs / units / packOptions / packaging / multiUnits / packList
+  const rawArr = item.packs || item.units || item.packOptions || item.packaging || item.multiUnits || item.packList || [];
+  if (Array.isArray(rawArr) && rawArr.length > 0) {
+    rawArr.forEach((p, idx) => {
       if (typeof p === 'string' && p.trim()) {
-        list.push({
-          id: `pack_str_${i}_${p}`,
-          name: p,
-          qty: 1,
-          customPrice: 0
-        });
+        addPack(`arr_${idx}_${p}`, p.trim(), 1, 0);
       } else if (typeof p === 'object' && p !== null) {
-        const q = R2(p.qty || p.multiplier || p.packSize || p.units || p.count || p.packQty || 0);
-        const nm = p.name || p.unit || p.unitName || p.label || p.packName || `Pack ×${q || 1}`;
-        const pr = R2(p.price || p.packPrice || p.sellingPrice || p.retailPrice || p.retailYourPrice || 0);
-        if (q > 0 || pr > 0) {
-          list.push({
-            id: p.id || `pack_arr_${i}_${q}`,
-            name: `${nm} (×${q > 0 ? q : 1})`,
-            qty: q > 0 ? q : 1,
-            customPrice: pr
-          });
+        const pName = p.name || p.unit || p.unitName || p.label || p.packName || '';
+        const pQty = p.qty || p.multiplier || p.packSize || p.units || p.count || p.packQty || 1;
+        const pPrice = p.price || p.packPrice || p.sellingPrice || p.retailPrice || p.retailYourPrice || 0;
+        if (pName) {
+          addPack(p.id || `arr_${idx}_${pName}`, pName, pQty, pPrice);
         }
       }
     });
   }
 
-  // 2. From saved flat fields on the item record (packSize, boxQty, cartonQty)
-  const singlePackQty = R2(item?.packSize || item?.qtyPerPack || item?.unitsPerPack || item?.packQty || item?.piecesPerPack || 0);
-  if (singlePackQty > 1 && !list.some((x) => x.qty === singlePackQty)) {
-    list.push({
-      id: `pack_single_${singlePackQty}`,
-      name: `Pack / පැකට් (×${singlePackQty})`,
-      qty: singlePackQty,
-      customPrice: R2(item?.packPrice || item?.packSellingPrice || 0)
-    });
+  // 2. Loose / secondary unit if explicitly defined
+  const looseUnit = String(item.looseUnit || item.subUnit || item.secondaryUnit || '').trim();
+  if (looseUnit) {
+    const loosePrice = R2(item.looseYourPrice || item.sellingPriceLoose || item.loosePrice || 0);
+    const looseQty = R2(item.looseMultiplier || item.subUnitMultiplier || item.subUnitQty || 1);
+    addPack(`loose_${looseUnit}`, looseUnit, looseQty, loosePrice);
   }
 
-  const boxQty = R2(item?.boxQty || item?.unitsPerBox || item?.piecesPerBox || item?.boxSize || 0);
-  if (boxQty > 1 && !list.some((x) => x.qty === boxQty)) {
-    list.push({
-      id: `box_${boxQty}`,
-      name: `Box / පෙට්ටිය (×${boxQty})`,
-      qty: boxQty,
-      customPrice: R2(item?.boxPrice || 0)
-    });
+  // 3. Flat fields: packSize, boxQty, cartonQty
+  const singlePackQty = R2(item.packSize || item.qtyPerPack || item.unitsPerPack || item.packQty || item.piecesPerPack || 0);
+  if (singlePackQty > 1) {
+    const pName = item.packName || item.packUnitName || `Pack (×${singlePackQty})`;
+    addPack(`pack_single_${singlePackQty}`, pName, singlePackQty, item.packPrice || item.packSellingPrice || 0);
   }
 
-  const cartonQty = R2(item?.cartonQty || item?.unitsPerCarton || item?.cartonSize || 0);
-  if (cartonQty > 1 && !list.some((x) => x.qty === cartonQty)) {
+  const boxQty = R2(item.boxQty || item.unitsPerBox || item.piecesPerBox || item.boxSize || 0);
+  if (boxQty > 1) {
+    addPack(`box_${boxQty}`, `Box / පෙට්ටිය (×${boxQty})`, boxQty, item.boxPrice || 0);
+  }
+
+  const cartonQty = R2(item.cartonQty || item.unitsPerCarton || item.cartonSize || 0);
+  if (cartonQty > 1) {
+    addPack(`carton_${cartonQty}`, `Carton / කාටූන් (×${cartonQty})`, cartonQty, item.cartonPrice || 0);
+  }
+
+  // 4. Base Unit
+  if (baseUnitName) {
+    const lowerBase = baseUnitName.toLowerCase();
+    if (!seenNames.has(lowerBase)) {
+      list.unshift({
+        id: 'unit_base_1',
+        name: `${baseUnitName} (×1)`,
+        qty: 1,
+        customPrice: 0,
+      });
+      seenNames.add(lowerBase);
+    }
+  } else if (list.length === 0) {
     list.push({
-      id: `carton_${cartonQty}`,
-      name: `Carton / කාටූන් (×${cartonQty})`,
-      qty: cartonQty,
-      customPrice: R2(item?.cartonPrice || 0)
+      id: 'unit_1',
+      name: 'Unit (ඒකකය)',
+      qty: 1,
+      customPrice: 0,
     });
   }
 
   return list;
+};
+
+// Calculate effective price for a specific pack / unit
+const getPackPrice = (item, chosenTier, activeBatch, pack) => {
+  if (pack?.customPrice && pack.customPrice > 0) {
+    return pack.customPrice;
+  }
+  const isLoose = /loose|කिलो|කිලෝ|kg|gram|ග්‍රෑම්|looseunit/i.test(pack?.name || '') || pack?.id?.startsWith('loose_');
+  if (isLoose) {
+    const loosePrice = activeBatch?.loosePrice || getTierPrice(item, 'loose');
+    if (loosePrice > 0) return loosePrice;
+  }
+  const unitBase =
+    chosenTier === 'wholesale'
+      ? activeBatch?.wholesalePrice || getTierPrice(item, 'wholesale')
+      : chosenTier === 'loose'
+      ? activeBatch?.loosePrice || getTierPrice(item, 'loose')
+      : activeBatch?.retailPrice || getTierPrice(item, 'retail');
+  return R2(unitBase * (pack?.qty || 1));
 };
 
 // ─── 5. UNIVERSAL BATCHES BUILDER ───
@@ -285,7 +326,6 @@ const buildItemBatches = (item, allPurchases = []) => {
   if (!item) return [];
   const batches = [];
   const seenKeys = new Set();
-
   const rawBatches = item.batches || item.stockBatches || item.lots || item.batchList || [];
   if (Array.isArray(rawBatches)) {
     rawBatches.forEach((b, idx) => {
@@ -309,7 +349,6 @@ const buildItemBatches = (item, allPurchases = []) => {
       });
     });
   }
-
   const itemIdStr = String(item.id || item.docId || '');
   const itemBarcode = String(item.barcode || '').trim();
   allPurchases.forEach((pur) => {
@@ -344,13 +383,11 @@ const buildItemBatches = (item, allPurchases = []) => {
       });
     });
   });
-
   batches.sort((a, b) => {
     if (a.expiryDate && b.expiryDate) return new Date(a.expiryDate) - new Date(b.expiryDate);
     if (a.date && b.date) return new Date(b.date) - new Date(a.date);
     return 0;
   });
-
   const masterBatch = {
     batchId: 'MASTER',
     batchNo: item.batchNo || 'ප්‍රධාන තොගය (Main)',
@@ -525,7 +562,6 @@ const BarcodeScannerModal = ({ isOpen, onClose, onScan }) => {
           await videoRef.current.play().catch(() => {});
         }
         setIsScanning(true);
-
         if ('BarcodeDetector' in window) {
           setStatusMsg('🟢 Barcode එක කොටුව තුළට යොමු කරන්න...');
           const detector = new window.BarcodeDetector({
@@ -732,7 +768,6 @@ export default function POSInvoice() {
   const [billDiscountPercent, setBillDiscountPercent] = useState(0);
   const [exchangeAmount, setExchangeAmount] = useState(0);
   const [invoiceRemark, setInvoiceRemark] = useState('');
-  const [showRemarkInput, setShowRemarkInput] = useState(false);
   const [showProfit, setShowProfit] = useState(true);
   const [stockManagement, setStockManagement] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -745,6 +780,9 @@ export default function POSInvoice() {
   const [popupImage, setPopupImage] = useState(null);
   const [newCustomer, setNewCustomer] = useState({ name: '', phone: '+94', address: '', creditLimit: 0, profilePicture: '' });
   const [batchModalLineId, setBatchModalLineId] = useState(null);
+
+  // Pack / Unit Selection Modal State (When adding item with multiple packs)
+  const [packSelectModalData, setPackSelectModalData] = useState(null);
 
   // Quick Restock Modal States
   const [showQuickRestockModal, setShowQuickRestockModal] = useState(false);
@@ -774,6 +812,7 @@ export default function POSInvoice() {
     setToastMsg(msg);
     setTimeout(() => setToastMsg(''), 3500);
   };
+
   const onFocusSel = (e) => e.target.select();
 
   // ─── LOAD ALL DATA ───
@@ -781,10 +820,12 @@ export default function POSInvoice() {
     try {
       await ensureDbOpen();
       const currentUid = user?.uid || 'offline_user';
+
       if (localDb.items) {
         const diskItems = await localDb.items.toArray();
         setAllItems(diskItems || []);
       }
+
       const combinedPurchases = [];
       if (localDb.purchases) {
         const p1 = await localDb.purchases.toArray();
@@ -800,6 +841,7 @@ export default function POSInvoice() {
         const dc = await localDb.customers.toArray();
         setAllCustomers(dc.filter((c) => !c.uid || c.uid === currentUid || c.uid === 'offline_user'));
       }
+
       if (localDb.suppliers) setSuppliers((await localDb.suppliers.toArray()) || []);
       if (localDb.bankAccounts) setBankAccounts((await localDb.bankAccounts.toArray()) || []);
 
@@ -813,6 +855,7 @@ export default function POSInvoice() {
             }
           })
           .catch(() => {});
+
         getDocs(query(collection(db, 'purchases'), where('uid', '==', user.uid)))
           .then((snap) => {
             if (!snap.empty && localDb.purchases) {
@@ -826,6 +869,7 @@ export default function POSInvoice() {
             }
           })
           .catch(() => {});
+
         getDocs(query(collection(db, 'customers'), where('uid', '==', user.uid)))
           .then((snap) => {
             if (!snap.empty) {
@@ -856,8 +900,9 @@ export default function POSInvoice() {
   // ─── KEYBOARD SHORTCUTS ───
   useEffect(() => {
     const handleKeyDown = (e) => {
-      if (showNewCustomerModal || showQuickRestockModal || showScanner || batchModalLineId) {
+      if (packSelectModalData || showNewCustomerModal || showQuickRestockModal || showScanner || batchModalLineId) {
         if (e.key === 'Escape') {
+          setPackSelectModalData(null);
           setShowNewCustomerModal(false);
           setShowQuickRestockModal(false);
           setShowScanner(false);
@@ -892,7 +937,7 @@ export default function POSInvoice() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   });
 
-  // ─── SEARCH FILTERS (MULTI-TOKEN ANY ORDER SEARCH: "සිමෙ ලං" -> "ලංවා සිමෙන්ති") ───
+  // ─── MULTI-TOKEN OUT-OF-ORDER SEARCH FILTERS ("සිමෙ ලං" -> "ලංවා සිමෙන්ති") ───
   const filteredCustomers = useMemo(() => {
     const s = customerSearch.trim().toLowerCase();
     if (!s) return allCustomers.slice(0, 30);
@@ -930,15 +975,19 @@ export default function POSInvoice() {
     () => safeInvoiceItems.reduce((acc, it) => acc + R2(it.price) * R2(it.qty), 0),
     [safeInvoiceItems]
   );
+
   const totalDiscount = useMemo(() => {
     const itemDisc = safeInvoiceItems.reduce((acc, it) => acc + R2(it.discountAmount || 0) * R2(it.qty), 0);
     return itemDisc + (subTotal * R2(billDiscountPercent)) / 100;
   }, [safeInvoiceItems, subTotal, billDiscountPercent]);
+
   const finalNetAmount = useMemo(
     () => Math.max(0, subTotal - totalDiscount - R2(exchangeAmount)),
     [subTotal, totalDiscount, exchangeAmount]
   );
+
   const balance = useMemo(() => R2(payAmount) - finalNetAmount, [payAmount, finalNetAmount]);
+
   const invoiceProfitVal = useMemo(() => {
     const totalCost = safeInvoiceItems.reduce(
       (acc, it) => acc + R2(it.cost) * R2(it.qty) * R2(it.packQty || 1),
@@ -947,76 +996,94 @@ export default function POSInvoice() {
     return finalNetAmount - totalCost;
   }, [safeInvoiceItems, finalNetAmount]);
 
-  // ─── ADD ITEM TO CART (With Batches, Strictly Saved Packs, Rack & Pricing) ───
-  const handleAddItemToCart = (item, chosenTier = defaultPriceType, chosenBatch = null) => {
+  // ─── ADD ITEM TO CART (With Batches, Chosen Pack, Top-of-Cart LIFO Order) ───
+  const handleAddItemToCart = (item, chosenTier = defaultPriceType, chosenBatch = null, chosenPack = null) => {
     const currentStock = getItemStock(item);
     if (stockManagement && currentStock <= 0) {
       openQuickRestockModal(item);
       return;
     }
+
     const itemBatches = buildItemBatches(item, allPurchases);
     const activeBatch =
       chosenBatch ||
       itemBatches.find((b) => b.source === 'purchase' && b.stock > 0) ||
       itemBatches[0];
     const packOptions = getItemPacks(item);
-    const tierPrice =
-      chosenTier === 'wholesale'
-        ? activeBatch?.wholesalePrice || getTierPrice(item, 'wholesale')
-        : chosenTier === 'loose'
-        ? activeBatch?.loosePrice || getTierPrice(item, 'loose')
-        : activeBatch?.retailPrice || getTierPrice(item, 'retail');
+
+    // If item has multiple packs and no pack was explicitly chosen: OPEN PACK SELECT MODAL!
+    if (!chosenPack && packOptions.length > 1) {
+      setItemSearch('');
+      setShowItemDropdown(false);
+      setPackSelectModalData({
+        item,
+        chosenTier,
+        chosenBatch: activeBatch,
+        packOptions
+      });
+      return;
+    }
+
+    const activePack = chosenPack || packOptions[0] || { id: 'unit_1', name: 'Unit (×1)', qty: 1, customPrice: 0 };
+    const linePrice = getPackPrice(item, chosenTier, activeBatch, activePack);
     const unitCost = activeBatch?.buyingPrice || getItemCost(item);
 
     setSafeInvoiceItems((prev) => {
+      // Find if line with same item + priceTier + pack + batch already exists
       const existIdx = prev.findIndex(
         (x) =>
           x.itemId === item.id &&
           x.priceType === chosenTier &&
-          x.packQty === 1 &&
+          x.packId === activePack.id &&
           x.batchId === activeBatch?.batchId
       );
+
       if (existIdx >= 0) {
-        const updated = [...prev];
-        const newQty = R2(updated[existIdx].qty + 1);
-        if (stockManagement && newQty * (updated[existIdx].packQty || 1) > currentStock) {
+        const existingLine = prev[existIdx];
+        const newQty = R2(existingLine.qty + 1);
+        if (stockManagement && newQty * (existingLine.packQty || 1) > currentStock) {
           showToast(`⚠️ තොග සීමාව ඉක්මවා ඇත! ඉතිරි: ${currentStock}`);
         }
-        updated[existIdx] = { ...updated[existIdx], qty: newQty };
-        return updated;
+        const updatedLine = { ...existingLine, qty: newQty };
+        // Bring updated item to the TOP of the cart list
+        const remaining = prev.filter((_, idx) => idx !== existIdx);
+        return [updatedLine, ...remaining];
       }
-      return [
-        ...prev,
-        {
-          lineId: `ln_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-          itemId: item.id,
-          name: item.name || item.itemName || 'Item',
-          barcode: item.barcode || item.itemCode || '',
-          image: getItemImg(item),
-          location: getItemLocation(item),
-          priceType: chosenTier,
-          baseRetailPrice: activeBatch?.retailPrice || getTierPrice(item, 'retail'),
-          baseLoosePrice: activeBatch?.loosePrice || getTierPrice(item, 'loose'),
-          baseWholesalePrice: activeBatch?.wholesalePrice || getTierPrice(item, 'wholesale'),
-          price: tierPrice,
-          cost: unitCost,
-          qty: 1,
-          packId: packOptions[0]?.id || 'unit_1',
-          unitName: packOptions[0]?.name || 'Unit (×1)',
-          packQty: 1,
-          packs: packOptions, // Contains strictly saved packs
-          batches: itemBatches,
-          batchId: activeBatch?.batchId || 'MASTER',
-          batchNo: activeBatch?.batchNo || 'ප්‍රධාන තොගය',
-          expiryDate: activeBatch?.expiryDate || item.expiryDate || '',
-          warranty: activeBatch?.warranty || item.warranty || item.warrantyPeriod || '',
-          discountAmount: 0,
-          maxStock: currentStock,
-        },
-      ];
+
+      const newLine = {
+        lineId: `ln_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+        itemId: item.id,
+        name: item.name || item.itemName || 'Item',
+        barcode: item.barcode || item.itemCode || '',
+        image: getItemImg(item),
+        location: getItemLocation(item),
+        priceType: chosenTier,
+        baseRetailPrice: activeBatch?.retailPrice || getTierPrice(item, 'retail'),
+        baseLoosePrice: activeBatch?.loosePrice || getTierPrice(item, 'loose'),
+        baseWholesalePrice: activeBatch?.wholesalePrice || getTierPrice(item, 'wholesale'),
+        price: linePrice,
+        cost: unitCost,
+        qty: 1,
+        packId: activePack.id,
+        unitName: activePack.name,
+        packQty: activePack.qty || 1,
+        packs: packOptions,
+        batches: itemBatches,
+        batchId: activeBatch?.batchId || 'MASTER',
+        batchNo: activeBatch?.batchNo || 'ප්‍රධාන තොගය',
+        expiryDate: activeBatch?.expiryDate || item.expiryDate || '',
+        warranty: activeBatch?.warranty || item.warranty || item.warrantyPeriod || '',
+        discountAmount: 0,
+        maxStock: currentStock,
+      };
+
+      // PREPEND: Last added item appears at the TOP (ඉහලින්)
+      return [newLine, ...prev];
     });
+
     setItemSearch('');
     setShowItemDropdown(false);
+    showToast(`✅ ${item.name || item.itemName} (${activePack.name}) බිල්පතට එක් විය!`);
   };
 
   const handleQuickSetRack = async (itemId, currentLoc) => {
@@ -1059,16 +1126,14 @@ export default function POSInvoice() {
     setSafeInvoiceItems((prev) =>
       prev.map((l) => {
         if (l.lineId !== lineId) return l;
-        const unitBase =
-          tier === 'wholesale'
-            ? l.baseWholesalePrice
-            : tier === 'loose'
-            ? l.baseLoosePrice
-            : l.baseRetailPrice;
+        const currentPack = (l.packs || []).find((p) => p.id === l.packId);
+        const itemObj = allItems.find((it) => it.id === l.itemId);
+        const batchObj = (l.batches || []).find((b) => b.batchId === l.batchId);
+        const nextPrice = getPackPrice(itemObj, tier, batchObj, currentPack || { qty: l.packQty, customPrice: 0 });
         return {
           ...l,
           priceType: tier,
-          price: R2(unitBase * (l.packQty || 1))
+          price: nextPrice
         };
       })
     );
@@ -1080,18 +1145,14 @@ export default function POSInvoice() {
         if (l.lineId !== lineId) return l;
         const foundPack = (l.packs || []).find((p) => p.id === packId);
         if (!foundPack) return l;
-        const unitBase =
-          l.priceType === 'wholesale'
-            ? l.baseWholesalePrice
-            : l.priceType === 'loose'
-            ? l.baseLoosePrice
-            : l.baseRetailPrice;
-        const nextPrice = foundPack.customPrice > 0 ? foundPack.customPrice : R2(unitBase * foundPack.qty);
+        const itemObj = allItems.find((it) => it.id === l.itemId);
+        const batchObj = (l.batches || []).find((b) => b.batchId === l.batchId);
+        const nextPrice = getPackPrice(itemObj, l.priceType, batchObj, foundPack);
         return {
           ...l,
           packId: foundPack.id,
           unitName: foundPack.name,
-          packQty: foundPack.qty,
+          packQty: foundPack.qty || 1,
           price: nextPrice
         };
       })
@@ -1104,12 +1165,9 @@ export default function POSInvoice() {
         if (l.lineId !== lineId) return l;
         const b = (l.batches || []).find((x) => x.batchId === batchId);
         if (!b) return l;
-        const unitBase =
-          l.priceType === 'wholesale'
-            ? b.wholesalePrice
-            : l.priceType === 'loose'
-            ? b.loosePrice
-            : b.retailPrice;
+        const currentPack = (l.packs || []).find((p) => p.id === l.packId);
+        const itemObj = allItems.find((it) => it.id === l.itemId);
+        const nextPrice = getPackPrice(itemObj, l.priceType, b, currentPack || { qty: l.packQty, customPrice: 0 });
         return {
           ...l,
           batchId: b.batchId,
@@ -1119,7 +1177,7 @@ export default function POSInvoice() {
           baseLoosePrice: b.loosePrice,
           baseWholesalePrice: b.wholesalePrice,
           cost: b.buyingPrice,
-          price: R2(unitBase * (l.packQty || 1)),
+          price: nextPrice,
           warranty: b.warranty || l.warranty
         };
       })
@@ -1135,7 +1193,6 @@ export default function POSInvoice() {
     );
     if (found) {
       handleAddItemToCart(found);
-      showToast(`✅ ${found.name || found.itemName} බිල්පතට එක් විය!`);
     } else {
       setItemSearch(code);
       setShowItemDropdown(true);
@@ -1303,6 +1360,7 @@ export default function POSInvoice() {
       setAllPurchases((prev) => [purchaseDoc, ...prev]);
       setShowQuickRestockModal(false);
       showToast(`📦 තොග එකතු විය! නව තොගය: ${newStock}`);
+
       if (andAddToCart) {
         handleAddItemToCart(updatedItem, defaultPriceType);
       }
@@ -1380,7 +1438,6 @@ export default function POSInvoice() {
         createdAt: nowIso,
         updatedAt: nowIso
       };
-
       setSelectedCustomer(cd);
       setAllCustomers((prev) => [cd, ...prev.filter((c) => c.id !== custId)]);
       setShowNewCustomerModal(false);
@@ -1518,6 +1575,7 @@ export default function POSInvoice() {
               synced: true,
               serverCreatedAt: serverTimestamp()
             });
+
             if (!isDraft && stockManagement) {
               for (const line of cleanLines) {
                 batch.set(
@@ -1531,6 +1589,7 @@ export default function POSInvoice() {
                 );
               }
             }
+
             if (!isDraft && selectedCustomer && isPersistedCustomer(selectedCustomer) && balance < 0) {
               batch.set(
                 doc(db, 'customers', String(selectedCustomer.id)),
@@ -1564,7 +1623,6 @@ export default function POSInvoice() {
       setBillDiscountPercent(0);
       setExchangeAmount(0);
       setInvoiceRemark('');
-      setShowRemarkInput(false);
       loadInitialData();
     } catch (err) {
       alert('බිල්පත සුරැකීමේ දෝෂයක්: ' + err.message);
@@ -1679,11 +1737,12 @@ export default function POSInvoice() {
 
             {/* ITEM SEARCH DROPDOWN */}
             {showItemDropdown && (
-              <div style={{ position: 'absolute', top: '105%', left: 0, right: 0, zIndex: 9000, background: 'white', borderRadius: 12, border: '2px solid #cbd5e1', boxShadow: '0 12px 30px rgba(0,0,0,0.18)', maxHeight: 410, overflowY: 'auto' }}>
+              <div style={{ position: 'absolute', top: '105%', left: 0, right: 0, zIndex: 9000, background: 'white', borderRadius: 12, border: '2px solid #cbd5e1', boxShadow: '0 12px 30px rgba(0,0,0,0.18)', maxHeight: 420, overflowY: 'auto' }}>
                 <div style={{ padding: '8px 14px', background: '#f8fafc', borderBottom: '1px solid #e2e8f0', display: 'flex', justifyContent: 'space-between', fontSize: 12, color: '#475569', fontWeight: 'bold', position: 'sticky', top: 0, zIndex: 2 }}>
                   <span>📦 භාණ්ඩ {filteredItems.length} ක් හමුවිය {itemSearch.trim() && `("${itemSearch.trim()}")`}</span>
                   <button onClick={() => setShowItemDropdown(false)} style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: 16, color: '#64748b' }}>✕</button>
                 </div>
+
                 {filteredItems.map((item, idx) => {
                   const stock = getItemStock(item);
                   const isOut = stock <= 0;
@@ -1692,6 +1751,9 @@ export default function POSInvoice() {
                   const rPrice = getTierPrice(item, 'retail');
                   const lPrice = getTierPrice(item, 'loose');
                   const wPrice = getTierPrice(item, 'wholesale');
+                  const itemPacks = getItemPacks(item);
+                  const hasMultiPacks = itemPacks.length > 1;
+
                   return (
                     <div
                       key={item.id}
@@ -1729,7 +1791,9 @@ export default function POSInvoice() {
                             </button>
                           )}
                         </div>
-                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 5 }}>
+
+                        {/* Price Badges */}
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 4 }}>
                           <span
                             onClick={(e) => { e.stopPropagation(); handleAddItemToCart(item, 'retail'); }}
                             style={{ fontSize: 11, background: '#dbeafe', color: '#1e40af', padding: '2px 7px', borderRadius: 5, fontWeight: 700 }}
@@ -1752,7 +1816,37 @@ export default function POSInvoice() {
                             📦 Batches: {itemBatches.length}
                           </span>
                         </div>
+
+                        {/* Quick Pack / Unit direct buttons in search result */}
+                        {hasMultiPacks && (
+                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 6, alignItems: 'center' }}>
+                            <span style={{ fontSize: 11, fontWeight: 800, color: '#0891b2' }}>📦 ඒකකය තෝරන්න:</span>
+                            {itemPacks.map((pk) => (
+                              <button
+                                key={pk.id}
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleAddItemToCart(item, defaultPriceType, null, pk);
+                                }}
+                                style={{
+                                  fontSize: 11,
+                                  padding: '3px 8px',
+                                  borderRadius: 6,
+                                  border: '1px solid #06b6d4',
+                                  background: '#ecfeff',
+                                  color: '#0e7490',
+                                  fontWeight: 800,
+                                  cursor: 'pointer'
+                                }}
+                              >
+                                📦 {pk.name}
+                              </button>
+                            ))}
+                          </div>
+                        )}
                       </div>
+
                       <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 5, flexShrink: 0 }}>
                         <span style={{ fontSize: 12, fontWeight: 800, padding: '3px 9px', borderRadius: 6, background: isOut ? '#fef2f2' : '#f0fdf4', color: isOut ? '#dc2626' : '#16a34a' }}>
                           Stock: {stock}
@@ -1775,7 +1869,7 @@ export default function POSInvoice() {
             )}
           </div>
 
-          {/* ─── CART ITEMS LIST ─── */}
+          {/* ─── CART ITEMS LIST (LIFO Order: Newest on Top) ─── */}
           <div style={{ background: 'white', borderRadius: 12, padding: 12, boxShadow: '0 1px 3px rgba(0,0,0,0.08)' }}>
             {!safeInvoiceItems.length ? (
               <div style={{ textAlign: 'center', padding: 45, color: '#94a3b8', fontSize: 15 }}>
@@ -1788,7 +1882,7 @@ export default function POSInvoice() {
 
                 return (
                   <div key={l.lineId} style={{ border: '1px solid #e2e8f0', borderRadius: 12, padding: 12, marginBottom: 10, background: '#ffffff' }}>
-                    {/* ROW 1: Image + Title + Rack + Price Input + Line Total + Delete */}
+                    {/* ROW 1: Image + Title + Location + Unit Price + Qty Stepper + Total + Delete */}
                     <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
                       <img
                         src={l.image || DAI}
@@ -1852,6 +1946,7 @@ export default function POSInvoice() {
                           </div>
                         )}
                       </div>
+
                       <button type="button" onClick={() => removeCartItem(l.lineId)} style={{ background: '#fee2e2', border: 'none', color: '#dc2626', borderRadius: 8, width: 32, height: 32, fontSize: 16, cursor: 'pointer', fontWeight: 'bold' }}>✕</button>
                     </div>
 
@@ -1888,7 +1983,7 @@ export default function POSInvoice() {
                         </div>
                       </div>
 
-                      {/* 📦 PACK / UNIT SELECTOR: ONLY APPEARS IF ITEM HAS CONFIGURED/SAVED PACKS */}
+                      {/* 📦 PACK / UNIT SELECTOR: STRICTLY ONLY IF ITEM HAS CONFIGURED/SAVED PACKS */}
                       {hasPacks && (
                         <div>
                           <div style={{ fontSize: 10, fontWeight: 800, color: '#0891b2', marginBottom: 3 }}>📦 Pack / Unit තෝරන්න:</div>
@@ -1976,6 +2071,7 @@ export default function POSInvoice() {
                 ➕ නව පාරිබෝගිකයෙකු
               </button>
             </div>
+
             {selectedCustomer ? (
               <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
                 <img
@@ -2104,12 +2200,14 @@ export default function POSInvoice() {
               <span>ශුද්ධ මුදල (Net)</span>
               <span>Rs. {finalNetAmount.toFixed(2)}</span>
             </div>
+
             {showProfit && invoiceProfitVal !== 0 && (
               <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, fontWeight: 'bold', marginTop: 6, padding: '6px 8px', borderRadius: 6, background: invoiceProfitVal >= 0 ? '#f0fdf4' : '#fef2f2', color: invoiceProfitVal >= 0 ? '#16a34a' : '#dc2626' }}>
                 <span>{invoiceProfitVal >= 0 ? '📈' : '📉'} ලාභය (Profit):</span>
                 <span>{invoiceProfitVal >= 0 ? '+' : ''}{fmt(invoiceProfitVal)}</span>
               </div>
             )}
+
             <div className="no-print" style={{ marginTop: 14 }}>
               <div style={{ display: 'flex', gap: 5, marginBottom: 10 }}>
                 {[
@@ -2138,6 +2236,7 @@ export default function POSInvoice() {
                   </button>
                 ))}
               </div>
+
               <div style={{ position: 'relative' }}>
                 <input
                   ref={payAmountInputRef}
@@ -2157,12 +2256,14 @@ export default function POSInvoice() {
                 </button>
               </div>
             </div>
+
             <div style={{ marginTop: 10, padding: 10, background: balance >= 0 ? '#f0fdf4' : '#fef2f2', borderRadius: 8, textAlign: 'center' }}>
               <div style={{ fontSize: 12, color: '#64748b' }}>ඉතිරි / හිඟ ශේෂය (Balance)</div>
               <div style={{ fontSize: 22, fontWeight: 900, color: balance >= 0 ? '#16a34a' : '#dc2626' }}>
                 {balance >= 0 ? `Rs. ${balance.toFixed(2)}` : `- Rs. ${Math.abs(balance).toFixed(2)} (ණය)`}
               </div>
             </div>
+
             <div className="no-print" style={{ marginTop: 14, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
               <button
                 ref={saveBtnRef}
@@ -2202,6 +2303,77 @@ export default function POSInvoice() {
           </div>
         </div>
       </div>
+
+      {/* ─── MODAL: PACK / UNIT SELECTION MODAL (When adding item with multiple units) ─── */}
+      {packSelectModalData && (
+        <div className="no-print" style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.65)', zIndex: 10025, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}>
+          <div style={{ background: 'white', borderRadius: 16, width: '100%', maxWidth: 440, overflow: 'hidden', boxShadow: '0 20px 50px rgba(0,0,0,0.4)' }}>
+            <div style={{ background: '#0f172a', color: 'white', padding: '14px 18px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div>
+                <b style={{ fontSize: 16 }}>📦 Pack / Unit තෝරන්න</b>
+                <div style={{ fontSize: 12, color: '#94a3b8', marginTop: 2 }}>
+                  {packSelectModalData.item.name || packSelectModalData.item.itemName}
+                </div>
+              </div>
+              <button onClick={() => setPackSelectModalData(null)} style={{ background: '#ef4444', border: 'none', color: 'white', borderRadius: '50%', width: 32, height: 32, cursor: 'pointer', fontWeight: 'bold' }}>✕</button>
+            </div>
+            <div style={{ padding: 18 }}>
+              <p style={{ margin: '0 0 14px', fontSize: 13, color: '#475569', fontWeight: 600 }}>
+                බිල්පතට එකතු කිරීමට අවශ්‍ය Pack / Unit එක මත ක්ලික් කරන්න:
+              </p>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                {packSelectModalData.packOptions.map((pk, i) => {
+                  const pkPrice = getPackPrice(
+                    packSelectModalData.item,
+                    packSelectModalData.chosenTier,
+                    packSelectModalData.chosenBatch,
+                    pk
+                  );
+                  return (
+                    <button
+                      key={pk.id || i}
+                      type="button"
+                      autoFocus={i === 0}
+                      onClick={() => {
+                        const { item, chosenTier, chosenBatch } = packSelectModalData;
+                        setPackSelectModalData(null);
+                        handleAddItemToCart(item, chosenTier, chosenBatch, pk);
+                      }}
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        padding: '14px 16px',
+                        borderRadius: 12,
+                        border: '2px solid #06b6d4',
+                        background: '#f0fdfa',
+                        color: '#0f766e',
+                        cursor: 'pointer',
+                        textAlign: 'left'
+                      }}
+                    >
+                      <div>
+                        <div style={{ fontSize: 16, fontWeight: 900 }}>📦 {pk.name}</div>
+                        {pk.qty > 1 && (
+                          <div style={{ fontSize: 11, opacity: 0.85, marginTop: 2 }}>
+                            ඒකක ගණන: ×{pk.qty}
+                          </div>
+                        )}
+                      </div>
+                      <div style={{ textAlign: 'right' }}>
+                        <div style={{ fontSize: 16, fontWeight: 900 }}>Rs. {fmt(pkPrice)}</div>
+                        <span style={{ fontSize: 10, textTransform: 'uppercase', fontWeight: 800 }}>
+                          {packSelectModalData.chosenTier}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* ─── MODAL: FULL BATCH SELECTION MODAL ─── */}
       {activeBatchLine && (
