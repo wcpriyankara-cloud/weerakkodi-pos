@@ -1,6 +1,7 @@
 ﻿﻿'use client';
 // components/POSInvoice.jsx
 // ✅ Ultra-Fast Optimistic Dual-Save (PC Hard Disk + Background Cloud)
+// ✅ Fast Stock-In / Quick Purchase Direct Integration inside POS
 // ✅ Instant Print (< 0.05s) & Zero-Lag POS Checkout
 // ✅ Offline-First New Customer Creation (PC Hard Disk + Firebase Firestore)
 // ✅ UOM price calculation FIXED — supports both rate and factor fields
@@ -85,6 +86,19 @@ const TRANSLATIONS = {
     creditLabel:'credit', orderLabel:'Order',
     customerCreated:'✅ පාරිභෝගිකයා සාර්ථකව සුරැකිණි (Offline Ready)!', imageError:'❌ Photo error',
     viewCustomerTip: 'පාරිභෝගික ගිණුම් විස්තර සහ ගනුදෙනු ඉතිහාසය බලන්න',
+    // Quick Buy translations
+    quickBuy: 'ක්ෂණික තොග ගැනීම',
+    quickPurchaseTitle: 'ක්ෂණික තොග ඇතුළත් කිරීම (Fast Stock-In)',
+    supplierName: 'සැපයුම්කරු / මූලාශ්‍රය',
+    purchaseQty: 'මිලදී ගන්නා ප්‍රමාණය',
+    buyingCost: 'ගැනුම් මිල (Net Cost)',
+    sellingPriceNew: 'විකුණුම් මිල (Retail MRP)',
+    totalCost: 'මුළු ගැනුම් පිරිවැය',
+    savePurchase: 'තොග සුරැකීම සහ බිලට එක්කිරීම',
+    autoAddToBill: 'ස්වයංක්‍රීයව බිලට එකතු කරන්න',
+    cashPurchase: 'මුදල් ගෙවා ගැනීම',
+    creditPurchase: 'ණයට ලබාගැනීම',
+    quickBuySuccess: 'තොග සාර්ථකව යාවත්කාලීන කර බිලට එක් කරන ලදී!'
   },
   en: {
     title:'New Invoice', searchItem:'Search item...', sellingPrice:'Price (MRP)',
@@ -123,6 +137,19 @@ const TRANSLATIONS = {
     creditLabel:'credit', orderLabel:'Order',
     customerCreated:'✅ Customer created successfully (Offline Ready)!', imageError:'❌ Photo error',
     viewCustomerTip: 'View customer ledger and transaction history',
+    // Quick Buy translations
+    quickBuy: 'Quick Stock-In',
+    quickPurchaseTitle: 'Quick Stock-In / Purchase',
+    supplierName: 'Supplier / Source',
+    purchaseQty: 'Purchase Qty',
+    buyingCost: 'Buying Net Cost',
+    sellingPriceNew: 'Retail Selling Price',
+    totalCost: 'Total Buying Cost',
+    savePurchase: 'Save Stock & Add to Bill',
+    autoAddToBill: 'Auto add to active bill',
+    cashPurchase: 'Paid Cash',
+    creditPurchase: 'Credit Purchase',
+    quickBuySuccess: 'Stock successfully updated & added to bill!'
   },
 };
 
@@ -298,6 +325,7 @@ const getBatchRemainingInfo = (bi) => {
 };
 const getBatchRemaining = (bi) => getBatchRemainingInfo(bi).remaining;
 const getBatchTime = (b) => b?.createdAt?.toDate?.()?.getTime?.() || new Date(b?.date || 0).getTime() || 0;
+
 const extractBatches = (itemId, sources) => {
   if (!itemId || !sources) return [];
   const batches = [];
@@ -333,6 +361,7 @@ const extractBatches = (itemId, sources) => {
   if (fi !== -1) batches[batches.length - 1 - fi].isFIFO = true;
   return batches;
 };
+
 const getLastBatchPrice = (itemId, sources, pt = 'retail') => {
   if (!itemId || !sources) return null;
   let lb = null, lt = 0;
@@ -360,6 +389,7 @@ const getLastBatchPrice = (itemId, sources, pt = 'retail') => {
   const bp = getBatchPrice(lb, pt);
   return { batch: lb, original: bp.original, discount: bp.discount, net: bp.net, buyingNet: R2(lb.buyingNetPrice) };
 };
+
 const allocateFIFO = (batches, need, preferredId = '') => {
   if (!need || need <= 0 || !Array.isArray(batches))
     return { allocations: [], allocated: 0, shortage: R2(need || 0) };
@@ -540,6 +570,7 @@ const snapshotInvoiceState = ({ safeInvoiceItems, selectedCustomer, finalNetAmou
     bankInfo: paymentMethod === 'etransfer' && selectedBankAccount ? { bankAccountId: selectedBankAccount.id, bankName: selectedBankAccount.bankName || '' } : {}
   };
 };
+
 const calculateCostSummary = (items) => {
   let totalCost = 0, hasCost = false;
   items.forEach(item => {
@@ -549,12 +580,15 @@ const calculateCostSummary = (items) => {
   });
   return { totalCost: R2(totalCost), hasCost };
 };
+
 const calculateSellingRevenue = (items) => R2(items.reduce((sum, i) => sum + R2(i.lineTotal || R2(i.yourPrice) * R2(i.qty)), 0));
+
 const getCreditSaleInfo = (actualCashReceived, netAmount) => {
   const isCreditSale = actualCashReceived < netAmount - 0.01;
   const creditAmount = isCreditSale ? R2(netAmount - actualCashReceived) : 0;
   return { isCreditSale, creditAmount, isFullCredit: actualCashReceived < 1 && netAmount > 0 };
 };
+
 const buildInvoicePayload = ({ user, snap, invoiceNo, actionType, mode, isFullCredit }) => ({
   uid: user.uid, customerId: snap.customer.id, customerName: snap.customer.name,
   customerPhone: snap.customer.phone || '', customerAddress: snap.customer.address || '', invoiceNo,
@@ -582,6 +616,7 @@ const buildInvoicePayload = ({ user, snap, invoiceNo, actionType, mode, isFullCr
   itemCount: snap.items.length, createdAt: serverTimestamp(), mode,
   status: actionType === 'draft' ? 'draft' : 'completed', remarks: snap.remark, ...snap.bankInfo,
 });
+
 const buildDeductionMap = (items) => {
   const d = {};
   items.forEach(i => {
@@ -590,6 +625,7 @@ const buildDeductionMap = (items) => {
   });
   return d;
 };
+
 const buildBatchUpdateMap = (items) => {
   const u = {};
   items.forEach(i => {
@@ -602,7 +638,7 @@ const buildBatchUpdateMap = (items) => {
   });
   return u;
 };
-// ⚡ Concurrent Batch Source Fetch to avoid sequential awaits
+
 const applyBatchSourceUpdates = async (fbBatch, batchUpdates) => {
   const entries = Object.entries(batchUpdates);
   if (entries.length === 0) return;
@@ -632,6 +668,7 @@ const applyBatchSourceUpdates = async (fbBatch, batchUpdates) => {
     }
   });
 };
+
 const buildCashTransactionPayload = ({ user, snap, invoiceId, invoiceNo, mode, actualCashReceived, totalSellingRevenue, totalCost, hasCost, isCreditSale, creditAmount, isFullCredit }) => {
   const now = new Date();
   return {
@@ -661,6 +698,7 @@ const buildCashTransactionPayload = ({ user, snap, invoiceId, invoiceNo, mode, a
     timestamp: serverTimestamp(), createdBy: user.email || '',
   };
 };
+
 const buildOutputInvoicePayload = ({ invoiceId, invoiceNo, user, snap, isFullCredit, actionType, custWithKey }) => ({
   id: invoiceId, invoiceNo, uid: user.uid,
   customerId: snap.customer.id, customerName: snap.customer.name,
@@ -736,6 +774,7 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
   /* ── Data state ── */
   const [allItems, setAllItems] = useState(() => loadCache(CACHE_KEY_ITEMS) || []);
   const [allCustomers, setAllCustomers] = useState(() => loadCache(CACHE_KEY_CUSTOMERS) || []);
+  const [allSuppliers, setAllSuppliers] = useState([]);
   const [dataReady, setDataReady] = useState(() => { const ci = loadCache(CACHE_KEY_ITEMS); return !!(ci && ci.length > 0); });
   const [purchaseSources, setPurchaseSources] = useState({ purchases: [], purchaseInvoices: [], stockIn: [] });
   const [bankAccounts, setBankAccounts] = useState([]);
@@ -762,6 +801,17 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
   const [batchVisibility, setBatchVisibility] = useState({});
   const [showProfit, setShowProfit] = useState(false);
 
+  /* ── Quick Purchase (Fast Stock-In) state ── */
+  const [quickBuyItem, setQuickBuyItem] = useState(null);
+  const [quickBuyQty, setQuickBuyQty] = useState(1);
+  const [quickBuyCost, setQuickBuyCost] = useState(0);
+  const [quickBuySell, setQuickBuySell] = useState(0);
+  const [quickBuySupplier, setQuickBuySupplier] = useState('Cash / Local Supplier');
+  const [quickBuySupplierId, setQuickBuySupplierId] = useState('');
+  const [quickBuyPayment, setQuickBuyPayment] = useState('cash');
+  const [quickBuySaving, setQuickBuySaving] = useState(false);
+  const [quickBuyAutoAdd, setQuickBuyAutoAdd] = useState(true);
+
   /* ── UI state ── */
   const [saving, setSaving] = useState(false);
   const [toastMsg, setToastMsg] = useState('');
@@ -777,17 +827,11 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
   const [activeCustIdx, setActiveCustIdx] = useState(-1);
   const showToast = useCallback((msg) => { setToastMsg(msg); setTimeout(() => setToastMsg(''), 3000); }, []);
 
-  /* ── Helper to Open Customer Detail Page (404 Fixed for Electron) ── */
+  /* ── Customer Detail Page Link ── */
   const openCustomerDetail = useCallback((customerId, e) => {
-    if (e) {
-      e.stopPropagation();
-      e.preventDefault();
-    }
+    if (e) { e.stopPropagation(); e.preventDefault(); }
     if (!customerId || customerId === 'CASH_CUSTOMER' || customerId === 'TEMP_ORDER_CUSTOMER') return;
-    
-    // ✅ Static Export Safe Route: /customers/view?id=CUSTOMER_ID
     const url = `/customers/view?id=${encodeURIComponent(customerId)}`;
-    
     if (typeof window !== 'undefined') {
       try {
         const opened = window.open(url, '_blank');
@@ -821,7 +865,16 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     return () => document.removeEventListener('mousedown', h);
   }, []);
 
-  /* ── Firestore listeners ── */
+  /* ── Local Suppliers Initial Load ── */
+  useEffect(() => {
+    if (localDb && localDb.suppliers) {
+      localDb.suppliers.toArray().then(supps => {
+        if (supps && supps.length > 0) setAllSuppliers(supps);
+      }).catch(() => {});
+    }
+  }, []);
+
+  /* ── Firestore Listeners ── */
   useEffect(() => {
     if (!user?.uid) return;
     const unsubs = [];
@@ -853,6 +906,12 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
         creditLimit: c.creditLimit || 0, portalAccessKey: c.portalAccessKey || '', uid: c.uid,
       })));
     }));
+
+    unsubs.push(onSnapshot(query(collection(db, 'suppliers'), where('uid', '==', user.uid)), snap => {
+      if (!isMountedRef.current) return;
+      const data = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+      setAllSuppliers(data);
+    }, () => {}));
 
     unsubs.push(onSnapshot(collection(db, `users/${user.uid}/bankAccounts`), snap => {
       if (!isMountedRef.current) return;
@@ -1014,6 +1073,212 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     return () => { clearTimeout(t1); clearTimeout(t2); };
   }, [invoiceItems]);
 
+  /* ── Quick Buy Action Handlers ── */
+  const openQuickBuy = useCallback((item, needQty = 1) => {
+    if (!item) return;
+    const itemId = item.id || item.itemId;
+    const liveItem = allItems.find(i => i.id === itemId) || item;
+    const lastBP = getLastBatchPrice(itemId, purchaseSources, 'retail');
+    const cost = lastBP?.buyingNet || liveItem.costPrice || liveItem.buyingNetPrice || 0;
+    const sell = lastBP?.original || getOriginalPrice(liveItem, 'retail') || 0;
+
+    setQuickBuyItem(liveItem);
+    setQuickBuyQty(needQty > 0 ? needQty : 1);
+    setQuickBuyCost(cost);
+    setQuickBuySell(sell);
+    setQuickBuySupplier(allSuppliers.length > 0 ? allSuppliers[0].name : 'Cash / Local Supplier');
+    setQuickBuySupplierId(allSuppliers.length > 0 ? allSuppliers[0].id : '');
+    setQuickBuyPayment('cash');
+    setQuickBuyAutoAdd(true);
+  }, [allItems, allSuppliers, purchaseSources]);
+
+  const handleQuickBuySave = async () => {
+    if (!quickBuyItem || quickBuySaving) return;
+    const qtyNum = R2(quickBuyQty);
+    if (qtyNum <= 0) {
+      showToast('⚠️ කරුණාකර වලංගු ප්‍රමාණයක් ඇතුළත් කරන්න');
+      return;
+    }
+
+    setQuickBuySaving(true);
+    try {
+      const now = new Date();
+      const dateStr = now.toISOString();
+      const purchaseId = `purch_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`;
+      const refNo = `QP-${Date.now().toString().slice(-6)}`;
+      
+      const costNum = R2(quickBuyCost);
+      const sellNum = R2(quickBuySell);
+      const totalAmount = R2(qtyNum * costNum);
+
+      const purchaseItemData = {
+        itemId: quickBuyItem.id,
+        name: quickBuyItem.name || quickBuyItem.itemName || '',
+        nameSi: quickBuyItem.sinhalaName || quickBuyItem.nameSi || '',
+        quantity: qtyNum,
+        qty: qtyNum,
+        remainingQty: qtyNum,
+        buyingPrice: costNum,
+        buyingNetPrice: costNum,
+        retailPrice: sellNum,
+        costPrice: costNum,
+        unit: quickBuyItem.packSize || quickBuyItem.uomName || 'unit',
+        totalCost: totalAmount,
+        batchNo: refNo,
+      };
+
+      const purchaseDoc = {
+        id: purchaseId,
+        uid: user.uid,
+        refNo: refNo,
+        supplierName: quickBuySupplier || 'Cash / Local Supplier',
+        supplierId: quickBuySupplierId || 'LOCAL_DIRECT',
+        date: dateStr.split('T')[0],
+        createdAt: dateStr,
+        paymentMethod: quickBuyPayment,
+        paymentStatus: quickBuyPayment === 'credit' ? 'CREDIT' : 'PAID',
+        items: [purchaseItemData],
+        totalAmount: totalAmount,
+        grandTotal: totalAmount,
+        paidAmount: quickBuyPayment === 'credit' ? 0 : totalAmount,
+        balanceAmount: quickBuyPayment === 'credit' ? totalAmount : 0,
+        warehouse: 'Main_Store',
+        createdBy: user.email || 'POS Cashier',
+        isQuickPurchase: true,
+        synced: 0,
+        _synced: false
+      };
+
+      // 1. Local Hard disk save (IndexedDB)
+      if (localDb && localDb.purchases) {
+        await localDb.purchases.put(purchaseDoc);
+      }
+
+      // Update Item in localDb
+      const existingItem = await localDb?.items?.get(quickBuyItem.id);
+      const curStock = Number(existingItem?.stocks?.Main_Store ?? existingItem?.stock ?? existingItem?.currentStock ?? 0);
+      const newStock = R2(curStock + qtyNum);
+
+      const updatedLocalItem = {
+        ...(existingItem || quickBuyItem),
+        stock: newStock,
+        currentStock: newStock,
+        costPrice: costNum > 0 ? costNum : (existingItem?.costPrice || 0),
+        sellingPriceRetail: sellNum > 0 ? sellNum : (existingItem?.sellingPriceRetail || 0),
+        retailPrice: sellNum > 0 ? sellNum : (existingItem?.retailPrice || 0),
+        stocks: {
+          ...(existingItem?.stocks || {}),
+          Main_Store: newStock
+        },
+        updatedAt: dateStr
+      };
+      if (localDb && localDb.items) {
+        await localDb.items.put(updatedLocalItem);
+      }
+
+      // Update supplier debt in localDb if credit purchase
+      if (quickBuyPayment === 'credit' && quickBuySupplierId && localDb?.suppliers) {
+        const supp = await localDb.suppliers.get(quickBuySupplierId);
+        if (supp) {
+          await localDb.suppliers.update(quickBuySupplierId, {
+            currentBalance: R2((supp.currentBalance || supp.balance || 0) + totalAmount),
+            totalPurchases: R2((supp.totalPurchases || 0) + totalAmount),
+            updatedAt: dateStr
+          });
+        }
+      }
+
+      // Update in-memory states
+      setAllItems(prev => prev.map(i => i.id === quickBuyItem.id ? updatedLocalItem : i));
+      const updatedSources = {
+        ...purchaseSources,
+        purchases: [purchaseDoc, ...(purchaseSources.purchases || [])]
+      };
+      setPurchaseSources(updatedSources);
+
+      // Auto add / update into active invoice items
+      if (quickBuyAutoAdd) {
+        const freshBatches = extractBatches(quickBuyItem.id, updatedSources);
+        const iu = getItemAvailableUnits(updatedLocalItem), bu = getBaseUnit(updatedLocalItem) || 'unit';
+        const focusQty = (lineId) => { lastAddedLineIdRef.current = lineId; };
+
+        setInvoiceItems(prev => {
+          if (!Array.isArray(prev)) return prev;
+          const existing = prev.find(i => i && i.itemId === quickBuyItem.id && !i.warrantyCode?.trim());
+          if (existing) {
+            const key = existing.lineId || existing.itemId;
+            focusQty(key);
+            return prev.map(i => i && (i.lineId || i.itemId) === key ? enrichLine({
+              ...i,
+              qty: R2(i.qty + qtyNum),
+              negativeStock: false,
+              sellingPrice: sellNum > 0 ? sellNum : i.sellingPrice,
+              allBatches: freshBatches
+            }) : i);
+          }
+          const wi = getWarrantyInfo(updatedLocalItem);
+          const nid = `${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+          focusQty(nid);
+          return [enrichLine({
+            itemId: updatedLocalItem.id, name: updatedLocalItem.name, nameSi: getSinhala(updatedLocalItem),
+            photoURL: getItemImg(updatedLocalItem), sellingPrice: sellNum, yourPrice: sellNum,
+            discAmount: 0, discountPercent: 0, qty: qtyNum, maxStock: newStock,
+            priceType: 'retail', originalItem: updatedLocalItem, rack: getRack(updatedLocalItem),
+            uom: bu, uomName: bu, availableUnits: iu, uomFactor: 1, warrantyCode: wi.code,
+            warrantyPeriod: wi.period, lineId: nid, allBatches: freshBatches, preferredBatchId: '',
+            manualPriceOverride: false, negativeStock: false
+          }), ...prev];
+        });
+      }
+
+      showToast(`⚡ ${t.quickBuySuccess}`);
+      setQuickBuyItem(null);
+
+      // Background cloud sync
+      (async () => {
+        try {
+          const cloudPurchDoc = {
+            ...purchaseDoc,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp()
+          };
+          delete cloudPurchDoc.synced;
+          delete cloudPurchDoc._synced;
+
+          await setDoc(doc(db, 'purchases', purchaseId), cloudPurchDoc);
+          await updateDoc(doc(db, 'items', quickBuyItem.id), {
+            stock: increment(qtyNum),
+            currentStock: increment(qtyNum),
+            'stocks.Main_Store': increment(qtyNum),
+            retailPrice: sellNum,
+            sellingPriceRetail: sellNum,
+            costPrice: costNum,
+            updatedAt: serverTimestamp()
+          });
+
+          if (quickBuyPayment === 'credit' && quickBuySupplierId) {
+            await updateDoc(doc(db, 'suppliers', quickBuySupplierId), {
+              currentBalance: increment(totalAmount),
+              totalPurchases: increment(totalAmount),
+              updatedAt: serverTimestamp()
+            });
+          }
+
+          if (localDb && localDb.purchases) {
+            await localDb.purchases.update(purchaseId, { synced: 1, _synced: true });
+          }
+        } catch (cloudErr) {
+          console.warn('[POSInvoice] Background Cloud Quick Purchase sync queued:', cloudErr.message);
+        }
+      })();
+    } catch (e) {
+      console.error('[POSInvoice] Quick Purchase error:', e);
+      showToast(`❌ Quick Purchase Error: ${e.message}`);
+    } finally {
+      setQuickBuySaving(false);
+    }
+  };
+
   /* ── Add item ── */
   const addItemToInvoice = useCallback((item) => {
     if (!item?.id) return;
@@ -1021,9 +1286,13 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     const iu = getItemAvailableUnits(item), bu = getBaseUnit(item) || 'unit';
     const pd = calcPricesForUom(item, 'retail', 1);
     const focusQty = (lineId) => { lastAddedLineIdRef.current = lineId; };
+
     if (stockControlEnabled && avail <= 0) {
       const lastBP = getLastBatchPrice(item.id, purchaseSources, 'retail');
-      if (!lastBP) { showToast(`⛔ "${item.name}" stock is 0!`); return; }
+      if (!lastBP) {
+        openQuickBuy(item, 1);
+        return;
+      }
       showToast(`⚠️ "${item.name}" stock 0 — ${t.lastBatchPrice}`);
       setInvoiceItems(prev => {
         if (!Array.isArray(prev)) return prev;
@@ -1050,7 +1319,7 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
       return [enrichLine({ itemId: item.id, name: item.name, nameSi: getSinhala(item), photoURL: getItemImg(item), sellingPrice: pd.sellingPrice, yourPrice: pd.yourPrice, discAmount: pd.discAmount, discountPercent: pd.discountPercent, qty: 1, maxStock: getItemTotalStock(item), priceType: 'retail', originalItem: item, rack: getRack(item), uom: bu, uomName: bu, availableUnits: iu, uomFactor: 1, warrantyCode: wi.code, warrantyPeriod: wi.period, lineId: nid, allBatches: batches, preferredBatchId: '', manualPriceOverride: false, negativeStock: false }), ...prev];
     });
     setItemSearch(''); setShowItemDropdown(false);
-  }, [stockControlEnabled, showToast, purchaseSources, getAvailableStock, getItemTotalStock, enrichLine, t]);
+  }, [stockControlEnabled, showToast, purchaseSources, getAvailableStock, getItemTotalStock, enrichLine, openQuickBuy, t]);
 
   /* ── Barcode ── */
   const handleBarcodeScanned = useCallback((code) => {
@@ -1227,20 +1496,16 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     catch { showToast(t.imageError); }
   };
 
-  /* ══════════════════════════════════════════════════════════════
-     ⚡ OFFLINE-FIRST NEW CUSTOMER CREATE (HARD DISK + CLOUD DUAL-SAVE)
-     ══════════════════════════════════════════════════════════════ */
+  /* ── Offline-First New Customer Creation ── */
   const handleCreateCustomer = async () => {
     if (!newCustomer.name?.trim() || !newCustomer.phone?.trim()) {
       return showToast('⚠️ Name + Phone required');
     }
     setSaving(true);
     try {
-      // 1. Generate standard Firestore Document ID without requiring network call
       const customerId = doc(collection(db, 'customers')).id;
       const now = new Date();
       const timestampIso = now.toISOString();
-
       const customerPayload = {
         id: customerId,
         uid: user.uid,
@@ -1256,12 +1521,10 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
         updatedAt: timestampIso
       };
 
-      // 2. ⚡ Save to PC Hard Disk (IndexedDB / localDb) immediately
       if (localDb && localDb.customers) {
         await localDb.customers.put(customerPayload);
       }
 
-      // 3. ⚡ Update Local State & Select instantly (Cashier never waits!)
       const createdCustObj = { ...customerPayload };
       setAllCustomers(prev => [createdCustObj, ...prev]);
       setSelectedCustomer(createdCustObj);
@@ -1269,13 +1532,11 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
       setNewCustomer({ name: '', phone: '+94', address: '', creditLimit: 0, profilePicture: '' });
       showToast(t.customerCreated);
 
-      // 4. Update Fast LocalStorage Cache
       try {
         const curCache = loadCache(CACHE_KEY_CUSTOMERS) || [];
         saveCache(CACHE_KEY_CUSTOMERS, [createdCustObj, ...curCache]);
-      } catch (cacheErr) {}
+      } catch {}
 
-      // 5. 🌐 Non-blocking Background Cloud Sync to Firestore
       (async () => {
         try {
           const cloudDoc = {
@@ -1289,19 +1550,14 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp()
           };
-
           await setDoc(doc(db, 'customers', customerId), cloudDoc);
-
-          // Mark local hard disk record as synced
           if (localDb && localDb.customers) {
             await localDb.customers.update(customerId, { synced: 1, _synced: true });
           }
         } catch (cloudErr) {
-          // If offline, Firestore local cache handles it or offline queue syncs later
-          console.warn('[POSInvoice] Background Cloud Customer Sync deferred to offline sync:', cloudErr.message);
+          console.warn('[POSInvoice] Background Cloud Customer Sync deferred:', cloudErr.message);
         }
       })();
-
     } catch (e) {
       console.error('[POSInvoice] Offline Customer save error:', e);
       showToast(`❌ Error: ${e.message}`);
@@ -1310,7 +1566,7 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     }
   };
 
-  /* ── Clear form ── */
+  /* ── Clear Form ── */
   const clearForm = useCallback(() => {
     setInvoiceItems([]); setBillDiscountPercent(0); setBillDiscount(0); setExchangeAmount(0); setPayAmount(0);
     setPaymentMethod('cash'); setInvoiceRemark(''); setShowRemarkInput(false); setSelectedCustomer(null);
@@ -1320,13 +1576,10 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     setTimeout(() => { if (itemSearchInputRef.current) itemSearchInputRef.current.focus(); }, 150);
   }, []);
 
-  /* ══════════════════════════════════════════════════════════════
-     ⚡ SAVE INVOICE — ULTRA FAST OPTIMISTIC DUAL-SAVE & INSTANT PRINT
-     ══════════════════════════════════════════════════════════════ */
+  /* ── Save Invoice (Optimistic Dual-Save & Instant Print) ── */
   const handleSaveInvoice = useCallback(async (actionType) => {
     if (!safeInvoiceItems.length || savingRef.current) return;
     
-    // Quick Form Validation
     if (paymentMethod === 'etransfer' && !selectedBankAccountId) {
       return showToast(t.selectBankPlease);
     }
@@ -1335,7 +1588,7 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     }
     savingRef.current = true;
     setSaving(true);
-    // 1. Snapshot State
+
     const snap = snapshotInvoiceState({
       safeInvoiceItems, selectedCustomer, finalNetAmount, payAmount,
       balance, paymentMethod, subTotal, billDiscountPercent, billDiscount,
@@ -1351,7 +1604,7 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     const { isCreditSale, creditAmount, isFullCredit } = getCreditSaleInfo(actualCashReceived, snap.netAmount);
     const deductions = buildDeductionMap(snap.items);
     const batchUpdates = buildBatchUpdateMap(snap.items);
-    // 2. ⚡ INSTANT PRINT TRIGGER (Prints immediately within milliseconds)
+
     if (actionType === 'print' || actionType === 'link') {
       const outputPayload = buildOutputInvoicePayload({
         invoiceId,
@@ -1364,10 +1617,9 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
       });
       setOutputInvoice(outputPayload);
     }
-    // 3. ⚡ INSTANT LOCAL HARD DISK PERSISTENCE (Dexie `WeerakkodiPOS_DB`)
+
     try {
       if (localDb) {
-        // (A) Save Invoice to PC Hard Disk
         const localInvoiceData = {
           id: invoiceId,
           invoiceNo,
@@ -1387,7 +1639,7 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
           updatedAt: timestampStr,
         };
         await localDb.invoices?.put(localInvoiceData);
-        // (B) Deduct stock instantly on PC Hard Disk
+
         if (actionType !== 'draft' && localDb.items) {
           for (const [itemId, qty] of Object.entries(deductions)) {
             const locItem = await localDb.items.get(itemId);
@@ -1402,7 +1654,7 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
             }
           }
         }
-        // (C) Update Customer Balance instantly on PC Hard Disk
+
         if (actionType !== 'draft' && isPersistedCustomer(snap.customer) && snap.balance < -0.01 && localDb.customers) {
           const locCust = await localDb.customers.get(snap.customer.id);
           if (locCust) {
@@ -1413,7 +1665,7 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
             });
           }
         }
-        // (D) Save Cash Transaction to PC Hard Disk
+
         if (actionType !== 'draft' && snap.netAmount > 0 && localDb.cashTransactions) {
           await localDb.cashTransactions.put({
             id: `ctx_${invoiceId}`,
@@ -1434,19 +1686,18 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     } catch (diskErr) {
       console.warn('[POSInvoice] Immediate disk save warning:', diskErr);
     }
-    // 4. ⚡ UI CLEAR & READY FOR NEXT INVOICE (No cashier blocking)
+
     clearForm();
     showToast(`✅ ${t.successMsg}`);
     savingRef.current = false;
     setSaving(false);
-    // 5. 🌐 BACKGROUND FIRESTORE SYNC (Asynchronous non-blocking worker)
+
     (async () => {
       try {
         const fbBatch = writeBatch(db);
         const invDocRef = doc(collection(db, actionType === 'draft' ? 'drafts' : 'invoices'), invoiceId);
         fbBatch.set(invDocRef, buildInvoicePayload({ user, snap, invoiceNo, actionType, mode, isFullCredit }));
         if (actionType !== 'draft') {
-          // Cloud Stock Deductions
           Object.entries(deductions).forEach(([id, qty]) => {
             fbBatch.update(doc(db, 'items', id), {
               stock: increment(-qty),
@@ -1454,15 +1705,12 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
               'stocks.Main_Store': increment(-qty)
             });
           });
-          // Concurrent batch updates
           await applyBatchSourceUpdates(fbBatch, batchUpdates);
-          // Customer balance
           if (isPersistedCustomer(snap.customer) && snap.balance < -0.01) {
             fbBatch.update(doc(db, 'customers', snap.customer.id), {
               currentBalance: increment(Math.abs(snap.balance))
             });
           }
-          // Bank Account Updates
           if (snap.paymentMethod === 'etransfer' && snap.bankAccountId && snap.bankAccount) {
             fbBatch.update(doc(db, `users/${user.uid}/bankAccounts`, snap.bankAccountId), {
               currentBalance: increment(R2(snap.payAmount)),
@@ -1479,7 +1727,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
               invoiceId
             });
           }
-          // Cash Transaction Doc
           if (snap.netAmount > 0) {
             fbBatch.set(
               doc(collection(db, `users/${user.uid}/cashTransactions`)),
@@ -1491,7 +1738,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
           }
         }
         await fbBatch.commit();
-        // Mark local as synced
         if (localDb && localDb.invoices) {
           await localDb.invoices.update(invoiceId, { synced: 1, _synced: true });
         }
@@ -1506,10 +1752,10 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     user, mode, clearForm, showToast, t
   ]);
 
-  /* ── Keyboard shortcuts ── */
+  /* ── Keyboard Shortcuts ── */
   useEffect(() => {
     const h = (e) => {
-      if (showNewCustomerModal || outputInvoice) return;
+      if (showNewCustomerModal || outputInvoice || quickBuyItem) return;
       const isInput = ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target?.tagName);
       if (e.key === 'F1') { e.preventDefault(); if (itemSearchInputRef.current) { itemSearchInputRef.current.focus(); itemSearchInputRef.current.select(); } return; }
       if (e.key === 'F2') { e.preventDefault(); if (selectedCustomer) { setSelectedCustomer(null); setTimeout(() => { if (customerSearchInputRef.current) customerSearchInputRef.current.focus(); }, 100); } else if (customerSearchInputRef.current) { customerSearchInputRef.current.focus(); customerSearchInputRef.current.select(); } return; }
@@ -1527,7 +1773,7 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     };
     window.addEventListener('keydown', h);
     return () => window.removeEventListener('keydown', h);
-  }, [showNewCustomerModal, outputInvoice, selectedCustomer, safeInvoiceItems, finalNetAmount, showItemDropdown, showCustomerDropdown, clearForm, removeItem, showToast, handleSaveInvoice, t]);
+  }, [showNewCustomerModal, outputInvoice, quickBuyItem, selectedCustomer, safeInvoiceItems, finalNetAmount, showItemDropdown, showCustomerDropdown, clearForm, removeItem, showToast, handleSaveInvoice, t]);
 
   const handleItemSearchKeyDown = useCallback((e) => {
     if (e.key === 'ArrowDown') { e.preventDefault(); if (!showItemDropdown && itemSearch) { setShowItemDropdown(true); setActiveItemIdx(0); return; } setActiveItemIdx(prev => Math.min(prev + 1, filteredItems.length - 1)); return; }
@@ -1587,12 +1833,14 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
           {toastMsg}
         </div>
       )}
+
       {!dataReady && (
         <div style={{ textAlign: 'center', padding: 40 }}>
           <div style={{ fontSize: 32, marginBottom: 10 }}>⏳</div>
           <div style={{ color: '#64748b', fontWeight: 'bold' }}>{t.loadingItems}</div>
         </div>
       )}
+
       {outputInvoice && (
         <InvoiceOutputManager
           invoice={outputInvoice}
@@ -1603,6 +1851,7 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
           }}
         />
       )}
+
       {/* Keyboard help bar */}
       <div className="no-print kb-help-bar">
         <span style={{ color: '#fbbf24', fontSize: 11, fontWeight: 900, marginRight: 4 }}>⌨️</span>
@@ -1610,6 +1859,7 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
           <React.Fragment key={k}><span className="kb-help-key">{k}</span><span className="kb-help-desc">{d}</span></React.Fragment>
         ))}
       </div>
+
       {/* HEADER */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, flexWrap: 'wrap', gap: 6 }}>
         <h2 style={{ margin: 0, fontSize: 20 }}>🧾 {t.title}</h2>
@@ -1626,6 +1876,7 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
           {safeInvoiceItems.length > 0 && (<button onClick={clearForm} style={{ background: '#fee2e2', color: '#dc2626', border: 'none', padding: '7px 11px', borderRadius: 6, fontSize: 12, fontWeight: 'bold', cursor: 'pointer' }}>🗑️ <span className="kb-shortcut-badge">F12</span></button>)}
         </div>
       </div>
+
       {/* SCANNER */}
       <div className="no-print" style={{ marginBottom: 10 }}>
         <button onClick={() => setShowScanner(true)} style={{ width: '100%', padding: 14, background: 'linear-gradient(135deg,#22c55e,#16a34a)', color: 'white', border: 'none', borderRadius: 10, fontWeight: 'bold', fontSize: 16, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8 }}>
@@ -1634,6 +1885,7 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
         </button>
       </div>
       <MobileBarcodeScanner isOpen={showScanner} onClose={() => setShowScanner(false)} onScan={handleBarcodeScanned} />
+
       {/* ITEM SEARCH */}
       <div ref={itemSearchContainerRef} className="no-print" style={{ marginBottom: 10, position: 'relative' }}>
         <div style={{ position: 'relative' }}>
@@ -1656,7 +1908,7 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
                 <div key={i.id} ref={isActive ? activeItemRef : null}
                   onTouchEnd={e => { if (itemTouch.isTap()) { e.preventDefault(); addItemToInvoice(i); } }}
                   onClick={() => addItemToInvoice(i)} className={isActive ? 'kb-active-item' : ''}
-                  style={{ ...dropdownRowStyle, opacity: (stockControlEnabled && isOut) ? 0.6 : 1, background: isActive ? '#dbeafe' : isOut ? '#fef2f2' : 'white', borderLeft: isActive ? '4px solid #2563eb' : 'none' }}>
+                  style={{ ...dropdownRowStyle, opacity: (stockControlEnabled && isOut) ? 0.75 : 1, background: isActive ? '#dbeafe' : isOut ? '#fef2f2' : 'white', borderLeft: isActive ? '4px solid #2563eb' : 'none' }}>
                   <img src={getItemImg(i)} alt="" onError={e => onImgErr(e)} style={{ width: 46, height: 46, borderRadius: 8, objectFit: 'cover', border: '1px solid #e2e8f0', flexShrink: 0 }} />
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <div style={{ fontWeight: 600, fontSize: 15, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{isActive && <span style={{ color: '#2563eb', marginRight: 4 }}>▶</span>}{i.name}</div>
@@ -1669,6 +1921,33 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
                     </div>
                     {getRack(i) && <div style={{ fontSize: 11, color: '#e11d48', fontWeight: 'bold', marginTop: 1 }}>📍 {getRack(i)}</div>}
                   </div>
+
+                  {/* ⚡ Quick Purchase Fast Trigger Button */}
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      openQuickBuy(i, 1);
+                    }}
+                    title={t.quickBuy}
+                    style={{
+                      background: '#fef3c7',
+                      color: '#b45309',
+                      border: '1px solid #fde68a',
+                      borderRadius: 6,
+                      padding: '4px 8px',
+                      fontSize: 11,
+                      fontWeight: 800,
+                      cursor: 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 2,
+                      flexShrink: 0
+                    }}
+                  >
+                    ⚡ Buy
+                  </button>
+
                   <span style={{ fontSize: 20, color: isActive ? '#2563eb' : '#cbd5e1', flexShrink: 0 }}>＋</span>
                 </div>
               );
@@ -1679,6 +1958,7 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
           <div style={{ position: 'absolute', width: '100%', background: 'white', border: '1px solid #fecaca', borderRadius: 8, zIndex: 100, padding: 16, textAlign: 'center', color: '#dc2626', fontWeight: 'bold', boxShadow: '0 4px 12px rgba(0,0,0,0.1)' }}>🔍 &quot;{itemSearch}&quot; — {t.noResults}</div>
         )}
       </div>
+
       {/* INVOICE ITEMS */}
       <div style={{ background: 'white', borderRadius: 10, overflow: 'hidden', boxShadow: '0 1px 3px rgba(0,0,0,0.1)', marginBottom: 15 }}>
         {safeInvoiceItems.length === 0 ? (
@@ -1697,6 +1977,7 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
           const batches = item.allBatches || [], allocMap = {};
           (item.batchAllocations || []).forEach(a => { if (a?.batchId) allocMap[a.batchId] = R2((allocMap[a.batchId] || 0) + R2(a.allocatedQty)); });
           const lP = (item.allocatedQty || 0) > 0 ? R2(R2(item.yourPrice) * R2(item.qty) - R2(item.allocatedCostTotal || 0)) : 0;
+
           return (
             <div key={itemKey} style={{ padding: 12, borderBottom: '1px solid #f1f5f9', background: isOver ? '#fef2f2' : item.negativeStock ? '#fffbeb' : 'white' }}>
               {/* Item header */}
@@ -1706,23 +1987,45 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
                   <div style={{ fontWeight: 'bold', fontSize: 16 }}>{item.name}</div>
                   {item.nameSi && <div style={{ fontSize: 13, color: '#1e40af', fontWeight: 500 }}>{item.nameSi}</div>}
                   {item.sourceOrderId && <div style={{ fontSize: 10, color: '#7c3aed', fontWeight: 700, background: '#f3e8ff', padding: '1px 6px', borderRadius: 4, display: 'inline-block', marginTop: 2 }}>📋 {t.orderLabel}</div>}
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap', fontSize: 12 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap', fontSize: 12, marginTop: 2 }}>
                     <StockBadge stock={tsDisplay} uom={currentUom !== 'unit' ? currentUom : null} />
                     {(item.negativeStock || afterBillQty < 0)
                       ? <span style={{ fontSize: 11, fontWeight: 800, color: '#dc2626', background: '#fef2f2', padding: '1px 6px', borderRadius: 4, border: '1px solid #fecaca' }}>📉 -{fmtQ(Math.abs(afterBillQty))}</span>
                       : <span style={{ fontSize: 11, fontWeight: 700, color: '#1d4ed8', background: '#dbeafe', padding: '1px 5px', borderRadius: 4 }}>{t.afterBill}: {fmtQ(afterBillQty)}</span>}
                     {isOver && !item.negativeStock && <span style={{ color: '#dc2626', fontWeight: 'bold', fontSize: 11 }}>⚠️ {t.stockExceeded}</span>}
                     {item.negativeStock && <span style={{ fontSize: 9, fontWeight: 800, color: '#9333ea', background: '#f3e8ff', padding: '1px 5px', borderRadius: 4 }}>{t.lastBatchPrice}</span>}
+                    
+                    {/* Quick Purchase button right on line */}
+                    {(item.negativeStock || tsBase <= 0 || afterBillQty < 0) && (
+                      <button
+                        type="button"
+                        onClick={() => openQuickBuy(item.originalItem || item, Math.max(1, Math.abs(afterBillQty)))}
+                        style={{
+                          background: '#fef3c7',
+                          color: '#b45309',
+                          border: '1px solid #fde68a',
+                          borderRadius: 4,
+                          padding: '1px 6px',
+                          fontSize: 10,
+                          fontWeight: 800,
+                          cursor: 'pointer'
+                        }}
+                      >
+                        ⚡ Buy Stock
+                      </button>
+                    )}
                   </div>
                 </div>
                 <button onClick={() => removeItem(itemKey)} style={{ color: '#ef4444', background: 'none', border: 'none', fontSize: 20, cursor: 'pointer' }}>✕</button>
               </div>
+
               {/* Price type */}
               <div style={{ display: 'flex', gap: 5, marginBottom: 8 }}>
                 {['retail', 'loose', 'wholesale'].map(pt => (
                   <button key={pt} onClick={() => updateItemField(itemKey, 'priceType', pt)} style={{ flex: 1, padding: 6, fontSize: 12, fontWeight: 'bold', borderRadius: 4, border: item.priceType === pt ? '2px solid #3b82f6' : '1px solid #e2e8f0', background: item.priceType === pt ? '#eff6ff' : 'white', color: item.priceType === pt ? '#3b82f6' : '#64748b', cursor: 'pointer' }}>{t[pt]}</button>
                 ))}
               </div>
+
               {/* Unit selector */}
               {baseUomName && (
                 <div className="no-print" style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 10, background: '#f8fafc', padding: 8, borderRadius: 8, border: '1px dashed #cbd5e1' }}>
@@ -1757,6 +2060,7 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
                   </div>
                 </div>
               )}
+
               {/* Batches + Warranty buttons */}
               <div className="no-print" style={{ display: 'flex', gap: 6, marginBottom: 8 }}>
                 <button onClick={() => setBatchVisibility(p => ({ ...p, [itemKey]: !p[itemKey] }))} style={{ flex: 1, padding: '6px 10px', background: isBV ? '#dbeafe' : '#f8fafc', color: isBV ? '#1d4ed8' : '#64748b', border: `1px solid ${isBV ? '#93c5fd' : '#e2e8f0'}`, borderRadius: 6, fontSize: 12, fontWeight: 'bold', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
@@ -1767,6 +2071,7 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
                   <span>🛡️</span><span>{t.warrantyDetails}</span>
                 </button>
               </div>
+
               {/* Batches panel */}
               {isBV && (
                 <div style={{ marginBottom: 8, padding: 8, background: '#f0f9ff', borderRadius: 8, border: '1px solid #bae6fd', maxHeight: 260, overflowY: 'auto' }}>
@@ -1778,6 +2083,7 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
                     ))}
                 </div>
               )}
+
               {/* Warranty panel */}
               {isWV && (
                 <div style={{ marginBottom: 8, padding: 8, background: '#fffbeb', borderRadius: 6, border: '1px solid #fde68a' }}>
@@ -1788,12 +2094,14 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
                   {calcWarrantyExpiry(item.warrantyPeriod) && <div style={{ marginTop: 4, fontSize: 10, color: '#16a34a', fontWeight: 'bold', textAlign: 'center' }}>✅ {t.warrantyExpires}: {calcWarrantyExpiry(item.warrantyPeriod)}</div>}
                 </div>
               )}
+
               {/* Price inputs */}
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8, marginBottom: 8 }}>
                 <div><label style={{ fontSize: 11, color: '#64748b' }}>{t.sellingPrice}</label><input type="number" inputMode="decimal" value={item.sellingPrice} onChange={e => updateItemField(itemKey, 'sellingPrice', e.target.value)} onFocus={onFocusSel} tabIndex={-1} style={{ width: '100%', minWidth: 0, textAlign: 'right', padding: '6px 8px', borderRadius: 4, border: '1px solid #e2e8f0', fontSize: 14, boxSizing: 'border-box', fontWeight: 'bold', height: 38 }} /></div>
                 <div><label style={{ fontSize: 11, color: '#f59e0b', fontWeight: 'bold' }}>{t.discPct}</label><input type="number" inputMode="decimal" value={item.discountPercent} onChange={e => updateItemField(itemKey, 'discountPercent', e.target.value)} onFocus={onFocusSel} tabIndex={-1} style={{ width: '100%', minWidth: 0, textAlign: 'right', padding: '6px 8px', borderRadius: 4, border: '2px solid #fcd34d', fontSize: 14, boxSizing: 'border-box', fontWeight: 'bold', background: '#fffbeb', color: '#b45309', height: 38 }} /></div>
                 <div><label style={{ fontSize: 11, color: '#f59e0b', fontWeight: 'bold' }}>{t.discAmt}</label><input type="number" inputMode="decimal" value={item.discAmount} onChange={e => updateItemField(itemKey, 'discAmount', e.target.value)} onFocus={onFocusSel} tabIndex={-1} style={{ width: '100%', minWidth: 0, textAlign: 'right', padding: '6px 8px', borderRadius: 4, border: '2px solid #fcd34d', fontSize: 14, boxSizing: 'border-box', fontWeight: 'bold', background: '#fffbeb', color: '#b45309', height: 38 }} /></div>
               </div>
+
               {/* Your price + qty */}
               <div style={{ display: 'grid', gridTemplateColumns: isSmallMobile ? '1fr' : 'minmax(0,1.4fr) minmax(0,0.8fr)', gap: 8, marginBottom: 8, alignItems: 'end' }}>
                 <div style={{ minWidth: 0 }}>
@@ -1812,6 +2120,7 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
                   </div>
                 </div>
               </div>
+
               {/* Line total */}
               <div style={{ textAlign: 'right' }}>
                 <span style={{ fontWeight: 'bold', fontSize: 18, color: '#1e40af' }}>{t.lineTotal}: Rs. {R2(item.lineTotal).toFixed(2)}</span>
@@ -1828,13 +2137,14 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
           );
         })}
       </div>
+
       {/* CUSTOMER SECTION WITH CLICK-TO-PROFILE */}
       <div className="no-print" style={{ background: 'white', padding: 12, borderRadius: 10, marginBottom: 15 }}>
         <div style={{ fontSize: 14, fontWeight: 'bold', color: '#64748b', marginBottom: 5 }}>{t.customer} <span className="kb-shortcut-badge">F2</span></div>
         {selectedCustomer ? (
           <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
             <img src={getCustImg(selectedCustomer)} alt="" onError={e => onImgErr(e, 'a')} onClick={() => { const img = getCustImg(selectedCustomer); if (img !== DA) setPopupImage(img); }} style={{ width: 60, height: 60, borderRadius: '50%', objectFit: 'cover', border: '3px solid #3b82f6', cursor: 'pointer', flexShrink: 0 }} />
-            <div style={{ flex: 1, minWidth: 0 }}>              {/* ✅ CLICKABLE CUSTOMER NAME THAT OPENS /customers/[id]/CustomerDetailClient.jsx */}
+            <div style={{ flex: 1, minWidth: 0 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                 <div
                   onClick={(e) => isPersistedCustomer(selectedCustomer) && openCustomerDetail(selectedCustomer.id, e)}
@@ -1981,9 +2291,7 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
         )}
       </div>
 
-      {/* ══════════════════════════════════════════════════════════
-         TOTALS SECTION
-         ══════════════════════════════════════════════════════════ */}
+      {/* TOTALS SECTION */}
       <div style={{ background: 'white', padding: 15, borderRadius: 10, boxShadow: '0 1px 3px rgba(0,0,0,0.1)' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 15, marginBottom: 6 }}>
           <span>{t.grossTotal}</span>
@@ -2137,8 +2445,200 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
       </div>
 
       {/* ══════════════════════════════════════════════════════════
-         OFFLINE-FIRST NEW CUSTOMER MODAL
-         ══════════════════════════════════════════════════════════ */}
+          ⚡ FAST STOCK-IN / QUICK PURCHASE MODAL
+          ══════════════════════════════════════════════════════════ */}
+      {quickBuyItem && (
+        <div className="no-print" style={{ position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.65)', backdropFilter: 'blur(3px)', zIndex: 10003, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}>
+          <div style={{ background: 'white', borderRadius: 16, width: '100%', maxWidth: 440, overflow: 'hidden', boxShadow: '0 20px 25px -5px rgba(0,0,0,0.3)', border: '1px solid #e2e8f0' }}>
+            
+            {/* Modal Header */}
+            <div style={{ background: 'linear-gradient(135deg, #d97706, #b45309)', padding: '14px 18px', color: 'white', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <span style={{ fontSize: 20 }}>⚡</span>
+                <div>
+                  <h3 style={{ margin: 0, fontSize: 15, fontWeight: 900 }}>{t.quickPurchaseTitle}</h3>
+                  <div style={{ fontSize: 12, color: '#fef3c7', fontWeight: 600 }}>{quickBuyItem.name || quickBuyItem.itemName}</div>
+                </div>
+              </div>
+              <button 
+                onClick={() => setQuickBuyItem(null)} 
+                style={{ background: 'rgba(255,255,255,0.2)', border: 'none', color: 'white', borderRadius: 6, width: 28, height: 28, cursor: 'pointer', fontSize: 14, fontWeight: 'bold' }}
+              >
+                ✕
+              </button>
+            </div>
+
+            {/* Modal Body */}
+            <div style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 12 }}>
+              
+              {/* Supplier Selection */}
+              <div>
+                <label style={{ fontSize: 11, fontWeight: 800, color: '#475569', display: 'block', marginBottom: 4 }}>
+                  {t.supplierName}
+                </label>
+                <select
+                  value={quickBuySupplierId}
+                  onChange={(e) => {
+                    const supp = allSuppliers.find(s => s.id === e.target.value);
+                    if (supp) {
+                      setQuickBuySupplierId(supp.id);
+                      setQuickBuySupplier(supp.name);
+                    } else {
+                      setQuickBuySupplierId('');
+                      setQuickBuySupplier('Cash / Local Supplier');
+                    }
+                  }}
+                  style={{ width: '100%', padding: '10px 12px', borderRadius: 8, border: '1px solid #cbd5e1', fontSize: 13, background: '#f8fafc', fontWeight: 600, boxSizing: 'border-box' }}
+                >
+                  <option value="">Cash / Local Supplier (සාමාන්‍ය)</option>
+                  {allSuppliers.map(s => (
+                    <option key={s.id} value={s.id}>{s.name} {s.phone ? `(${s.phone})` : ''}</option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Quantity, Cost and Retail Price Inputs */}
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8 }}>
+                <div>
+                  <label style={{ fontSize: 11, fontWeight: 800, color: '#475569', display: 'block', marginBottom: 4 }}>
+                    {t.purchaseQty}
+                  </label>
+                  <input 
+                    type="number"
+                    min="1"
+                    step="any"
+                    value={quickBuyQty}
+                    onChange={(e) => setQuickBuyQty(Math.max(1, R2(e.target.value)))}
+                    onFocus={onFocusSel}
+                    style={{ width: '100%', padding: 10, borderRadius: 8, border: '2px solid #f59e0b', fontSize: 15, fontWeight: 'bold', textAlign: 'center', boxSizing: 'border-box' }}
+                  />
+                </div>
+
+                <div>
+                  <label style={{ fontSize: 11, fontWeight: 800, color: '#b45309', display: 'block', marginBottom: 4 }}>
+                    {t.buyingCost}
+                  </label>
+                  <input 
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    value={quickBuyCost}
+                    onChange={(e) => setQuickBuyCost(R2(e.target.value))}
+                    onFocus={onFocusSel}
+                    style={{ width: '100%', padding: 10, borderRadius: 8, border: '1px solid #cbd5e1', fontSize: 14, fontWeight: 'bold', textAlign: 'right', color: '#b45309', background: '#fffbeb', boxSizing: 'border-box' }}
+                  />
+                </div>
+
+                <div>
+                  <label style={{ fontSize: 11, fontWeight: 800, color: '#15803d', display: 'block', marginBottom: 4 }}>
+                    {t.sellingPriceNew}
+                  </label>
+                  <input 
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    value={quickBuySell}
+                    onChange={(e) => setQuickBuySell(R2(e.target.value))}
+                    onFocus={onFocusSel}
+                    style={{ width: '100%', padding: 10, borderRadius: 8, border: '1px solid #cbd5e1', fontSize: 14, fontWeight: 'bold', textAlign: 'right', color: '#15803d', background: '#f0fdf4', boxSizing: 'border-box' }}
+                  />
+                </div>
+              </div>
+
+              {/* Total & Payment Method Card */}
+              <div style={{ background: '#fef3c7', padding: '10px 14px', borderRadius: 10, border: '1px solid #fde68a', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <div>
+                  <div style={{ fontSize: 11, fontWeight: 800, color: '#92400e' }}>{t.totalCost}</div>
+                  <div style={{ fontSize: 17, fontWeight: 900, color: '#78350f' }}>
+                    Rs. {fmt(quickBuyQty * quickBuyCost)}
+                  </div>
+                </div>
+
+                <div style={{ display: 'flex', gap: 4, background: 'white', padding: 3, borderRadius: 6, border: '1px solid #cbd5e1' }}>
+                  <button
+                    type="button"
+                    onClick={() => setQuickBuyPayment('cash')}
+                    style={{
+                      padding: '4px 8px',
+                      fontSize: 11,
+                      fontWeight: 800,
+                      borderRadius: 4,
+                      border: 'none',
+                      cursor: 'pointer',
+                      background: quickBuyPayment === 'cash' ? '#d97706' : 'transparent',
+                      color: quickBuyPayment === 'cash' ? 'white' : '#64748b'
+                    }}
+                  >
+                    {t.cashPurchase}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setQuickBuyPayment('credit')}
+                    style={{
+                      padding: '4px 8px',
+                      fontSize: 11,
+                      fontWeight: 800,
+                      borderRadius: 4,
+                      border: 'none',
+                      cursor: 'pointer',
+                      background: quickBuyPayment === 'credit' ? '#d97706' : 'transparent',
+                      color: quickBuyPayment === 'credit' ? 'white' : '#64748b'
+                    }}
+                  >
+                    {t.creditPurchase}
+                  </button>
+                </div>
+              </div>
+
+              {/* Auto Add to Bill Checkbox */}
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, fontWeight: 700, color: '#334155', cursor: 'pointer', userSelect: 'none' }}>
+                <input 
+                  type="checkbox" 
+                  checked={quickBuyAutoAdd} 
+                  onChange={(e) => setQuickBuyAutoAdd(e.target.checked)} 
+                  style={{ width: 16, height: 16 }}
+                />
+                <span>{t.autoAddToBill}</span>
+              </label>
+
+              {/* Modal Buttons */}
+              <div style={{ display: 'flex', gap: 10, marginTop: 4 }}>
+                <button
+                  type="button"
+                  onClick={() => setQuickBuyItem(null)}
+                  style={{ flex: 1, padding: 12, background: '#f1f5f9', border: 'none', borderRadius: 8, cursor: 'pointer', fontSize: 13, fontWeight: 'bold', color: '#64748b' }}
+                >
+                  {t.cancel}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleQuickBuySave}
+                  disabled={quickBuySaving}
+                  style={{
+                    flex: 1.5,
+                    padding: 12,
+                    background: quickBuySaving ? '#cbd5e1' : 'linear-gradient(135deg, #d97706, #b45309)',
+                    color: 'white',
+                    border: 'none',
+                    borderRadius: 8,
+                    cursor: quickBuySaving ? 'not-allowed' : 'pointer',
+                    fontSize: 13,
+                    fontWeight: 900,
+                    boxShadow: '0 4px 10px rgba(217, 119, 6, 0.3)'
+                  }}
+                >
+                  {quickBuySaving ? '⏳ සුරැකෙමින්...' : `⚡ ${t.savePurchase}`}
+                </button>
+              </div>
+
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ══════════════════════════════════════════════════════════
+          OFFLINE-FIRST NEW CUSTOMER MODAL
+          ══════════════════════════════════════════════════════════ */}
       {showNewCustomerModal && (
         <div className="no-print" style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.5)', zIndex: 10002, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 20 }}>
           <div style={{ background: 'white', padding: 20, borderRadius: 16, width: '100%', maxWidth: 380, maxHeight: '90vh', overflowY: 'auto', boxShadow: '0 10px 25px rgba(0,0,0,0.2)' }}>
