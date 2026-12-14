@@ -1,20 +1,9 @@
 'use client';
-// components/SyncButton.jsx · v4.5 (Universal Multi-Tenant Cloud Pull & Auto Single JSON Sync)
-// 🛡️ Multi-collection alias scanner
-// 📄 Auto-saves ALL system records to ONE Universal JSON File on Hard Disk
-// 🔄 Continuous Auto-Sync + Instant Floating Action Bar
+// components/SyncButton.jsx · v4.6 (Secure Tenant-Isolated Auto Upload & Continuous Single JSON Save)
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { db, auth, getDb, app } from '@/lib/firebase';
-import {
-  collection,
-  doc,
-  setDoc,
-  getDocs,
-  query,
-  where,
-  getFirestore,
-} from 'firebase/firestore';
+import { collection, doc, setDoc, getDocs, query, where, getFirestore } from 'firebase/firestore';
 import localDb from '@/lib/localDb';
 import { onAuthStateChanged } from 'firebase/auth';
 import { autoSaveSingleJsonDebounced, saveAllRecordsToSingleJson } from '@/lib/universalJsonStore';
@@ -29,29 +18,18 @@ const getSafeFirestoreDb = () => {
   return db || null;
 };
 
-// Clean Firestore Timestamp objects into pure JSON/ISO strings for IndexedDB
 const sanitizeForDexie = (data) => {
   if (!data || typeof data !== 'object') return data;
   const clean = Array.isArray(data) ? [] : {};
-
   for (const [key, val] of Object.entries(data)) {
     if (val === undefined || typeof val === 'function' || typeof val === 'symbol') continue;
-
     if (val && typeof val === 'object') {
-      if (typeof val.toDate === 'function') {
-        clean[key] = val.toDate().toISOString();
-      } else if (val.seconds !== undefined) {
-        clean[key] = new Date(val.seconds * 1000).toISOString();
-      } else if (val._seconds !== undefined) {
-        clean[key] = new Date(val._seconds * 1000).toISOString();
-      } else if (val instanceof Date) {
-        clean[key] = val.toISOString();
-      } else {
-        clean[key] = sanitizeForDexie(val);
-      }
-    } else {
-      clean[key] = val;
-    }
+      if (typeof val.toDate === 'function') clean[key] = val.toDate().toISOString();
+      else if (val.seconds !== undefined) clean[key] = new Date(val.seconds * 1000).toISOString();
+      else if (val._seconds !== undefined) clean[key] = new Date(val._seconds * 1000).toISOString();
+      else if (val instanceof Date) clean[key] = val.toISOString();
+      else clean[key] = sanitizeForDexie(val);
+    } else clean[key] = val;
   }
   return clean;
 };
@@ -95,43 +73,21 @@ const safeBulkPut = async (table, records) => {
     await table.bulkPut(records);
   } catch (err) {
     for (const rec of records) {
-      try {
-        await table.put(rec);
-      } catch (e) {
-        const { id, ...rest } = rec;
-        try {
-          await table.add(rest);
-        } catch (e2) {}
-      }
+      try { await table.put(rec); } catch (e) {}
     }
   }
 };
 
-// Multi-Collection Aliases
 const TARGET_DEFINITIONS = [
   { key: 'items', firestoreCols: ['items', 'products'], localKeys: ['items', 'products'] },
   { key: 'customers', firestoreCols: ['customers'], localKeys: ['customers'] },
-  {
-    key: 'customerLoans',
-    firestoreCols: ['customerLoans', 'customer_loans', 'loans', 'debts'],
-    localKeys: ['customerLoans', 'customer_loans', 'loans', 'debts'],
-  },
-  {
-    key: 'customerTransactions',
-    firestoreCols: ['customerTransactions', 'customer_transactions', 'transactions'],
-    localKeys: ['customerTransactions', 'customer_transactions', 'transactions', 'cashTransactions'],
-  },
-  {
-    key: 'payments',
-    firestoreCols: ['customerPayments', 'payments', 'creditPayments', 'settlements'],
-    localKeys: ['customerPayments', 'customer_payments', 'payments', 'creditPayments', 'settlements'],
-  },
+  { key: 'customerLoans', firestoreCols: ['customerLoans', 'customer_loans', 'loans'], localKeys: ['customerLoans', 'customer_loans', 'loans'] },
+  { key: 'customerTransactions', firestoreCols: ['customerTransactions', 'transactions'], localKeys: ['customerTransactions', 'transactions'] },
+  { key: 'payments', firestoreCols: ['customerPayments', 'payments'], localKeys: ['customerPayments', 'payments'] },
   { key: 'invoices', firestoreCols: ['invoices', 'sales'], localKeys: ['invoices', 'sales'] },
-  { key: 'returns', firestoreCols: ['returns', 'salesReturns', 'sales_returns'], localKeys: ['returns'] },
+  { key: 'returns', firestoreCols: ['returns', 'salesReturns'], localKeys: ['returns'] },
   { key: 'purchases', firestoreCols: ['purchases', 'grn'], localKeys: ['purchases', 'grn'] },
-  { key: 'purchaseReturns', firestoreCols: ['purchase-returns', 'purchaseReturns'], localKeys: ['purchase-returns', 'purchaseReturns'] },
   { key: 'suppliers', firestoreCols: ['suppliers', 'vendors'], localKeys: ['suppliers', 'vendors'] },
-  { key: 'cashTransactions', firestoreCols: ['cashTransactions', 'cash_transactions'], localKeys: ['cashTransactions'] },
   { key: 'bankAccounts', firestoreCols: ['bankAccounts', 'bank_accounts'], localKeys: ['bankAccounts'] },
 ];
 
@@ -148,18 +104,15 @@ export default function SyncButton() {
 
   useEffect(() => {
     if (typeof window !== 'undefined') {
-      if (window.__SYNC_BTN_MOUNTED__) {
-        setIsDuplicate(true);
-      } else {
-        window.__SYNC_BTN_MOUNTED__ = true;
-      }
+      if (window.__SYNC_BTN_MOUNTED__) setIsDuplicate(true);
+      else window.__SYNC_BTN_MOUNTED__ = true;
     }
     return () => {
       if (typeof window !== 'undefined' && !isDuplicate) window.__SYNC_BTN_MOUNTED__ = false;
     };
   }, [isDuplicate]);
 
-  // Position Dragging
+  // Floating Position
   const [position, setPosition] = useState({ x: null, y: null });
   const [isDragging, setIsDragging] = useState(false);
   const dragStartRef = useRef({ x: 0, y: 0 });
@@ -188,13 +141,13 @@ export default function SyncButton() {
     return () => unsub();
   }, [isDuplicate]);
 
-  const activeUid = fbUser?.uid || auth?.currentUser?.uid || 'local_user';
+  const activeUid = fbUser?.uid || auth?.currentUser?.uid || null;
 
-  // 1. UNIVERSAL DOWNLOAD CLOUD -> LOCAL PC HARD DISK + SINGLE JSON
+  // 1. PULL CLOUD -> LOCAL PC HARD DISK + SINGLE JSON
   const downloadCloudToLocal = useCallback(
     async (forcedUid) => {
-      const uidToUse = String(forcedUid || activeUid || 'local_user').trim();
-      if (!navigator.onLine || !localDb) return { success: false, total: 0 };
+      const uidToUse = String(forcedUid || activeUid || '').trim();
+      if (!uidToUse || !navigator.onLine || !localDb) return { success: false, total: 0 };
 
       const firestore = getSafeFirestoreDb();
       if (!firestore) return { success: false, total: 0 };
@@ -219,22 +172,6 @@ export default function SyncButton() {
               if (!docsMap.has(d.id)) docsMap.set(d.id, d.data());
             });
           } catch (e) {}
-        }
-
-        if (target.key === 'customerTransactions') {
-          try {
-            const custQ = query(collection(firestore, 'customers'), where('uid', '==', uidToUse));
-            const cSnap = await getDocs(custQ);
-            for (const cDoc of cSnap.docs) {
-              try {
-                const subQ = collection(firestore, 'customers', cDoc.id, 'transactions');
-                const subSnap = await getDocs(subQ);
-                subSnap.docs.forEach((sDoc) => {
-                  if (!docsMap.has(sDoc.id)) docsMap.set(sDoc.id, { ...sDoc.data(), customerId: cDoc.id });
-                });
-              } catch (se) {}
-            }
-          } catch (ce) {}
         }
 
         const docsToSave = [];
@@ -262,7 +199,7 @@ export default function SyncButton() {
         }
       }
 
-      // Auto-save to Single JSON immediately
+      // Auto-save to Single JSON immediately after pull
       try {
         await saveAllRecordsToSingleJson(uidToUse, fbUser?.email || null);
       } catch {}
@@ -274,7 +211,7 @@ export default function SyncButton() {
 
   // 2. AUTO-UPLOAD LOCAL -> CLOUD & AUTO UPDATE SINGLE JSON
   const autoUploadLocalToCloud = useCallback(async () => {
-    if (isSyncingRef.current) return;
+    if (isSyncingRef.current || !activeUid) return;
     if (Date.now() < quotaCooldownRef.current) return;
     if (!navigator.onLine || !localDb) return;
 
@@ -301,9 +238,10 @@ export default function SyncButton() {
           continue;
         }
 
+        // STRICT TENANT FILTER: Only process records of the currently logged-in user
         const unsynced = allLocal.filter(
           (r) =>
-            (String(r.uid || r.userId || '').trim() === activeUid || !r.uid || r.uid === 'local_user') &&
+            (String(r.uid || r.userId || '').trim() === activeUid) &&
             (r._synced === false || r.synced === 0 || !r.synced)
         );
 
@@ -350,7 +288,7 @@ export default function SyncButton() {
 
       setPendingCount(totalUnsynced);
 
-      // Auto update Single JSON on Hard Disk
+      // Continuous sync back into Single JSON file on Hard Disk
       if (uploadedCount > 0 || totalUnsynced > 0) {
         try {
           autoSaveSingleJsonDebounced(activeUid, fbUser?.email || null, 1500);
@@ -362,9 +300,8 @@ export default function SyncButton() {
     }
   }, [activeUid, fbUser]);
 
-  // Sync Loop
   useEffect(() => {
-    if (isDuplicate) return;
+    if (isDuplicate || !activeUid) return;
     autoUploadLocalToCloud();
     const interval = setInterval(() => autoUploadLocalToCloud(), 12000);
 
@@ -382,12 +319,16 @@ export default function SyncButton() {
   }, [autoUploadLocalToCloud, downloadCloudToLocal, isDuplicate, activeUid]);
 
   const handleOnlyDownloadCloud = async () => {
+    if (!activeUid) {
+      alert('❌ කරුණාකර පළමුව Log වන්න.');
+      return;
+    }
     setSyncing(true);
     setStatusMsg('📥 Cloud -> PC බාගත වෙමින් පවතී...');
     try {
       const res = await downloadCloudToLocal(activeUid);
       setStatusMsg(`✅ Records ${res.total}ක් PC Hard Disk + Single JSON එකට Save විය!`);
-      alert(`🎉 බාගත කිරීම සාර්ථකයි!\n\n☁️ Cloud දත්ත සහ Local Records ${res.total}ක් PC Hard Disk හි Single JSON ගොනුවට සාර්ථකව Save විය.`);
+      alert(`🎉 බාගත කිරීම සාර්ථකයි!\n\n☁️ Cloud දත්ත Records ${res.total}ක් PC Hard Disk හි Single JSON ගොනුවට සාර්ථකව Save විය.`);
     } catch (e) {
       alert('Download දෝෂයක්: ' + (e?.message || e));
     } finally {
@@ -396,7 +337,7 @@ export default function SyncButton() {
     }
   };
 
-  // Dragging Handlers
+  // Pointer drag events
   const handlePointerDown = (e) => {
     if (e.button !== undefined && e.button !== 0) return;
     const clientX = e.touches ? e.touches[0].clientX : e.clientX;
@@ -433,76 +374,20 @@ export default function SyncButton() {
     };
   }, [isDragging, position, isDuplicate]);
 
-  if (isDuplicate || position.x === null || position.y === null) return null;
+  if (isDuplicate || position.x === null || position.y === null || !activeUid) return null;
   const isTopHalf = position.y < (typeof window !== 'undefined' ? window.innerHeight / 2 : 400);
 
   return (
-    <div
-      style={{
-        position: 'fixed',
-        left: `${position.x}px`,
-        top: `${position.y}px`,
-        zIndex: 9999,
-        userSelect: 'none',
-        touchAction: 'none',
-      }}
-    >
+    <div style={{ position: 'fixed', left: `${position.x}px`, top: `${position.y}px`, zIndex: 9999, userSelect: 'none', touchAction: 'none' }}>
       {statusMsg && (
-        <div
-          style={{
-            position: 'absolute',
-            [isTopHalf ? 'top' : 'bottom']: '55px',
-            right: '0',
-            backgroundColor: '#1e293b',
-            color: '#fff',
-            padding: '8px 14px',
-            borderRadius: '8px',
-            fontSize: '13px',
-            whiteSpace: 'nowrap',
-            boxShadow: '0 4px 12px rgba(0,0,0,0.2)',
-          }}
-        >
+        <div style={{ position: 'absolute', [isTopHalf ? 'top' : 'bottom']: '55px', right: '0', backgroundColor: '#1e293b', color: '#fff', padding: '8px 14px', borderRadius: '8px', fontSize: '13px', whiteSpace: 'nowrap', boxShadow: '0 4px 12px rgba(0,0,0,0.2)' }}>
           {statusMsg}
         </div>
       )}
 
       {showMenu && (
-        <div
-          style={{
-            position: 'absolute',
-            [isTopHalf ? 'top' : 'bottom']: '55px',
-            right: '0',
-            backgroundColor: '#ffffff',
-            borderRadius: '12px',
-            boxShadow: '0 10px 25px rgba(0,0,0,0.25)',
-            padding: '8px',
-            minWidth: '260px',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: '6px',
-          }}
-        >
-          <button
-            onClick={() => {
-              setShowMenu(false);
-              handleOnlyDownloadCloud();
-            }}
-            disabled={syncing}
-            style={{
-              padding: '10px 14px',
-              backgroundColor: '#0284c7',
-              color: '#fff',
-              border: 'none',
-              borderRadius: '8px',
-              fontWeight: '600',
-              cursor: 'pointer',
-              textAlign: 'left',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              fontSize: '13px',
-            }}
-          >
+        <div style={{ position: 'absolute', [isTopHalf ? 'top' : 'bottom']: '55px', right: '0', backgroundColor: '#ffffff', borderRadius: '12px', boxShadow: '0 10px 25px rgba(0,0,0,0.25)', padding: '8px', minWidth: '260px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+          <button onClick={() => { setShowMenu(false); handleOnlyDownloadCloud(); }} disabled={syncing} style={{ padding: '10px 14px', backgroundColor: '#0284c7', color: '#fff', border: 'none', borderRadius: '8px', fontWeight: '600', cursor: 'pointer', textAlign: 'left', display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '13px' }}>
             <span>📥 Pull Cloud Data to PC</span>
             <small style={{ opacity: 0.85 }}>Cloud ➔ PC</small>
           </button>
@@ -512,9 +397,7 @@ export default function SyncButton() {
       <div
         onMouseDown={handlePointerDown}
         onTouchStart={handlePointerDown}
-        onClick={() => {
-          if (!hasDraggedRef.current) setShowMenu(!showMenu);
-        }}
+        onClick={() => { if (!hasDraggedRef.current) setShowMenu(!showMenu); }}
         style={{
           backgroundColor: pendingCount > 0 ? '#f59e0b' : '#10b981',
           color: '#ffffff',
