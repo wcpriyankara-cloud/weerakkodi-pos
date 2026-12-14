@@ -2,7 +2,7 @@
 
 // src/components/Suppliers.jsx
 // ═══════════════════════════════════════════════════════════════
-// v2.1 — Next.js App Router Compatible + Accurate Supplier Debt Calculations
+// v2.2 — Next.js App Router + Multi-user Data Security + Debt Calculations
 // ═══════════════════════════════════════════════════════════════
 
 import React, {
@@ -13,9 +13,9 @@ import { db, auth } from "@/lib/firebase";
 import { getAuth, onAuthStateChanged } from "firebase/auth";
 import { localDb, ensureDbOpen } from "@/lib/localDb";
 import {
-  collection, addDoc, updateDoc, deleteDoc, doc,
+  collection, doc, setDoc, updateDoc, deleteDoc,
   getDocs, onSnapshot, query, where,
-  Timestamp, runTransaction, serverTimestamp
+  serverTimestamp
 } from "firebase/firestore";
 
 // ═══════════════════════════════════════════════════════════
@@ -31,7 +31,7 @@ const PAY_METHODS = [
 ];
 
 // ═══════════════════════════════════════════════════════════
-// HELPERS (ACCURATE DEBT CALCULATIONS)
+// HELPERS
 // ═══════════════════════════════════════════════════════════
 const getSupBal = (s) => {
   if (!s) return 0;
@@ -56,15 +56,6 @@ const getTS = (d) => {
   return 0;
 };
 
-const fmtPhone = (p) => {
-  if (!p) return null;
-  let c = p.replace(/\D/g, "");
-  if (c.startsWith("0094")) c = c.slice(2);
-  c = c.replace(/^0+/, "");
-  if (!c.startsWith("94")) c = "94" + c;
-  return (c.length >= 11 && c.length <= 12) ? c : null;
-};
-
 const valAmt = (v) => {
   const n = parseFloat(v);
   if (isNaN(n) || v === "") return "Invalid";
@@ -73,53 +64,32 @@ const valAmt = (v) => {
   return null;
 };
 
-const compress = (file) => new Promise((res, rej) => {
-  const r = new FileReader();
-  r.onload = (e) => {
-    const img = new Image();
-    img.onload = () => {
-      const c = document.createElement("canvas");
-      let w = img.width, h = img.height;
-      const sc = Math.min(150 / w, 150 / h, 1);
-      w = Math.round(w * sc); h = Math.round(h * sc);
-      c.width = w; c.height = h;
-      const ctx = c.getContext("2d");
-      ctx.fillStyle = "#FFF"; ctx.fillRect(0, 0, w, h);
-      ctx.drawImage(img, 0, 0, w, h);
-      res(c.toDataURL("image/jpeg", 0.5));
-    };
-    img.onerror = () => rej();
-    img.src = e.target.result;
-  };
-  r.onerror = () => rej();
-  r.readAsDataURL(file);
-});
-
-const pubLink = (id) => {
-  const base = typeof window !== 'undefined' ? window.location.origin : '';
-  return `${base}/public/supplier/${id}`;
-};
-
 const fmtCur = (v) => `Rs. ${(parseFloat(v) || 0).toLocaleString("en-LK", { minimumFractionDigits: 0, maximumFractionDigits: 2 })}`;
 
 // ═══════════════════════════════════════════════════════════
-// REPAIR / RECALCULATE SUPPLIER DEBTS FROM INVOICES
+// REPAIR / RECALCULATE SUPPLIER DEBTS (USER-SCOPED)
 // ═══════════════════════════════════════════════════════════
 const repairFromPurchaseInvoices = async (userUid) => {
+  if (!userUid) {
+    alert("❌ කරුණාකර පළමුව Log වන්න.");
+    return;
+  }
+
   try {
     await ensureDbOpen();
-    console.log("🔧 Repairing supplier debt balances...");
-    
-    // Fetch local and remote purchase invoices
+    console.log("🔧 Repairing supplier debt balances for user:", userUid);
+
+    // Fetch user-only invoices
     let allInvoices = [];
     for (const colName of PURCHASE_COLLECTIONS) {
       if (localDb[colName]) {
         const localInvs = await localDb[colName].toArray();
-        allInvoices.push(...localInvs);
+        allInvoices.push(...localInvs.filter(inv => inv.userId === userUid));
       }
       if (navigator.onLine && db) {
         try {
-          const invSnap = await getDocs(collection(db, colName));
+          const q = query(collection(db, colName), where("userId", "==", userUid));
+          const invSnap = await getDocs(q);
           invSnap.docs.forEach((d) => allInvoices.push({ id: d.id, ...d.data() }));
         } catch (e) {
           console.warn(`Firestore read warning for ${colName}:`, e);
@@ -128,7 +98,6 @@ const repairFromPurchaseInvoices = async (userUid) => {
     }
 
     const balMap = new Map();
-    const cntMap = new Map();
     const seen = new Set();
 
     allInvoices.forEach((data) => {
@@ -141,13 +110,13 @@ const repairFromPurchaseInvoices = async (userUid) => {
 
       const bal = parseFloat(data.balanceAmount ?? data.currentBalance ?? data.balance ?? 0);
       balMap.set(sid, (balMap.get(sid) || 0) + bal);
-      cntMap.set(sid, (cntMap.get(sid) || 0) + 1);
     });
 
     const localSuppliers = await localDb.suppliers.toArray();
+    const userSuppliers = localSuppliers.filter(s => s.userId === userUid);
     let fixed = 0;
 
-    for (const sup of localSuppliers) {
+    for (const sup of userSuppliers) {
       const sid = sup.id || sup.docId;
       const openBal = parseFloat(sup.openingBalance || 0);
       const invBal = Math.round((balMap.get(sid) || 0) * 100) / 100;
@@ -178,7 +147,7 @@ const repairFromPurchaseInvoices = async (userUid) => {
       fixed++;
     }
 
-    alert(`✅ සැපයුම්කරුවන් ${fixed} දෙනෙකුගේ ණය මුදල් ගණනය කර සාර්ථකව යාවත්කාලීන කරන ලදී!`);
+    alert(`✅ ඔබේ සැපයුම්කරුවන් ${fixed} දෙනෙකුගේ ණය මුදල් ගණනය කර සාර්ථකව යාවත්කාලීන කරන ලදී!`);
   } catch (err) {
     console.error("❌ Repair failed:", err);
     alert("❌ ගණනය කිරීමේ දෝෂයක් සිදු විය: " + err.message);
@@ -193,63 +162,39 @@ const TT = {
     title: "🏭 සැපයුම්කරුවන්", newSup: "+ නව සැපයුම්කරු",
     search: "නම / දුරකථන සොයන්න...", creditOnly: "ණය ඇති අය පමණි",
     image: "පින්තූරය", name: "නම", mobile: "දුරකථන", address: "ලිපිනය",
-    balance: "ශේෂය (ණය)", messages: "පණිවිඩ", action: "ක්‍රියාව",
+    balance: "ශේෂය (ණය)", action: "ක්‍රියාව",
     noData: "සැපයුම්කරුවන් නොමැත", loading: "දත්ත ලබා ගනිමින්...",
     addSup: "සැපයුම්කරු එකතු කරන්න", editSup: "සංස්කරණය",
     supName: "නම *", company: "ආයතනයේ නම", phone: "දුරකථන අංකය",
     email: "ඊමේල්", city: "නගරය", addr: "ලිපිනය", openBal: "ආරම්භක ශේෂය (ණය)",
     save: "සුරකින්න", cancel: "අවලංගු", delete: "මකන්න",
-    confirmDel: "මකා දැමීමට අවශ්‍යද?", delWarn: "මෙය අහෝසි කළ නොහැක.",
-    pickCon: "📱 දුරකථන නාමාවලියෙන් තෝරන්න", openCon: "විවෘත කරමින්...",
-    noPhone: "දුරකථන අංකයක් නොමැත", total: "මුළු ණය මුදල",
+    confirmDel: "මකා දැමීමට අවශ්‍යද?", total: "මුළු ණය මුදල",
     makePay: "මුදල් ගෙවීම", recvPay: "මුදල් ලබා ගැනීම",
     amtPay: "ගෙවන මුදල", amtRecv: "ලැබෙන මුදල",
-    payMeth: "ගෙවීම් ක්‍රමය", ref: "යොමු අංකය",
-    payNow: "💸 ගෙවන්න", recvNow: "📥 ලබා ගන්න",
+    payMeth: "ගෙවීම් ක්‍රමය", payNow: "💸 ගෙවන්න", recvNow: "📥 ලබා ගන්න",
     payOK: "✅ ගෙවීම සාර්ථකයි!", recvOK: "✅ ලැබීම සාර්ථකයි!",
-    share: "Statement Share", wa: "WhatsApp", sms: "SMS", copy: "Link Copy",
-    badPhone: "අංකය වලංගු නැත", noCon: "Contact Picker නැත",
-    errSave: "Save දෝෂයකි", errDel: "Delete දෝෂයකි",
-    errPay: "ගෙවීමේ දෝෂයකි", errRecv: "ලැබීමේ දෝෂයකි",
-    copied: "✅ Copied!", nameReq: "නම අවශ්‍යයි",
-    active: "සක්‍රිය", credit: "ණය",
-    selBank: "බැංකු ගිණුම තෝරන්න", bankAcc: "බැංකු ගිණුම",
-    noBank: "බැංකු ගිණුම් නොමැත.",
-    balAfter: "ගෙවීමෙන් පසු ශේෂය", balBefore: "වත්මන් ශේෂය",
-    insuf: "ප්‍රමාණවත් නැත",
-    bankPayNote: "බැංකු ගෙවීම", bankRecvNote: "බැංකු ලැබීම",
-    cash: "💵 මුදල්", bank: "🏦 බැංකු", cheque: "📝 චෙක්පත"
+    errSave: "සුරැකීමේ දෝෂයක්", errDel: "මකාදැමීමේ දෝෂයක්",
+    errPay: "ගෙවීමේ දෝෂයක්", errRecv: "ලැබීමේ දෝෂයක්",
+    nameReq: "නම ඇතුළත් කිරීම අනිවාර්යයි",
   },
   en: {
     title: "🏭 Suppliers", newSup: "+ New Supplier",
     search: "Search name / phone...", creditOnly: "Credit Only",
     image: "Image", name: "Name", mobile: "Mobile", address: "Address",
-    balance: "Balance", messages: "Messages", action: "Action",
+    balance: "Balance", action: "Action",
     noData: "No Suppliers", loading: "Loading...",
     addSup: "Add Supplier", editSup: "Edit Supplier",
     supName: "Name *", company: "Company", phone: "Phone",
     email: "Email", city: "City", addr: "Address", openBal: "Opening Balance",
     save: "Save", cancel: "Cancel", delete: "Delete",
-    confirmDel: "Delete?", delWarn: "Cannot undo.",
-    pickCon: "📱 Pick Contact", openCon: "Opening...",
-    noPhone: "No phone", total: "Total Credit",
+    confirmDel: "Delete?", total: "Total Credit",
     makePay: "Make Payment", recvPay: "Receive Payment",
     amtPay: "Amount to Pay", amtRecv: "Amount to Receive",
-    payMeth: "Payment Method", ref: "Reference",
-    payNow: "💸 Pay Now", recvNow: "📥 Receive",
+    payMeth: "Payment Method", payNow: "💸 Pay Now", recvNow: "📥 Receive",
     payOK: "✅ Payment OK!", recvOK: "✅ Receipt OK!",
-    share: "Share Statement", wa: "WhatsApp", sms: "SMS", copy: "Copy Link",
-    badPhone: "Invalid phone", noCon: "No Contact Picker",
     errSave: "Save error", errDel: "Delete error",
     errPay: "Payment error", errRecv: "Receipt error",
-    copied: "✅ Copied!", nameReq: "Name required",
-    active: "Active", credit: "Credit",
-    selBank: "Select Bank", bankAcc: "Bank Account",
-    noBank: "No bank accounts.",
-    balAfter: "After payment", balBefore: "Current",
-    insuf: "Insufficient",
-    bankPayNote: "Bank payment", bankRecvNote: "Bank receipt",
-    cash: "💵 Cash", bank: "🏦 Bank", cheque: "📝 Cheque"
+    nameReq: "Name required",
   }
 };
 
@@ -289,61 +234,57 @@ function useToast() {
   return { toast, show, hide };
 }
 
-function useSuppliers() {
+// 🛡️ USER SCOPED SUPPLIERS HOOK
+function useSuppliers(userId) {
   const [suppliers, setSup] = useState([]);
   const [loading, setL] = useState(true);
 
   const fetchSuppliers = useCallback(async () => {
+    if (!userId) {
+      setSup([]);
+      setL(false);
+      return;
+    }
+
     try {
       await ensureDbOpen();
+      // Load user-only data from local db
       const localData = await localDb.suppliers.toArray();
-      setSup(localData.sort((a, b) => getTS(b) - getTS(a)));
+      const userLocal = localData.filter(s => s.userId === userId);
+      setSup(userLocal.sort((a, b) => getTS(b) - getTS(a)));
       setL(false);
 
       if (navigator.onLine && db) {
-        const u = onSnapshot(collection(db, "suppliers"), (snap) => {
+        // Query Firestore ONLY for the current authenticated user
+        const q = query(collection(db, "suppliers"), where("userId", "==", userId));
+        const unsubscribe = onSnapshot(q, (snap) => {
           const cloudData = snap.docs.map((d) => ({ id: d.id, docId: d.id, ...d.data() }));
           setSup(cloudData.sort((a, b) => getTS(b) - getTS(a)));
           localDb.suppliers.bulkPut(cloudData).catch(() => {});
         });
-        return () => u();
+        return unsubscribe;
       }
     } catch (e) {
       console.warn("Suppliers load warning:", e);
       setL(false);
     }
-  }, []);
+  }, [userId]);
 
   useEffect(() => {
-    fetchSuppliers();
+    let unsub;
+    fetchSuppliers().then((cleanup) => {
+      unsub = cleanup;
+    });
+    return () => {
+      if (typeof unsub === "function") unsub();
+    };
   }, [fetchSuppliers]);
 
   return { suppliers, loading, refresh: fetchSuppliers };
 }
 
-function useBanks() {
-  const [banks, setB] = useState([]);
-  const [bL, setBL] = useState(true);
-
-  useEffect(() => {
-    async function loadBanks() {
-      try {
-        await ensureDbOpen();
-        const localBanks = await localDb.bankAccounts.toArray();
-        setB(localBanks);
-        setBL(false);
-      } catch (e) {
-        setBL(false);
-      }
-    }
-    loadBanks();
-  }, []);
-
-  return { banks, bL };
-}
-
 // ═══════════════════════════════════════════════════════════
-// COMPONENTS
+// SUB COMPONENTS
 // ═══════════════════════════════════════════════════════════
 const Toast = memo(({ toast, onClose }) => {
   if (!toast) return null;
@@ -354,14 +295,13 @@ const Toast = memo(({ toast, onClose }) => {
   );
 });
 
-const PayModal = memo(({ show, type, supplier, onClose, onConfirm, busy, banks, bL, t }) => {
+const PayModal = memo(({ show, type, supplier, onClose, onConfirm, busy, t }) => {
   const [amt, setAmt] = useState("");
   const [meth, setMeth] = useState("cash");
   const [ref, setRef] = useState("");
-  const [bid, setBid] = useState("");
   const [aErr, setAErr] = useState("");
 
-  useEffect(() => { if (show) { setAmt(""); setMeth("cash"); setRef(""); setBid(""); setAErr(""); } }, [show]);
+  useEffect(() => { if (show) { setAmt(""); setMeth("cash"); setRef(""); setAErr(""); } }, [show]);
 
   if (!show || !supplier) return null;
   const curBal = getSupBal(supplier);
@@ -372,8 +312,7 @@ const PayModal = memo(({ show, type, supplier, onClose, onConfirm, busy, banks, 
     const e = valAmt(amt);
     if (e) { setAErr(e); return; }
     onConfirm({
-      amount: parseFloat(amt), method: meth, reference: ref,
-      bankAccountId: meth === "bank" ? bid : null,
+      amount: parseFloat(amt), method: meth, reference: ref
     });
   };
 
@@ -445,35 +384,37 @@ const SupRow = memo(({ sup, idx, t, onNav, onRecv, onPay, onEdit, onDel }) => {
 });
 
 // ═══════════════════════════════════════════════════════════
-// MAIN SUPPLIERS COMPONENT
+// MAIN COMPONENT
 // ═══════════════════════════════════════════════════════════
 export default function Suppliers({ lang: externalLang }) {
   const router = useRouter();
-  const { lang, t } = useLanguage(externalLang);
+  const { t } = useLanguage(externalLang);
   const { toast, show: showToast, hide: hideToast } = useToast();
-  const { suppliers, loading, refresh } = useSuppliers();
-  const { banks, bL } = useBanks();
 
   const [user, setUser] = useState(null);
+  const [authChecking, setAuthChecking] = useState(true);
+
+  // Authenticate listener
+  useEffect(() => {
+    const activeAuth = auth || getAuth();
+    const unsub = onAuthStateChanged(activeAuth, (u) => {
+      setUser(u);
+      setAuthChecking(false);
+    });
+    return () => unsub();
+  }, []);
+
+  // Pass user?.uid so suppliers are restricted ONLY to the current user
+  const { suppliers, loading, refresh } = useSuppliers(user?.uid);
+
   const [srch, setSrch] = useState("");
   const [credOnly, setCredOnly] = useState(false);
   const [showForm, setShowForm] = useState(false);
   const [isEdit, setIsEdit] = useState(false);
-  const [showDel, setShowDel] = useState(false);
-  const [delId, setDelId] = useState(null);
   const [payMod, setPayMod] = useState({ show: false, type: "pay", sup: null });
   const [busy, setBusy] = useState(false);
 
   const [form, setForm] = useState({ id: null, name: "", companyName: "", phone: "", email: "", address: "", city: "", openingBalance: "" });
-
-  useEffect(() => {
-    const activeAuth = auth || getAuth();
-    if (activeAuth) {
-      onAuthStateChanged(activeAuth, (u) => setUser(u || { uid: "local_user" }));
-    } else {
-      setUser({ uid: "local_user" });
-    }
-  }, []);
 
   const filtered = useMemo(() => {
     const lo = srch.toLowerCase().trim();
@@ -491,9 +432,15 @@ export default function Suppliers({ lang: externalLang }) {
     setShowForm(true);
   }, []);
 
+  // 🛡️ SAVE WITH USER ID
   const doSave = useCallback(async (e) => {
     e?.preventDefault();
+    if (!user?.uid) {
+      alert("පළමුව Log වන්න!");
+      return;
+    }
     if (!form.name.trim()) { alert(t.nameReq); return; }
+
     try {
       await ensureDbOpen();
       const now = new Date().toISOString();
@@ -503,6 +450,7 @@ export default function Suppliers({ lang: externalLang }) {
       const supPayload = {
         id: supId,
         docId: supId,
+        userId: user.uid, // 🔑 වැදගත්ම කොටස: අයිතිකරුගේ User ID එක මෙහි සටහන් වේ
         name: form.name.trim(),
         companyName: form.companyName?.trim() || "",
         phone: form.phone?.trim() || "",
@@ -516,14 +464,15 @@ export default function Suppliers({ lang: externalLang }) {
         synced: false
       };
 
+      // Local Dexie save
       await localDb.suppliers.put(supPayload);
 
+      // Firestore save using setDoc (with merge: true)
       if (navigator.onLine && db) {
         try {
-          await updateDoc(doc(db, "suppliers", supId), { ...supPayload, synced: true });
+          await setDoc(doc(db, "suppliers", supId), { ...supPayload, synced: true }, { merge: true });
         } catch (e) {
-          // If document doesn't exist, create it
-          await addDoc(collection(db, "suppliers"), { ...supPayload, synced: true });
+          console.warn("Firestore save error:", e);
         }
       }
 
@@ -531,11 +480,11 @@ export default function Suppliers({ lang: externalLang }) {
       setShowForm(false);
       refresh();
     } catch (err) { showToast(t.errSave + ": " + err.message, "error"); }
-  }, [form, isEdit, t, showToast, refresh]);
+  }, [form, isEdit, user, t, showToast, refresh]);
 
-  const handlePay = useCallback(async ({ amount, method, reference }) => {
+  const handlePay = useCallback(async ({ amount }) => {
     const { type, sup } = payMod;
-    if (!sup || busy) return;
+    if (!sup || busy || !user?.uid) return;
     setBusy(true);
     const isPay = type === "pay";
 
@@ -545,7 +494,7 @@ export default function Suppliers({ lang: externalLang }) {
       const cur = getSupBal(sup);
       const newB = isPay ? cur - amount : cur + amount;
 
-      // Local Dexie Update
+      // Local Update
       await localDb.suppliers.update(sup.id, {
         balance: newB,
         currentBalance: newB,
@@ -572,7 +521,19 @@ export default function Suppliers({ lang: externalLang }) {
     } catch (err) {
       showToast((isPay ? t.errPay : t.errRecv) + ": " + err.message, "error");
     } finally { setBusy(false); }
-  }, [payMod, busy, t, showToast, refresh]);
+  }, [payMod, busy, user, t, showToast, refresh]);
+
+  if (authChecking) {
+    return <div style={{ padding: 40, textAlign: "center" }}>⏳ Authenticating...</div>;
+  }
+
+  if (!user) {
+    return (
+      <div style={{ padding: 40, textAlign: "center", color: "#ef4444" }}>
+        ⚠️ මෙම පිටුව බැලීමට කරුණාකර Log වන්න (Please Login).
+      </div>
+    );
+  }
 
   return (
     <div style={SS.wrap}>
@@ -581,10 +542,12 @@ export default function Suppliers({ lang: externalLang }) {
       <div style={SS.header}>
         <div>
           <h1 style={SS.title}>{t.title}</h1>
-          <div style={{ fontSize: 12, color: "#64748b" }}>එකතුව: {suppliers.length} | ණය ඇති අය: {suppliers.filter(s => getSupBal(s) > 0).length}</div>
+          <div style={{ fontSize: 12, color: "#64748b" }}>
+            එකතුව: {suppliers.length} | ණය ඇති අය: {suppliers.filter(s => getSupBal(s) > 0).length}
+          </div>
         </div>
         <div style={{ display: "flex", gap: 8 }}>
-          <button onClick={() => repairFromPurchaseInvoices(user?.uid)} style={{ background: "linear-gradient(135deg,#f59e0b,#d97706)", color: "white", padding: "10px 14px", border: "none", borderRadius: 10, cursor: "pointer", fontWeight: "bold", fontSize: 13 }}>
+          <button onClick={() => repairFromPurchaseInvoices(user.uid)} style={{ background: "linear-gradient(135deg,#f59e0b,#d97706)", color: "white", padding: "10px 14px", border: "none", borderRadius: 10, cursor: "pointer", fontWeight: "bold", fontSize: 13 }}>
             🔄 Recalculate Balances
           </button>
           <button onClick={() => openForm()} style={SS.addBtn}>{t.newSup}</button>
@@ -640,7 +603,7 @@ export default function Suppliers({ lang: externalLang }) {
         </table>
       </div>
 
-      <PayModal show={payMod.show} type={payMod.type} supplier={payMod.sup} onClose={() => setPayMod({ show: false, type: "pay", sup: null })} onConfirm={handlePay} busy={busy} banks={banks} bL={bL} t={t} />
+      <PayModal show={payMod.show} type={payMod.type} supplier={payMod.sup} onClose={() => setPayMod({ show: false, type: "pay", sup: null })} onConfirm={handlePay} busy={busy} t={t} />
 
       {showForm && (
         <div style={SS.overlay} onClick={() => setShowForm(false)}>
