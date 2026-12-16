@@ -1,6 +1,7 @@
 ﻿﻿'use client';
 // components/POSInvoice.jsx
 // ✅ Ultra-Fast Optimistic Dual-Save (PC Hard Disk + Background Cloud)
+// ✅ 100% True Offline-First Support (IndexedDB + Persistent Cache)
 // ✅ Fast Stock-In / Quick Purchase Direct Integration inside POS
 // ✅ Instant Print (< 0.05s) & Zero-Lag POS Checkout
 // ✅ Offline-First New Customer Creation (PC Hard Disk + Firebase Firestore)
@@ -177,23 +178,29 @@ const normalizePhone = (phone) => {
 };
 
 /* ══════════════════════════════════════════════════════════════
-   CACHE
+   PERSISTENT CACHE (NO EXPIRY WHEN OFFLINE)
    ══════════════════════════════════════════════════════════════ */
 const CACHE_KEY_ITEMS = 'pos_items_cache';
 const CACHE_KEY_CUSTOMERS = 'pos_customers_cache';
-const CACHE_TTL = 1000 * 60 * 30;
+
 const saveCache = (key, data) => {
-  if (typeof window === 'undefined') return;
-  try { localStorage.setItem(key, JSON.stringify({ t: Date.now(), d: data.slice(0, 500) })); } catch {}
+  if (typeof window === 'undefined' || !data) return;
+  try {
+    localStorage.setItem(key, JSON.stringify({ t: Date.now(), d: data }));
+  } catch {
+    try {
+      localStorage.setItem(key, JSON.stringify({ t: Date.now(), d: data.slice(0, 300) }));
+    } catch {}
+  }
 };
+
 const loadCache = (key) => {
   if (typeof window === 'undefined') return null;
   try {
     const raw = localStorage.getItem(key);
     if (!raw) return null;
-    const { t, d } = JSON.parse(raw);
-    if (Date.now() - t > CACHE_TTL) return null;
-    return d;
+    const parsed = JSON.parse(raw);
+    return parsed.d || (Array.isArray(parsed) ? parsed : null);
   } catch { return null; }
 };
 
@@ -325,7 +332,6 @@ const getBatchRemainingInfo = (bi) => {
 };
 const getBatchRemaining = (bi) => getBatchRemainingInfo(bi).remaining;
 const getBatchTime = (b) => b?.createdAt?.toDate?.()?.getTime?.() || new Date(b?.date || 0).getTime() || 0;
-
 const extractBatches = (itemId, sources) => {
   if (!itemId || !sources) return [];
   const batches = [];
@@ -361,7 +367,6 @@ const extractBatches = (itemId, sources) => {
   if (fi !== -1) batches[batches.length - 1 - fi].isFIFO = true;
   return batches;
 };
-
 const getLastBatchPrice = (itemId, sources, pt = 'retail') => {
   if (!itemId || !sources) return null;
   let lb = null, lt = 0;
@@ -389,7 +394,6 @@ const getLastBatchPrice = (itemId, sources, pt = 'retail') => {
   const bp = getBatchPrice(lb, pt);
   return { batch: lb, original: bp.original, discount: bp.discount, net: bp.net, buyingNet: R2(lb.buyingNetPrice) };
 };
-
 const allocateFIFO = (batches, need, preferredId = '') => {
   if (!need || need <= 0 || !Array.isArray(batches))
     return { allocations: [], allocated: 0, shortage: R2(need || 0) };
@@ -570,7 +574,6 @@ const snapshotInvoiceState = ({ safeInvoiceItems, selectedCustomer, finalNetAmou
     bankInfo: paymentMethod === 'etransfer' && selectedBankAccount ? { bankAccountId: selectedBankAccount.id, bankName: selectedBankAccount.bankName || '' } : {}
   };
 };
-
 const calculateCostSummary = (items) => {
   let totalCost = 0, hasCost = false;
   items.forEach(item => {
@@ -580,15 +583,12 @@ const calculateCostSummary = (items) => {
   });
   return { totalCost: R2(totalCost), hasCost };
 };
-
 const calculateSellingRevenue = (items) => R2(items.reduce((sum, i) => sum + R2(i.lineTotal || R2(i.yourPrice) * R2(i.qty)), 0));
-
 const getCreditSaleInfo = (actualCashReceived, netAmount) => {
   const isCreditSale = actualCashReceived < netAmount - 0.01;
   const creditAmount = isCreditSale ? R2(netAmount - actualCashReceived) : 0;
   return { isCreditSale, creditAmount, isFullCredit: actualCashReceived < 1 && netAmount > 0 };
 };
-
 const buildInvoicePayload = ({ user, snap, invoiceNo, actionType, mode, isFullCredit }) => ({
   uid: user.uid, customerId: snap.customer.id, customerName: snap.customer.name,
   customerPhone: snap.customer.phone || '', customerAddress: snap.customer.address || '', invoiceNo,
@@ -616,7 +616,6 @@ const buildInvoicePayload = ({ user, snap, invoiceNo, actionType, mode, isFullCr
   itemCount: snap.items.length, createdAt: serverTimestamp(), mode,
   status: actionType === 'draft' ? 'draft' : 'completed', remarks: snap.remark, ...snap.bankInfo,
 });
-
 const buildDeductionMap = (items) => {
   const d = {};
   items.forEach(i => {
@@ -625,7 +624,6 @@ const buildDeductionMap = (items) => {
   });
   return d;
 };
-
 const buildBatchUpdateMap = (items) => {
   const u = {};
   items.forEach(i => {
@@ -638,7 +636,6 @@ const buildBatchUpdateMap = (items) => {
   });
   return u;
 };
-
 const applyBatchSourceUpdates = async (fbBatch, batchUpdates) => {
   const entries = Object.entries(batchUpdates);
   if (entries.length === 0) return;
@@ -668,7 +665,6 @@ const applyBatchSourceUpdates = async (fbBatch, batchUpdates) => {
     }
   });
 };
-
 const buildCashTransactionPayload = ({ user, snap, invoiceId, invoiceNo, mode, actualCashReceived, totalSellingRevenue, totalCost, hasCost, isCreditSale, creditAmount, isFullCredit }) => {
   const now = new Date();
   return {
@@ -698,7 +694,6 @@ const buildCashTransactionPayload = ({ user, snap, invoiceId, invoiceNo, mode, a
     timestamp: serverTimestamp(), createdBy: user.email || '',
   };
 };
-
 const buildOutputInvoicePayload = ({ invoiceId, invoiceNo, user, snap, isFullCredit, actionType, custWithKey }) => ({
   id: invoiceId, invoiceNo, uid: user.uid,
   customerId: snap.customer.id, customerName: snap.customer.name,
@@ -775,7 +770,10 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
   const [allItems, setAllItems] = useState(() => loadCache(CACHE_KEY_ITEMS) || []);
   const [allCustomers, setAllCustomers] = useState(() => loadCache(CACHE_KEY_CUSTOMERS) || []);
   const [allSuppliers, setAllSuppliers] = useState([]);
-  const [dataReady, setDataReady] = useState(() => { const ci = loadCache(CACHE_KEY_ITEMS); return !!(ci && ci.length > 0); });
+  const [dataReady, setDataReady] = useState(() => {
+    const ci = loadCache(CACHE_KEY_ITEMS);
+    return !!(ci && ci.length > 0);
+  });
   const [purchaseSources, setPurchaseSources] = useState({ purchases: [], purchaseInvoices: [], stockIn: [] });
   const [bankAccounts, setBankAccounts] = useState([]);
 
@@ -825,6 +823,7 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
   const [orderLoaded, setOrderLoaded] = useState(false);
   const [activeItemIdx, setActiveItemIdx] = useState(-1);
   const [activeCustIdx, setActiveCustIdx] = useState(-1);
+
   const showToast = useCallback((msg) => { setToastMsg(msg); setTimeout(() => setToastMsg(''), 3000); }, []);
 
   /* ── Customer Detail Page Link ── */
@@ -865,60 +864,95 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     return () => document.removeEventListener('mousedown', h);
   }, []);
 
-  /* ── Local Suppliers Initial Load ── */
+  /* ── 🚀 CRITICAL FIX: Instant Offline IndexedDB Loading ── */
   useEffect(() => {
-    if (localDb && localDb.suppliers) {
-      localDb.suppliers.toArray().then(supps => {
-        if (supps && supps.length > 0) setAllSuppliers(supps);
-      }).catch(() => {});
-    }
+    let active = true;
+    const loadLocalDatabase = async () => {
+      if (!localDb) return;
+      try {
+        // 1. Load Items from Hard Disk (IndexedDB) immediately
+        if (localDb.items) {
+          const storedItems = await localDb.items.toArray();
+          if (active && storedItems && storedItems.length > 0) {
+            setAllItems(storedItems);
+            setDataReady(true);
+          }
+        }
+        // 2. Load Customers from Hard Disk (IndexedDB) immediately
+        if (localDb.customers) {
+          const storedCusts = await localDb.customers.toArray();
+          if (active && storedCusts && storedCusts.length > 0) {
+            setAllCustomers(storedCusts);
+          }
+        }
+        // 3. Load Suppliers from Hard Disk
+        if (localDb.suppliers) {
+          const storedSupps = await localDb.suppliers.toArray();
+          if (active && storedSupps && storedSupps.length > 0) {
+            setAllSuppliers(storedSupps);
+          }
+        }
+      } catch (err) {
+        console.warn('[POSInvoice] Offline localDb read notice:', err);
+      }
+    };
+    loadLocalDatabase();
+    return () => { active = false; };
   }, []);
 
-  /* ── Firestore Listeners ── */
+  /* ── Firestore Listeners & Offline-Sync Bridge ── */
   useEffect(() => {
     if (!user?.uid) return;
     const unsubs = [];
+
+    // Items Listener & LocalDb Auto-Persist
     unsubs.push(onSnapshot(query(collection(db, 'items'), where('uid', '==', user.uid)), s => {
       if (!isMountedRef.current) return;
       const data = s.docs.map(d => ({ id: d.id, ...d.data() }));
-      setAllItems(data); setDataReady(true);
-      saveCache(CACHE_KEY_ITEMS, data.map(i => ({
-        id: i.id, name: i.name, sinhalaName: i.sinhalaName || i.nameSi || '',
-        itemCode: i.itemCode || '', barcode: i.barcode || '',
-        sellingPriceRetail: i.sellingPriceRetail || i.retailPrice || i.sellingPrice || i.price || 0,
-        retailDiscount: i.retailDiscount || i.discPercent || i.discount || 0, retailYourPrice: i.retailYourPrice || 0,
-        sellingPriceWholesale: i.sellingPriceWholesale || i.wholesalePrice || 0, wholesaleDiscount: i.wholesaleDiscount || 0, wholesaleYourPrice: i.wholesaleYourPrice || 0,
-        sellingPriceLoose: i.sellingPriceLoose || i.loosePrice || 0, looseDiscount: i.looseDiscount || 0, looseYourPrice: i.looseYourPrice || 0,
-        stock: i.stock, currentStock: i.currentStock, stocks: i.stocks, picture: i.picture || '',
-        rackName: i.rackName || i.rack || '', packSize: i.packSize || i.uomName || i.uom || '',
-        availableUnits: i.availableUnits || i.conversions || [],
-        warrantyCode: i.warrantyCode || '', warrantyPeriod: i.warrantyPeriod || '', uid: i.uid,
-      })));
+      setAllItems(data);
+      setDataReady(true);
+      saveCache(CACHE_KEY_ITEMS, data);
+
+      // Save to IndexedDB (PC Hard Disk) for full offline availability
+      if (localDb?.items) {
+        localDb.items.bulkPut(data).catch(() => {});
+      }
+    }, (err) => {
+      console.warn('[POSInvoice] Offline mode active for Items:', err.message);
     }));
 
+    // Customers Listener & LocalDb Auto-Persist
     unsubs.push(onSnapshot(query(collection(db, 'customers'), where('uid', '==', user.uid)), s => {
       if (!isMountedRef.current) return;
       const data = s.docs.map(d => ({ id: d.id, ...d.data() }));
       setAllCustomers(data);
-      saveCache(CACHE_KEY_CUSTOMERS, data.map(c => ({
-        id: c.id, name: c.name || '', phone: c.phone || '', address: c.address || '',
-        currentBalance: c.currentBalance || 0, profilePicture: c.profilePicture || '',
-        creditLimit: c.creditLimit || 0, portalAccessKey: c.portalAccessKey || '', uid: c.uid,
-      })));
+      saveCache(CACHE_KEY_CUSTOMERS, data);
+
+      // Save to IndexedDB (PC Hard Disk) for full offline availability
+      if (localDb?.customers) {
+        localDb.customers.bulkPut(data).catch(() => {});
+      }
+    }, (err) => {
+      console.warn('[POSInvoice] Offline mode active for Customers:', err.message);
     }));
 
+    // Suppliers Listener
     unsubs.push(onSnapshot(query(collection(db, 'suppliers'), where('uid', '==', user.uid)), snap => {
       if (!isMountedRef.current) return;
       const data = snap.docs.map(d => ({ id: d.id, ...d.data() }));
       setAllSuppliers(data);
+      if (localDb?.suppliers) {
+        localDb.suppliers.bulkPut(data).catch(() => {});
+      }
     }, () => {}));
 
+    // Bank Accounts Listener
     unsubs.push(onSnapshot(collection(db, `users/${user.uid}/bankAccounts`), snap => {
       if (!isMountedRef.current) return;
       const accs = snap.docs.map(d => ({ id: d.id, ...d.data() })).filter(a => a.isActive !== false);
       setBankAccounts(accs);
       setSelectedBankAccountId(prev => prev || (accs[0]?.id ?? ''));
-    }));
+    }, () => {}));
 
     try { unsubs.push(onSnapshot(query(collection(db, `shops/${user.uid}/pfis`), where('status', '==', 'confirmed')), snap => { if (isMountedRef.current) setApprovedCount(snap.size); }, () => {})); } catch {}
     try { unsubs.push(onSnapshot(query(collection(db, `shops/${user.uid}/pfis`), where('status', '==', 'pending')), snap => { if (isMountedRef.current) setPendingOrderCount(snap.size); }, () => {})); } catch {}
@@ -927,7 +961,7 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
       ['purchases', 'purchaseInvoices', 'stockIn'].forEach(col => {
         unsubs.push(onSnapshot(query(collection(db, col), where('uid', '==', user.uid)), snap => {
           if (isMountedRef.current) setPurchaseSources(prev => ({ ...prev, [col]: snap.docs.map(d => ({ id: d.id, ...d.data() })) }));
-        }));
+        }, () => {}));
       });
     }, 1500);
 
@@ -941,7 +975,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     const yp = Math.max(0, R2(sp - da));
     return { ...item, sellingPrice: sp, qty: q, discAmount: da, yourPrice: yp, lineTotal: R2(yp * q) };
   }, []);
-
   const applyAllocations = useCallback((draft) => {
     const batches = Array.isArray(draft?.allBatches) ? draft.allBatches : [];
     const f = Math.max(0.0001, R2(draft?.uomFactor || 1));
@@ -950,7 +983,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     const costTotal = R2(allocations.reduce((s, a) => s + R2(a.buyingNetPrice) * R2(a.allocatedQty), 0));
     return { ...draft, batchAllocations: allocations, allocatedQty: allocated, allocationShortage: shortage, allocatedCostTotal: costTotal, avgBatchCost: allocated > 0 ? R2(costTotal / allocated) : 0, selectedBatch: allocations[0] || null };
   }, []);
-
   const applyBatchSellingTotals = useCallback((line) => {
     const qtyDisplay = R2(line?.qty || 0), f = Math.max(0.0001, R2(line?.uomFactor || 1));
     const allocations = Array.isArray(line?.batchAllocations) ? line.batchAllocations : [];
@@ -963,12 +995,10 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     });
     return { ...line, batchAllocations: pa, sellingPrice: sp, yourPrice: yp, discAmount: da, lineTotal: lt, discountPercent: R2(line?.discountPercent || 0), mixedBatchPricing: false, selectedBatch: pa[0] || line?.selectedBatch || null, preferredBatchId: line?.preferredBatchId || pa[0]?.batchId || '' };
   }, []);
-
   const enrichLine = useCallback((draft) => {
     try { if (!draft) return draft; let line = calcLineTotals({ ...draft }); line = applyAllocations(line); line = applyBatchSellingTotals(line); return line; }
     catch { return draft ? calcLineTotals(draft) : draft; }
   }, [applyAllocations, applyBatchSellingTotals, calcLineTotals]);
-
   const safeInvoiceItems = useMemo(() => {
     if (!Array.isArray(invoiceItems)) return [];
     return invoiceItems.filter(item => item && typeof item === 'object' && item.itemId);
@@ -984,7 +1014,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
       return live ? getDocStock(live) : 0;
     } catch { return 0; }
   }, [allItems]);
-
   const getAvailableStock = useCallback((itemId, excludeKey = null) => {
     const total = getItemTotalStock(itemId);
     const reserved = safeInvoiceItems.reduce((sum, line) => {
@@ -1081,7 +1110,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     const lastBP = getLastBatchPrice(itemId, purchaseSources, 'retail');
     const cost = lastBP?.buyingNet || liveItem.costPrice || liveItem.buyingNetPrice || 0;
     const sell = lastBP?.original || getOriginalPrice(liveItem, 'retail') || 0;
-
     setQuickBuyItem(liveItem);
     setQuickBuyQty(needQty > 0 ? needQty : 1);
     setQuickBuyCost(cost);
@@ -1099,7 +1127,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
       showToast('⚠️ කරුණාකර වලංගු ප්‍රමාණයක් ඇතුළත් කරන්න');
       return;
     }
-
     setQuickBuySaving(true);
     try {
       const now = new Date();
@@ -1110,7 +1137,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
       const costNum = R2(quickBuyCost);
       const sellNum = R2(quickBuySell);
       const totalAmount = R2(qtyNum * costNum);
-
       const purchaseItemData = {
         itemId: quickBuyItem.id,
         name: quickBuyItem.name || quickBuyItem.itemName || '',
@@ -1126,7 +1152,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
         totalCost: totalAmount,
         batchNo: refNo,
       };
-
       const purchaseDoc = {
         id: purchaseId,
         uid: user.uid,
@@ -1153,12 +1178,10 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
       if (localDb && localDb.purchases) {
         await localDb.purchases.put(purchaseDoc);
       }
-
       // Update Item in localDb
       const existingItem = await localDb?.items?.get(quickBuyItem.id);
       const curStock = Number(existingItem?.stocks?.Main_Store ?? existingItem?.stock ?? existingItem?.currentStock ?? 0);
       const newStock = R2(curStock + qtyNum);
-
       const updatedLocalItem = {
         ...(existingItem || quickBuyItem),
         stock: newStock,
@@ -1175,7 +1198,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
       if (localDb && localDb.items) {
         await localDb.items.put(updatedLocalItem);
       }
-
       // Update supplier debt in localDb if credit purchase
       if (quickBuyPayment === 'credit' && quickBuySupplierId && localDb?.suppliers) {
         const supp = await localDb.suppliers.get(quickBuySupplierId);
@@ -1187,7 +1209,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
           });
         }
       }
-
       // Update in-memory states
       setAllItems(prev => prev.map(i => i.id === quickBuyItem.id ? updatedLocalItem : i));
       const updatedSources = {
@@ -1201,7 +1222,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
         const freshBatches = extractBatches(quickBuyItem.id, updatedSources);
         const iu = getItemAvailableUnits(updatedLocalItem), bu = getBaseUnit(updatedLocalItem) || 'unit';
         const focusQty = (lineId) => { lastAddedLineIdRef.current = lineId; };
-
         setInvoiceItems(prev => {
           if (!Array.isArray(prev)) return prev;
           const existing = prev.find(i => i && i.itemId === quickBuyItem.id && !i.warrantyCode?.trim());
@@ -1230,7 +1250,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
           }), ...prev];
         });
       }
-
       showToast(`⚡ ${t.quickBuySuccess}`);
       setQuickBuyItem(null);
 
@@ -1244,7 +1263,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
           };
           delete cloudPurchDoc.synced;
           delete cloudPurchDoc._synced;
-
           await setDoc(doc(db, 'purchases', purchaseId), cloudPurchDoc);
           await updateDoc(doc(db, 'items', quickBuyItem.id), {
             stock: increment(qtyNum),
@@ -1255,7 +1273,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
             costPrice: costNum,
             updatedAt: serverTimestamp()
           });
-
           if (quickBuyPayment === 'credit' && quickBuySupplierId) {
             await updateDoc(doc(db, 'suppliers', quickBuySupplierId), {
               currentBalance: increment(totalAmount),
@@ -1263,7 +1280,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
               updatedAt: serverTimestamp()
             });
           }
-
           if (localDb && localDb.purchases) {
             await localDb.purchases.update(purchaseId, { synced: 1, _synced: true });
           }
@@ -1286,7 +1302,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     const iu = getItemAvailableUnits(item), bu = getBaseUnit(item) || 'unit';
     const pd = calcPricesForUom(item, 'retail', 1);
     const focusQty = (lineId) => { lastAddedLineIdRef.current = lineId; };
-
     if (stockControlEnabled && avail <= 0) {
       const lastBP = getLastBatchPrice(item.id, purchaseSources, 'retail');
       if (!lastBP) {
@@ -1471,6 +1486,7 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
   const isFullyPaid = balance >= -0.01;
   const selectedBankAccount = useMemo(() => bankAccounts.find(a => a.id === selectedBankAccountId) || null, [bankAccounts, selectedBankAccountId]);
   const invoiceProfitVal = useMemo(() => R2(safeInvoiceItems.reduce((sum, item) => sum + R2((R2(item?.yourPrice) * R2(item?.qty)) - R2(item?.allocatedCostTotal || 0)), 0)), [safeInvoiceItems]);
+
   useEffect(() => { setBillDiscount(billDiscountPercent > 0 ? R2(subTotal * (billDiscountPercent / 100)) : 0); }, [subTotal, billDiscountPercent]);
 
   /* ── New customer helpers ── */
@@ -1520,23 +1536,19 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
         createdAt: timestampIso,
         updatedAt: timestampIso
       };
-
       if (localDb && localDb.customers) {
         await localDb.customers.put(customerPayload);
       }
-
       const createdCustObj = { ...customerPayload };
       setAllCustomers(prev => [createdCustObj, ...prev]);
       setSelectedCustomer(createdCustObj);
       setShowNewCustomerModal(false);
       setNewCustomer({ name: '', phone: '+94', address: '', creditLimit: 0, profilePicture: '' });
       showToast(t.customerCreated);
-
       try {
         const curCache = loadCache(CACHE_KEY_CUSTOMERS) || [];
         saveCache(CACHE_KEY_CUSTOMERS, [createdCustObj, ...curCache]);
       } catch {}
-
       (async () => {
         try {
           const cloudDoc = {
@@ -1588,7 +1600,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     }
     savingRef.current = true;
     setSaving(true);
-
     const snap = snapshotInvoiceState({
       safeInvoiceItems, selectedCustomer, finalNetAmount, payAmount,
       balance, paymentMethod, subTotal, billDiscountPercent, billDiscount,
@@ -1604,7 +1615,7 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
     const { isCreditSale, creditAmount, isFullCredit } = getCreditSaleInfo(actualCashReceived, snap.netAmount);
     const deductions = buildDeductionMap(snap.items);
     const batchUpdates = buildBatchUpdateMap(snap.items);
-
+    
     if (actionType === 'print' || actionType === 'link') {
       const outputPayload = buildOutputInvoicePayload({
         invoiceId,
@@ -1697,6 +1708,7 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
         const fbBatch = writeBatch(db);
         const invDocRef = doc(collection(db, actionType === 'draft' ? 'drafts' : 'invoices'), invoiceId);
         fbBatch.set(invDocRef, buildInvoicePayload({ user, snap, invoiceNo, actionType, mode, isFullCredit }));
+        
         if (actionType !== 'draft') {
           Object.entries(deductions).forEach(([id, qty]) => {
             fbBatch.update(doc(db, 'items', id), {
@@ -1705,12 +1717,15 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
               'stocks.Main_Store': increment(-qty)
             });
           });
+          
           await applyBatchSourceUpdates(fbBatch, batchUpdates);
+          
           if (isPersistedCustomer(snap.customer) && snap.balance < -0.01) {
             fbBatch.update(doc(db, 'customers', snap.customer.id), {
               currentBalance: increment(Math.abs(snap.balance))
             });
           }
+          
           if (snap.paymentMethod === 'etransfer' && snap.bankAccountId && snap.bankAccount) {
             fbBatch.update(doc(db, `users/${user.uid}/bankAccounts`, snap.bankAccountId), {
               currentBalance: increment(R2(snap.payAmount)),
@@ -1727,6 +1742,7 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
               invoiceId
             });
           }
+          
           if (snap.netAmount > 0) {
             fbBatch.set(
               doc(collection(db, `users/${user.uid}/cashTransactions`)),
@@ -1833,14 +1849,12 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
           {toastMsg}
         </div>
       )}
-
       {!dataReady && (
         <div style={{ textAlign: 'center', padding: 40 }}>
           <div style={{ fontSize: 32, marginBottom: 10 }}>⏳</div>
           <div style={{ color: '#64748b', fontWeight: 'bold' }}>{t.loadingItems}</div>
         </div>
       )}
-
       {outputInvoice && (
         <InvoiceOutputManager
           invoice={outputInvoice}
@@ -1851,7 +1865,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
           }}
         />
       )}
-
       {/* Keyboard help bar */}
       <div className="no-print kb-help-bar">
         <span style={{ color: '#fbbf24', fontSize: 11, fontWeight: 900, marginRight: 4 }}>⌨️</span>
@@ -1859,7 +1872,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
           <React.Fragment key={k}><span className="kb-help-key">{k}</span><span className="kb-help-desc">{d}</span></React.Fragment>
         ))}
       </div>
-
       {/* HEADER */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, flexWrap: 'wrap', gap: 6 }}>
         <h2 style={{ margin: 0, fontSize: 20 }}>🧾 {t.title}</h2>
@@ -1876,7 +1888,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
           {safeInvoiceItems.length > 0 && (<button onClick={clearForm} style={{ background: '#fee2e2', color: '#dc2626', border: 'none', padding: '7px 11px', borderRadius: 6, fontSize: 12, fontWeight: 'bold', cursor: 'pointer' }}>🗑️ <span className="kb-shortcut-badge">F12</span></button>)}
         </div>
       </div>
-
       {/* SCANNER */}
       <div className="no-print" style={{ marginBottom: 10 }}>
         <button onClick={() => setShowScanner(true)} style={{ width: '100%', padding: 14, background: 'linear-gradient(135deg,#22c55e,#16a34a)', color: 'white', border: 'none', borderRadius: 10, fontWeight: 'bold', fontSize: 16, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8 }}>
@@ -1885,7 +1896,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
         </button>
       </div>
       <MobileBarcodeScanner isOpen={showScanner} onClose={() => setShowScanner(false)} onScan={handleBarcodeScanned} />
-
       {/* ITEM SEARCH */}
       <div ref={itemSearchContainerRef} className="no-print" style={{ marginBottom: 10, position: 'relative' }}>
         <div style={{ position: 'relative' }}>
@@ -1921,7 +1931,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
                     </div>
                     {getRack(i) && <div style={{ fontSize: 11, color: '#e11d48', fontWeight: 'bold', marginTop: 1 }}>📍 {getRack(i)}</div>}
                   </div>
-
                   {/* ⚡ Quick Purchase Fast Trigger Button */}
                   <button
                     type="button"
@@ -1947,7 +1956,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
                   >
                     ⚡ Buy
                   </button>
-
                   <span style={{ fontSize: 20, color: isActive ? '#2563eb' : '#cbd5e1', flexShrink: 0 }}>＋</span>
                 </div>
               );
@@ -1958,7 +1966,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
           <div style={{ position: 'absolute', width: '100%', background: 'white', border: '1px solid #fecaca', borderRadius: 8, zIndex: 100, padding: 16, textAlign: 'center', color: '#dc2626', fontWeight: 'bold', boxShadow: '0 4px 12px rgba(0,0,0,0.1)' }}>🔍 &quot;{itemSearch}&quot; — {t.noResults}</div>
         )}
       </div>
-
       {/* INVOICE ITEMS */}
       <div style={{ background: 'white', borderRadius: 10, overflow: 'hidden', boxShadow: '0 1px 3px rgba(0,0,0,0.1)', marginBottom: 15 }}>
         {safeInvoiceItems.length === 0 ? (
@@ -1977,7 +1984,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
           const batches = item.allBatches || [], allocMap = {};
           (item.batchAllocations || []).forEach(a => { if (a?.batchId) allocMap[a.batchId] = R2((allocMap[a.batchId] || 0) + R2(a.allocatedQty)); });
           const lP = (item.allocatedQty || 0) > 0 ? R2(R2(item.yourPrice) * R2(item.qty) - R2(item.allocatedCostTotal || 0)) : 0;
-
           return (
             <div key={itemKey} style={{ padding: 12, borderBottom: '1px solid #f1f5f9', background: isOver ? '#fef2f2' : item.negativeStock ? '#fffbeb' : 'white' }}>
               {/* Item header */}
@@ -2018,14 +2024,12 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
                 </div>
                 <button onClick={() => removeItem(itemKey)} style={{ color: '#ef4444', background: 'none', border: 'none', fontSize: 20, cursor: 'pointer' }}>✕</button>
               </div>
-
               {/* Price type */}
               <div style={{ display: 'flex', gap: 5, marginBottom: 8 }}>
                 {['retail', 'loose', 'wholesale'].map(pt => (
                   <button key={pt} onClick={() => updateItemField(itemKey, 'priceType', pt)} style={{ flex: 1, padding: 6, fontSize: 12, fontWeight: 'bold', borderRadius: 4, border: item.priceType === pt ? '2px solid #3b82f6' : '1px solid #e2e8f0', background: item.priceType === pt ? '#eff6ff' : 'white', color: item.priceType === pt ? '#3b82f6' : '#64748b', cursor: 'pointer' }}>{t[pt]}</button>
                 ))}
               </div>
-
               {/* Unit selector */}
               {baseUomName && (
                 <div className="no-print" style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 10, background: '#f8fafc', padding: 8, borderRadius: 8, border: '1px dashed #cbd5e1' }}>
@@ -2060,7 +2064,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
                   </div>
                 </div>
               )}
-
               {/* Batches + Warranty buttons */}
               <div className="no-print" style={{ display: 'flex', gap: 6, marginBottom: 8 }}>
                 <button onClick={() => setBatchVisibility(p => ({ ...p, [itemKey]: !p[itemKey] }))} style={{ flex: 1, padding: '6px 10px', background: isBV ? '#dbeafe' : '#f8fafc', color: isBV ? '#1d4ed8' : '#64748b', border: `1px solid ${isBV ? '#93c5fd' : '#e2e8f0'}`, borderRadius: 6, fontSize: 12, fontWeight: 'bold', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
@@ -2071,7 +2074,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
                   <span>🛡️</span><span>{t.warrantyDetails}</span>
                 </button>
               </div>
-
               {/* Batches panel */}
               {isBV && (
                 <div style={{ marginBottom: 8, padding: 8, background: '#f0f9ff', borderRadius: 8, border: '1px solid #bae6fd', maxHeight: 260, overflowY: 'auto' }}>
@@ -2083,7 +2085,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
                     ))}
                 </div>
               )}
-
               {/* Warranty panel */}
               {isWV && (
                 <div style={{ marginBottom: 8, padding: 8, background: '#fffbeb', borderRadius: 6, border: '1px solid #fde68a' }}>
@@ -2094,14 +2095,12 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
                   {calcWarrantyExpiry(item.warrantyPeriod) && <div style={{ marginTop: 4, fontSize: 10, color: '#16a34a', fontWeight: 'bold', textAlign: 'center' }}>✅ {t.warrantyExpires}: {calcWarrantyExpiry(item.warrantyPeriod)}</div>}
                 </div>
               )}
-
               {/* Price inputs */}
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8, marginBottom: 8 }}>
                 <div><label style={{ fontSize: 11, color: '#64748b' }}>{t.sellingPrice}</label><input type="number" inputMode="decimal" value={item.sellingPrice} onChange={e => updateItemField(itemKey, 'sellingPrice', e.target.value)} onFocus={onFocusSel} tabIndex={-1} style={{ width: '100%', minWidth: 0, textAlign: 'right', padding: '6px 8px', borderRadius: 4, border: '1px solid #e2e8f0', fontSize: 14, boxSizing: 'border-box', fontWeight: 'bold', height: 38 }} /></div>
                 <div><label style={{ fontSize: 11, color: '#f59e0b', fontWeight: 'bold' }}>{t.discPct}</label><input type="number" inputMode="decimal" value={item.discountPercent} onChange={e => updateItemField(itemKey, 'discountPercent', e.target.value)} onFocus={onFocusSel} tabIndex={-1} style={{ width: '100%', minWidth: 0, textAlign: 'right', padding: '6px 8px', borderRadius: 4, border: '2px solid #fcd34d', fontSize: 14, boxSizing: 'border-box', fontWeight: 'bold', background: '#fffbeb', color: '#b45309', height: 38 }} /></div>
                 <div><label style={{ fontSize: 11, color: '#f59e0b', fontWeight: 'bold' }}>{t.discAmt}</label><input type="number" inputMode="decimal" value={item.discAmount} onChange={e => updateItemField(itemKey, 'discAmount', e.target.value)} onFocus={onFocusSel} tabIndex={-1} style={{ width: '100%', minWidth: 0, textAlign: 'right', padding: '6px 8px', borderRadius: 4, border: '2px solid #fcd34d', fontSize: 14, boxSizing: 'border-box', fontWeight: 'bold', background: '#fffbeb', color: '#b45309', height: 38 }} /></div>
               </div>
-
               {/* Your price + qty */}
               <div style={{ display: 'grid', gridTemplateColumns: isSmallMobile ? '1fr' : 'minmax(0,1.4fr) minmax(0,0.8fr)', gap: 8, marginBottom: 8, alignItems: 'end' }}>
                 <div style={{ minWidth: 0 }}>
@@ -2120,7 +2119,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
                   </div>
                 </div>
               </div>
-
               {/* Line total */}
               <div style={{ textAlign: 'right' }}>
                 <span style={{ fontWeight: 'bold', fontSize: 18, color: '#1e40af' }}>{t.lineTotal}: Rs. {R2(item.lineTotal).toFixed(2)}</span>
@@ -2137,7 +2135,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
           );
         })}
       </div>
-
       {/* CUSTOMER SECTION WITH CLICK-TO-PROFILE */}
       <div className="no-print" style={{ background: 'white', padding: 12, borderRadius: 10, marginBottom: 15 }}>
         <div style={{ fontSize: 14, fontWeight: 'bold', color: '#64748b', marginBottom: 5 }}>{t.customer} <span className="kb-shortcut-badge">F2</span></div>
@@ -2163,7 +2160,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
                   <span>{selectedCustomer.name}</span>
                   {isPersistedCustomer(selectedCustomer) && <span style={{ fontSize: 13 }}>↗</span>}
                 </div>
-
                 {isPersistedCustomer(selectedCustomer) && (
                   <button
                     type="button"
@@ -2183,7 +2179,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
                   </button>
                 )}
               </div>
-
               {selectedCustomer.phone && <div style={{ fontSize: 13, color: '#64748b' }}>📞 {selectedCustomer.phone}</div>}
               {selectedCustomer.currentBalance != null && (
                 <div style={{ fontSize: 12, marginTop: 2 }}>
@@ -2290,7 +2285,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
           </div>
         )}
       </div>
-
       {/* TOTALS SECTION */}
       <div style={{ background: 'white', padding: 15, borderRadius: 10, boxShadow: '0 1px 3px rgba(0,0,0,0.1)' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 15, marginBottom: 6 }}>
@@ -2353,7 +2347,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
             <span>{invoiceProfitVal >= 0 ? '+' : ''}{fmt(invoiceProfitVal)}</span>
           </div>
         )}
-
         {/* PAYMENT METHODS */}
         <div className="no-print" style={{ marginTop: 15 }}>
           <div style={{ display: 'flex', gap: 5, marginBottom: 10 }}>
@@ -2402,13 +2395,11 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
             </div>
           </div>
         </div>
-
         {/* BALANCE */}
         <div style={{ marginTop: 10, padding: 12, background: balance >= 0 ? '#f0fdf4' : '#fef2f2', borderRadius: 8, textAlign: 'center' }}>
           <div style={{ fontSize: 14, color: '#64748b' }}>{t.balance}</div>
           <div style={{ fontSize: 24, fontWeight: 'bold', color: balance >= 0 ? '#16a34a' : '#dc2626' }}>{balance.toFixed(2)}</div>
         </div>
-
         {/* SAVE BUTTONS */}
         <div className="no-print" style={{ marginTop: 15, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
           <button 
@@ -2443,7 +2434,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
           </button>
         </div>
       </div>
-
       {/* ══════════════════════════════════════════════════════════
           ⚡ FAST STOCK-IN / QUICK PURCHASE MODAL
           ══════════════════════════════════════════════════════════ */}
@@ -2467,7 +2457,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
                 ✕
               </button>
             </div>
-
             {/* Modal Body */}
             <div style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 12 }}>
               
@@ -2496,7 +2485,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
                   ))}
                 </select>
               </div>
-
               {/* Quantity, Cost and Retail Price Inputs */}
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8 }}>
                 <div>
@@ -2513,7 +2501,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
                     style={{ width: '100%', padding: 10, borderRadius: 8, border: '2px solid #f59e0b', fontSize: 15, fontWeight: 'bold', textAlign: 'center', boxSizing: 'border-box' }}
                   />
                 </div>
-
                 <div>
                   <label style={{ fontSize: 11, fontWeight: 800, color: '#b45309', display: 'block', marginBottom: 4 }}>
                     {t.buyingCost}
@@ -2528,7 +2515,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
                     style={{ width: '100%', padding: 10, borderRadius: 8, border: '1px solid #cbd5e1', fontSize: 14, fontWeight: 'bold', textAlign: 'right', color: '#b45309', background: '#fffbeb', boxSizing: 'border-box' }}
                   />
                 </div>
-
                 <div>
                   <label style={{ fontSize: 11, fontWeight: 800, color: '#15803d', display: 'block', marginBottom: 4 }}>
                     {t.sellingPriceNew}
@@ -2544,7 +2530,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
                   />
                 </div>
               </div>
-
               {/* Total & Payment Method Card */}
               <div style={{ background: '#fef3c7', padding: '10px 14px', borderRadius: 10, border: '1px solid #fde68a', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 <div>
@@ -2553,7 +2538,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
                     Rs. {fmt(quickBuyQty * quickBuyCost)}
                   </div>
                 </div>
-
                 <div style={{ display: 'flex', gap: 4, background: 'white', padding: 3, borderRadius: 6, border: '1px solid #cbd5e1' }}>
                   <button
                     type="button"
@@ -2589,7 +2573,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
                   </button>
                 </div>
               </div>
-
               {/* Auto Add to Bill Checkbox */}
               <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, fontWeight: 700, color: '#334155', cursor: 'pointer', userSelect: 'none' }}>
                 <input 
@@ -2600,7 +2583,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
                 />
                 <span>{t.autoAddToBill}</span>
               </label>
-
               {/* Modal Buttons */}
               <div style={{ display: 'flex', gap: 10, marginTop: 4 }}>
                 <button
@@ -2630,12 +2612,10 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
                   {quickBuySaving ? '⏳ සුරැකෙමින්...' : `⚡ ${t.savePurchase}`}
                 </button>
               </div>
-
             </div>
           </div>
         </div>
       )}
-
       {/* ══════════════════════════════════════════════════════════
           OFFLINE-FIRST NEW CUSTOMER MODAL
           ══════════════════════════════════════════════════════════ */}
@@ -2686,7 +2666,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
                 </div>
               )}
             </div>
-
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginBottom: 16 }}>
               <div>
                 <label style={{ fontSize: 11, fontWeight: 700, color: '#475569', marginBottom: 3, display: 'block' }}>පාරිභෝගික නම (Name) *</label>
@@ -2697,7 +2676,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
                   style={{ width: '100%', padding: 11, border: '1px solid #cbd5e1', borderRadius: 8, boxSizing: 'border-box', fontSize: 14 }} 
                 />
               </div>
-
               <div>
                 <label style={{ fontSize: 11, fontWeight: 700, color: '#475569', marginBottom: 3, display: 'block' }}>දුරකථන අංකය (Phone) *</label>
                 <input 
@@ -2707,7 +2685,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
                   style={{ width: '100%', padding: 11, border: '1px solid #cbd5e1', borderRadius: 8, boxSizing: 'border-box', fontSize: 14 }} 
                 />
               </div>
-
               <div>
                 <label style={{ fontSize: 11, fontWeight: 700, color: '#475569', marginBottom: 3, display: 'block' }}>ලිපිනය (Address)</label>
                 <input 
@@ -2717,7 +2694,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
                   style={{ width: '100%', padding: 11, border: '1px solid #cbd5e1', borderRadius: 8, boxSizing: 'border-box', fontSize: 14 }} 
                 />
               </div>
-
               <div>
                 <label style={{ fontSize: 11, fontWeight: 700, color: '#475569', marginBottom: 3, display: 'block' }}>ණය සීමාව (Credit Limit)</label>
                 <input 
@@ -2729,7 +2705,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
                 />
               </div>
             </div>
-
             <div style={{ display: 'flex', gap: 10 }}>
               <button 
                 onClick={() => { 
@@ -2751,7 +2726,6 @@ export default function POSInvoice({ mode = 'invoice', lang: initialLang = 'si' 
           </div>
         </div>
       )}
-
       {/* POPUP IMAGE */}
       {popupImage && (
         <div 
