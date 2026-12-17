@@ -1,5 +1,5 @@
 'use client';
-// components/SyncButton.jsx · v5.0 (3-Way Deep Reconcile & Parity Engine: Dexie ⇄ Cloud ⇄ Single JSON)
+// components/SyncButton.jsx · v5.2 (High-Reliability 3-Way Parity & Offline Sync Engine)
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { db, auth, getDb, app } from '@/lib/firebase';
@@ -25,6 +25,22 @@ const getSafeFirestoreDb = () => {
     if (app) return getFirestore(app);
   } catch (e) {}
   return db || null;
+};
+
+// Check if a record is genuinely pending local sync
+const isRecordPending = (r, activeUid) => {
+  if (!r) return false;
+  const recordUid = String(r.uid || r.userId || '').trim();
+  // If record has UID, verify it matches active user; if no UID, allow sync under current user
+  if (recordUid && activeUid && recordUid !== activeUid) return false;
+
+  return (
+    r.synced === 0 ||
+    r.synced === false ||
+    r._synced === false ||
+    r._isPendingSync === true ||
+    r._localSaved === true
+  );
 };
 
 // Clean data before saving to Dexie IndexedDB
@@ -57,7 +73,8 @@ const sanitizeForFirestore = (val) => {
 
   const cleaned = {};
   for (const [key, value] of Object.entries(val)) {
-    if (key === '_synced' || key === 'synced' || key === '_localSaved') continue;
+    // Strip local-only metadata flags
+    if (key === '_synced' || key === 'synced' || key === '_localSaved' || key === '_isPendingSync') continue;
     if (value !== undefined && typeof value !== 'function' && typeof value !== 'symbol') {
       const sanitizedVal = sanitizeForFirestore(value);
       if (sanitizedVal !== null && sanitizedVal !== undefined) cleaned[key] = sanitizedVal;
@@ -179,11 +196,7 @@ export default function SyncButton() {
       if (!localTable) continue;
       try {
         const allLocal = await localTable.toArray();
-        const pending = allLocal.filter(
-          (r) =>
-            String(r.uid || r.userId || '').trim() === activeUid &&
-            (r._synced === false || r.synced === 0 || !r.synced)
-        );
+        const pending = allLocal.filter((r) => isRecordPending(r, activeUid));
         totalPending += pending.length;
       } catch (e) {}
     }
@@ -191,7 +204,7 @@ export default function SyncButton() {
     return totalPending;
   }, [activeUid]);
 
-  // 1. FAST BATCHED UPLOAD (LOCAL -> CLOUD)
+  // 1. FAST BATCHED UPLOAD (LOCAL -> CLOUD) WITH SINGLE-DOC FALLBACK
   const uploadLocalPendingToCloud = useCallback(async (forcedUid) => {
     const uidToUse = String(forcedUid || activeUid || '').trim();
     if (!uidToUse || !navigator.onLine || !localDb) return { uploaded: 0, errors: 0 };
@@ -216,18 +229,12 @@ export default function SyncButton() {
         continue;
       }
 
-      const pendingRecords = allLocal.filter(
-        (r) =>
-          String(r.uid || r.userId || '').trim() === uidToUse &&
-          (r._synced === false || r.synced === 0 || !r.synced)
-      );
-
+      const pendingRecords = allLocal.filter((r) => isRecordPending(r, uidToUse));
       if (pendingRecords.length === 0) continue;
 
       const primaryCol = target.firestoreCols[0];
-
-      // Process in batches of 400 to comply with Firestore 500 ops limit
       const chunkSize = 400;
+
       for (let i = 0; i < pendingRecords.length; i += chunkSize) {
         const chunk = pendingRecords.slice(i, i + chunkSize);
         const batch = writeBatch(firestore);
@@ -246,6 +253,7 @@ export default function SyncButton() {
             userId: uidToUse,
             synced: 1,
             _synced: true,
+            _isPendingSync: false,
             _localSaved: false,
             syncedAt: nowIso,
           };
@@ -258,7 +266,6 @@ export default function SyncButton() {
 
         try {
           await batch.commit();
-          // Update local records status
           for (const lKey of target.localKeys) {
             if (localDb[lKey]) {
               await safeBulkPut(localDb[lKey], recordsToUpdateLocal);
@@ -269,6 +276,17 @@ export default function SyncButton() {
           if (e?.code === 'resource-exhausted') {
             quotaCooldownRef.current = Date.now() + 60000;
             break;
+          }
+          // Individual fallback retry if batch commit fails
+          for (const rec of recordsToUpdateLocal) {
+            try {
+              const cleanDoc = sanitizeForFirestore(rec);
+              await setDoc(doc(firestore, primaryCol, rec.id), cleanDoc, { merge: true });
+              for (const lKey of target.localKeys) {
+                if (localDb[lKey]) await localDb[lKey].put(rec);
+              }
+              totalUploaded += 1;
+            } catch (err) {}
           }
         }
       }
@@ -325,11 +343,10 @@ export default function SyncButton() {
           const localRecord = localExistingMap.get(String(cloudClean.id || docId));
 
           // If local record exists and has unsaved pending changes with a newer local timestamp, keep local
-          if (localRecord && (localRecord._synced === false || localRecord.synced === 0)) {
+          if (localRecord && isRecordPending(localRecord, uidToUse)) {
             const localTime = getRecordTime(localRecord);
             const cloudTime = getRecordTime(cloudClean);
             if (localTime > cloudTime) {
-              // Local is newer & unsynced -> will be pushed in next upload pass
               continue;
             }
           }
@@ -343,6 +360,7 @@ export default function SyncButton() {
             userId: uidToUse,
             synced: 1,
             _synced: true,
+            _isPendingSync: false,
             _localSaved: false,
           });
         }
@@ -380,7 +398,6 @@ export default function SyncButton() {
 
       await refreshPendingCount();
 
-      // Collect parity statistics across Dexie tables
       let totalDexieCount = 0;
       for (const target of TARGET_DEFINITIONS) {
         if (localDb[target.localKeys[0]]) {
@@ -407,7 +424,7 @@ export default function SyncButton() {
     }
   }, [activeUid, fbUser, uploadLocalPendingToCloud, downloadCloudToLocalMerged, refreshPendingCount]);
 
-  // Periodic Auto-Sync (Every 15s) & Online Event
+  // Periodic Auto-Sync (Every 12s) & Online Event
   useEffect(() => {
     if (isDuplicate || !activeUid) return;
 
@@ -416,7 +433,7 @@ export default function SyncButton() {
       if (!isSyncingRef.current && navigator.onLine) {
         uploadLocalPendingToCloud(activeUid);
       }
-    }, 15000);
+    }, 12000);
 
     const handleOnline = () => {
       setStatusMsg('🌐 Connection restored! Running 3-Way Auto Reconcile...');
