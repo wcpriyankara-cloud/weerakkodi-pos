@@ -4,7 +4,7 @@
 // 🌐 Universal Multi-Device Cloud Sync · Cross-Terminal Live Ledger
 // 🛡️ Strict Active UID Protection · 100% Offline-First Indexed DB Access
 // 👤 Edit Customer Profile & Profile Picture (Instant Compressed Base64 Storage)
-// 💰 Full Support for Excess / Advance Payments & Running Ledger Balances
+// 💰 Real-time Live Balance Calculation While Typing (Add Debt & Payment)
 // 💾 Instant Local PC Hard Disk Save & Non-Blocking Async Background Cloud Sync
 // 🖨️ Direct Integration with InvoiceOutputManager.jsx with Accurate Prev/New Debt Calculations
 
@@ -38,20 +38,25 @@ const toNum = (v) => {
   const n = parseFloat(String(v).replace(/,/g, '').trim());
   return isNaN(n) ? 0 : n;
 };
+
 const fmt = (v) =>
   toNum(v).toLocaleString('en-US', {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   });
+
 const pad2 = (n) => String(n).padStart(2, '0');
+
 const nowHHMM24 = () => {
   const d = new Date();
   return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
 };
+
 const localDateStr = () => {
   const d = new Date();
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
 };
+
 const getTsMs = (ts) => {
   if (!ts) return 0;
   try {
@@ -65,6 +70,7 @@ const getTsMs = (ts) => {
     return 0;
   }
 };
+
 const fmtDate = (ts) => {
   if (!ts) return '-';
   try {
@@ -80,6 +86,7 @@ const fmtDate = (ts) => {
     return '-';
   }
 };
+
 const fmtTime = (ts) => {
   if (!ts) return '';
   try {
@@ -94,6 +101,7 @@ const fmtTime = (ts) => {
     return '';
   }
 };
+
 const parseRecordDateTime = (raw) => {
   let tsMs = 0;
   if (raw.timestamp && typeof raw.timestamp === 'number') {
@@ -116,6 +124,7 @@ const parseRecordDateTime = (raw) => {
       if (!isNaN(justDate.getTime())) tsMs = justDate.getTime();
     }
   }
+
   let dateFormatted = raw.date || '';
   let timeFormatted = raw.time || '';
   if (tsMs) {
@@ -125,6 +134,7 @@ const parseRecordDateTime = (raw) => {
   if (!dateFormatted) dateFormatted = '-';
   return { tsMs, date: dateFormatted, time: timeFormatted };
 };
+
 const normalizePhone = (p) => {
   const digits = String(p || '').replace(/\D/g, '');
   return digits.length >= 9 ? digits.slice(-9) : '';
@@ -142,9 +152,11 @@ const isRecordForCustomer = (rec, idSet, phoneList, nameStr, resolvedCid) => {
     rec.customerRef ||
     ''
   ).trim();
+
   if (recCusId) {
     return idSet.has(recCusId) || recCusId === String(resolvedCid).trim();
   }
+
   const rawP = rec.customerPhone || rec.phone || rec.mobile || rec.partyPhone || rec.telephone || '';
   const recPhone = normalizePhone(rawP);
   if (recPhone && recPhone.length === 9) {
@@ -152,6 +164,7 @@ const isRecordForCustomer = (rec, idSet, phoneList, nameStr, resolvedCid) => {
       return true;
     }
   }
+
   if (nameStr && nameStr.length >= 3) {
     const recName = String(rec.customerName || rec.customer || rec.name || rec.partyName || '').trim().toLowerCase();
     if (recName && recName === nameStr) {
@@ -167,6 +180,7 @@ const getCustomerRecordsFast = async (tableName, cid, idSet, phoneList, nameStr)
     const table = localDb[tableName];
     let items = [];
     let indexedQueried = false;
+
     if (typeof table.where === 'function') {
       try {
         const byCusId = await table.where('customerId').equals(cid).toArray();
@@ -176,6 +190,7 @@ const getCustomerRecordsFast = async (tableName, cid, idSet, phoneList, nameStr)
         }
       } catch {}
     }
+
     if (!indexedQueried || items.length === 0) {
       if (typeof table.toArray === 'function') {
         const fullArr = await table.toArray();
@@ -421,6 +436,7 @@ export default function CustomerDetailClient({
   ).trim();
 
   const [resolvedId, setResolvedId] = useState(propCustomerId || initialCustomer?.id || '');
+
   useEffect(() => {
     if (propCustomerId) {
       setResolvedId(propCustomerId);
@@ -450,15 +466,17 @@ export default function CustomerDetailClient({
   const [syncing, setSyncing] = useState(false);
   const [activeTab, setActiveTab] = useState('all');
   const [searchTerm, setSearchTerm] = useState('');
-
   const [outputInvoice, setOutputInvoice] = useState(null);
 
+  // Loan Modal & Form
   const [showAddLoanModal, setShowAddLoanModal] = useState(false);
   const [loanForm, setLoanForm] = useState({
     amount: '',
     notes: '',
     date: localDateStr(),
   });
+
+  // Payment Modal & Form
   const [showAddPayModal, setShowAddPayModal] = useState(false);
   const [payForm, setPayForm] = useState({
     amount: '',
@@ -468,6 +486,7 @@ export default function CustomerDetailClient({
     date: localDateStr(),
   });
 
+  // Edit Customer Modal & Form
   const [showEditCustomerModal, setShowEditCustomerModal] = useState(false);
   const [isSavingCustomer, setIsSavingCustomer] = useState(false);
   const [customerForm, setCustomerForm] = useState({
@@ -514,13 +533,12 @@ export default function CustomerDetailClient({
   const triggerBackgroundPendingSync = useCallback(async () => {
     if (!db || isSyncingInProgressRef.current) return;
     if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-
     isSyncingInProgressRef.current = true;
+
     try {
       if (typeof ensureDbOpen === 'function') {
         try { await ensureDbOpen(); } catch {}
       }
-
       const uidToUse = effectiveUid || 'local_user';
 
       // A. Sync Pending Transactions
@@ -572,7 +590,6 @@ export default function CustomerDetailClient({
             updatedAt: serverTimestamp(),
           };
           delete cleanCust._isPendingSync;
-
           await setDoc(doc(db, 'customers', String(resolvedId).trim()), cleanCust, { merge: true });
           await safeLocalDbUpdate('customers', String(resolvedId).trim(), { synced: 1, _isPendingSync: false });
         }
@@ -604,6 +621,7 @@ export default function CustomerDetailClient({
       await loadCustomerData();
       showToast('🌐 Internet සම්බන්ධ විය! Cloud Sync සාර්ථකයි.');
     };
+
     const handleOffline = () => {
       setIsOnline(false);
       showToast('⚠️ Offline Mode: දත්ත පරිගණකයේ සුරැකේ.');
@@ -625,6 +643,7 @@ export default function CustomerDetailClient({
   const loadCustomerData = useCallback(async () => {
     if (!resolvedId) return;
     const cid = String(resolvedId).trim();
+
     try {
       if (typeof ensureDbOpen === 'function') {
         try { await ensureDbOpen(); } catch {}
@@ -648,6 +667,7 @@ export default function CustomerDetailClient({
       if (!custObj && initialCustomerRef.current) {
         custObj = initialCustomerRef.current;
       }
+
       if (custObj) {
         setCustomer(custObj);
       }
@@ -664,6 +684,7 @@ export default function CustomerDetailClient({
       const phoneList = [custObj?.phone, custObj?.mobile, custObj?.telephone]
         .map((p) => normalizePhone(p))
         .filter((p) => p && p.length === 9);
+
       const nameStr = String(custObj?.name || '').trim().toLowerCase();
 
       const [
@@ -783,11 +804,13 @@ export default function CustomerDetailClient({
               invMap.set(norm.id, norm);
               safeSaveToLocalTable('invoices', { ...inv, synced: 1 });
             });
+
             cloudLoans.forEach((ln) => {
               const norm = normalizeLoan(ln, ln.id);
               loanMap.set(getRecordUniqueKey(ln, ln.id), norm);
               safeSaveToLocalTable('loans', { ...ln, synced: 1 });
             });
+
             cloudCusPays.forEach((p) => {
               const norm = normalizePayment(p, p.id || p.docId);
               payMap.set(getRecordUniqueKey(p, p.id || p.docId), norm);
@@ -824,16 +847,20 @@ export default function CustomerDetailClient({
     const totalLoansAdded = loans.reduce((s, l) => s + toNum(l.amount), 0);
     const totalPaymentsReceived = payments.reduce((s, p) => s + toNum(p.amount), 0);
     const totalSettlementDiscounts = payments.reduce((s, p) => s + toNum(p.discount), 0);
+
     const openingBal = toNum(customer?.openingBalance || 0);
     const netLedgerBalance =
       openingBal + totalInvoiceDebtAdded + totalLoansAdded - (totalPaymentsReceived + totalSettlementDiscounts);
+
     const officialBalance =
       customer && (customer.currentBalance !== undefined || customer.balance !== undefined)
         ? toNum(customer.currentBalance !== undefined ? customer.currentBalance : customer.balance)
         : netLedgerBalance;
+
     const isExcess = officialBalance < -0.01;
     const debtBalance = Math.max(0, officialBalance);
     const excessBalance = isExcess ? Math.abs(officialBalance) : 0;
+
     return {
       totalInvoicesCount: invoices.length,
       totalInvoicesNet,
@@ -853,9 +880,7 @@ export default function CustomerDetailClient({
   }, [invoices, loans, payments, customer]);
 
   /* ════════════════════════════════════════
-     4.1 PRECISE RUNNING LEDGER MAP (KEY FIX)
-     සෑම ගනුදෙනුවකම පෙර ණය & නව ණය නිවැරදිව
-     ගණනය කරන Chronological Balance Engine එක
+     4.1 PRECISE RUNNING LEDGER MAP
   ════════════════════════════════════════ */
   const runningBalanceMap = useMemo(() => {
     const allAsc = [
@@ -908,23 +933,116 @@ export default function CustomerDetailClient({
 
       running = after;
     }
-
     return map;
   }, [invoices, loans, payments, customer?.openingBalance]);
 
   /* ════════════════════════════════════════
-     5. ADD MANUAL LOAN (OFFLINE SAFE)
+     5. EDIT CUSTOMER DETAILS (OFFLINE FIRST)
+  ════════════════════════════════════════ */
+  const handleProfileImageChange = (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      const img = new Image();
+      img.onload = () => {
+        const canvas = document.createElement('canvas');
+        const maxDim = 320;
+        let w = img.width;
+        let h = img.height;
+        if (w > h && w > maxDim) {
+          h = Math.round((h * maxDim) / w);
+          w = maxDim;
+        } else if (h > maxDim) {
+          w = Math.round((w * maxDim) / h);
+          h = maxDim;
+        }
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, w, h);
+        const compressedBase64 = canvas.toDataURL('image/jpeg', 0.75);
+        setCustomerForm((prev) => ({ ...prev, profilePicture: compressedBase64 }));
+      };
+      img.src = ev.target.result;
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleEditCustomerSubmit = async (e) => {
+    if (e) e.preventDefault();
+    if (!customerForm.name.trim()) {
+      return alert('කරුණාකර පාරිභෝගිකයාගේ නම ඇතුළත් කරන්න.');
+    }
+
+    setIsSavingCustomer(true);
+    try {
+      const nowIso = new Date().toISOString();
+      const cleanPhone = customerForm.phone.trim();
+      const updatedCust = {
+        ...(customer || {}),
+        id: resolvedId,
+        customerId: customer?.customerId || resolvedId,
+        name: customerForm.name.trim(),
+        phone: cleanPhone,
+        nic: customerForm.nic.trim(),
+        address: customerForm.address.trim(),
+        creditLimit: customerForm.creditLimit ? toNum(customerForm.creditLimit) : 0,
+        notes: customerForm.notes.trim(),
+        profilePicture: customerForm.profilePicture || '',
+        updatedAt: nowIso,
+        synced: 0,
+        _isPendingSync: true,
+      };
+
+      // 1. Instant Optimistic State Update
+      setCustomer(updatedCust);
+      if (onUpdate) onUpdate(updatedCust);
+
+      // 2. Save to Local Dexie DB
+      await safeSaveToLocalTable('customers', updatedCust);
+      await safeLocalDbUpdate('customers', resolvedId, updatedCust);
+
+      setShowEditCustomerModal(false);
+      showToast('✅ පාරිභෝගික තොරතුරු සාර්ථකව යාවත්කාලීන විය!');
+
+      // 3. Background Cloud Sync
+      if (isOnline && db) {
+        setDoc(doc(db, 'customers', String(resolvedId).trim()), {
+          ...updatedCust,
+          uid: effectiveUid || 'local_user',
+          synced: 1,
+          updatedAt: serverTimestamp(),
+        }, { merge: true })
+          .then(() => {
+            safeLocalDbUpdate('customers', resolvedId, { synced: 1, _isPendingSync: false });
+          })
+          .catch((err) => console.warn('Cloud sync error for customer edit:', err));
+      }
+    } catch (err) {
+      console.error('Error saving customer profile:', err);
+      alert('පාරිභෝගික තොරතුරු සුරැකීමේදී දෝෂයක් ඇතිවිය.');
+    } finally {
+      setIsSavingCustomer(false);
+    }
+  };
+
+  /* ════════════════════════════════════════
+     6. ADD MANUAL LOAN (OFFLINE SAFE)
   ════════════════════════════════════════ */
   const handleAddLoanSubmit = async (e) => {
     if (e) e.preventDefault();
     const amt = toNum(loanForm.amount);
     if (amt <= 0) return alert('කරුණාකර වලංගු ණය මුදලක් ඇතුළත් කරන්න.');
+
     setIsSavingAction(true);
     const refNo = `CRD${Date.now().toString(36).toUpperCase().slice(-8)}`;
     const dateStr = loanForm.date || localDateStr();
     const timeStr = nowHHMM24();
     const nowIso = new Date().toISOString();
     const createdDocId = `crd_${Date.now()}`;
+
     const prevBal = toNum(ledgerStats.officialBalance);
     const newBal = prevBal + amt;
     const excessAmount = newBal < 0 ? Math.abs(newBal) : 0;
@@ -971,6 +1089,7 @@ export default function CustomerDetailClient({
     }));
 
     if (onUpdate) onUpdate({ currentBalance: newBal, balance: newBal, advanceBalance: excessAmount });
+
     setShowAddLoanModal(false);
     setLoanForm({ amount: '', notes: '', date: localDateStr() });
     setIsSavingAction(false);
@@ -997,20 +1116,23 @@ export default function CustomerDetailClient({
   };
 
   /* ════════════════════════════════════════
-     6. RECEIVE PAYMENT (OFFLINE SAFE)
+     7. RECEIVE PAYMENT (OFFLINE SAFE)
   ════════════════════════════════════════ */
   const handleReceivePaymentSubmit = async (e) => {
     if (e) e.preventDefault();
     const amt = toNum(payForm.amount);
     const disc = toNum(payForm.discount);
     const totalDeducted = amt + disc;
+
     if (totalDeducted <= 0) return alert('කරුණාකර වලංගු ගෙවීම් මුදලක් ඇතුළත් කරන්න.');
+
     setIsSavingAction(true);
     const refNo = `PAY${Date.now().toString(36).toUpperCase().slice(-8)}`;
     const dateStr = payForm.date || localDateStr();
     const timeStr = nowHHMM24();
     const nowIso = new Date().toISOString();
     const createdDocId = `pay_${Date.now()}`;
+
     const prevBal = toNum(ledgerStats.officialBalance);
     const rawNewBal = prevBal - totalDeducted;
     const excessAmount = rawNewBal < 0 ? Math.abs(rawNewBal) : 0;
@@ -1065,6 +1187,7 @@ export default function CustomerDetailClient({
     }));
 
     if (onUpdate) onUpdate({ currentBalance: rawNewBal, balance: rawNewBal, advanceBalance: excessAmount });
+
     setShowAddPayModal(false);
     setPayForm({
       amount: '',
@@ -1098,14 +1221,12 @@ export default function CustomerDetailClient({
   };
 
   /* ════════════════════════════════════════
-     7. PRINT & STATEMENT HANDLERS (FIXED)
-     පෙර ණය සහ නව ණය 100% නිවැරදිව මුද්‍රණයට යැවීම
+     8. PRINT & STATEMENT HANDLERS
   ════════════════════════════════════════ */
   const handlePrintInvoice = (inv) => {
     const runData = runningBalanceMap.get(String(inv.id));
     const invoiceDebtAdded = Math.max(0, toNum(inv.netAmount) - toNum(inv.payAmount));
 
-    // පෙර ණය (Previous Debt) ගණනය
     let prevBal = 0;
     if (inv.previousBalance !== undefined) prevBal = toNum(inv.previousBalance);
     else if (inv.balanceBefore !== undefined) prevBal = toNum(inv.balanceBefore);
@@ -1114,7 +1235,6 @@ export default function CustomerDetailClient({
     else if (inv._raw?.balanceBefore !== undefined) prevBal = toNum(inv._raw.balanceBefore);
     else prevBal = toNum(ledgerStats.officialBalance) - invoiceDebtAdded;
 
-    // නව ණය (New Debt) ගණනය
     let newBal = 0;
     if (inv.newBalance !== undefined) newBal = toNum(inv.newBalance);
     else if (inv.balanceAfter !== undefined) newBal = toNum(inv.balanceAfter);
@@ -1134,23 +1254,19 @@ export default function CustomerDetailClient({
       customerName: customer?.name || inv.customerName,
       customerPhone: customer?.phone || inv.customerPhone,
       customerAddress: customer?.address || inv.customerAddress,
-      // All possible aliases for Thermal/A4 templates
       previousBalance: prevBal,
       prevBalance: prevBal,
       balanceBefore: prevBal,
       debtBefore: debtBefore,
       oldBalance: prevBal,
-
       newBalance: newBal,
       balanceAfter: newBal,
       debtAfter: debtAfter,
       currentBalance: newBal,
       customerBalance: newBal,
       excessAmount: excessAmount,
-
       balance: invoiceDebtAdded,
       invoiceBalance: invoiceDebtAdded,
-
       customer: {
         id: customer?.id || resolvedId,
         name: customer?.name || inv.customerName,
@@ -1178,7 +1294,6 @@ export default function CustomerDetailClient({
 
     let prevBal = 0;
     let rawNewBal = 0;
-
     if (pay.balanceBefore !== undefined) {
       prevBal = toNum(pay.balanceBefore);
       rawNewBal = pay.balanceAfter !== undefined ? toNum(pay.balanceAfter) : prevBal - totalSettled;
@@ -1219,13 +1334,11 @@ export default function CustomerDetailClient({
       payAmount: amt,
       paidAmount: amt,
       discount: disc,
-
       previousBalance: prevBal,
       prevBalance: prevBal,
       balanceBefore: prevBal,
       debtBefore: prevDebt,
       oldBalance: prevBal,
-
       newBalance: rawNewBal,
       balanceAfter: rawNewBal,
       currentBalance: rawNewBal,
@@ -1233,7 +1346,6 @@ export default function CustomerDetailClient({
       customerBalance: rawNewBal,
       balance: actualNewDebt,
       excessAmount: excessAmount,
-
       customer: {
         id: customer?.id || resolvedId,
         name: customer?.name || pay.customerName || 'පාරිභෝගිකයා',
@@ -1271,7 +1383,6 @@ export default function CustomerDetailClient({
 
     let prevBal = 0;
     let newBal = 0;
-
     if (ln.balanceBefore !== undefined) {
       prevBal = toNum(ln.balanceBefore);
       newBal = ln.balanceAfter !== undefined ? toNum(ln.balanceAfter) : prevBal + amt;
@@ -1310,13 +1421,11 @@ export default function CustomerDetailClient({
       grossTotal: amt,
       netAmount: amt,
       payAmount: 0,
-
       previousBalance: prevBal,
       prevBalance: prevBal,
       balanceBefore: prevBal,
       debtBefore: prevDebt,
       oldBalance: prevBal,
-
       newBalance: newBal,
       balanceAfter: newBal,
       currentBalance: newBal,
@@ -1324,7 +1433,6 @@ export default function CustomerDetailClient({
       customerBalance: newBal,
       balance: actualNewDebt,
       excessAmount: excessAmount,
-
       customer: {
         id: customer?.id || resolvedId,
         name: customer?.name || ln.customerName || 'පාරිභෝගිකයා',
@@ -1386,15 +1494,30 @@ export default function CustomerDetailClient({
     });
   }, [combinedTimeline, searchTerm]);
 
+  /* ════════════════════════════════════════
+     9. LIVE BALANCE COMPUTATIONS FOR MODALS
+  ════════════════════════════════════════ */
+  // 9.1 Add Loan Live Balance
+  const currentOfficialBal = toNum(ledgerStats.officialBalance);
+  const enteredLoanAmt = toNum(loanForm.amount);
+  const loanProjectedNewBal = currentOfficialBal + enteredLoanAmt;
+
+  // 9.2 Receive Payment Live Balance
+  const enteredPayAmt = toNum(payForm.amount);
+  const enteredPayDisc = toNum(payForm.discount);
+  const totalPayDeduction = enteredPayAmt + enteredPayDisc;
+  const payProjectedNewBal = currentOfficialBal - totalPayDeduction;
+
   return (
     <div style={S.container}>
       {toastMsg && <div style={S.toast}>{toastMsg}</div>}
-      
+
       {/* ── TOP CUSTOMER PROFILE CARD ── */}
       <div style={S.profileCard}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap' }}>
           <div
             onClick={() => setShowEditCustomerModal(true)}
+            title="පාරිභෝගික තොරතුරු සංස්කරණය කරන්න"
             style={{ position: 'relative', cursor: 'pointer', flexShrink: 0 }}
           >
             {customer?.profilePicture || customer?.photoUrl ? (
@@ -1414,11 +1537,19 @@ export default function CustomerDetailClient({
             )}
             <div style={S.avatarCameraBadge}>📷</div>
           </div>
+
           <div style={{ flex: 1, minWidth: 220 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
               <h2 style={{ margin: 0, fontSize: 22, fontWeight: 900, color: '#0f172a' }}>
                 {customer?.name || 'පාරිභෝගික විස්තර'}
               </h2>
+              <button
+                onClick={() => setShowEditCustomerModal(true)}
+                style={S.btnEditProfile}
+                title="තොරතුරු සංස්කරණය"
+              >
+                ✏️ සංස්කරණය
+              </button>
               {!isOnline && (
                 <span style={{ ...S.badge, background: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca' }}>
                   ⚡ Offline Mode (Local DB)
@@ -1430,11 +1561,15 @@ export default function CustomerDetailClient({
                 </span>
               )}
             </div>
+
             <div style={{ display: 'flex', gap: 16, marginTop: 6, fontSize: 13, color: '#475569', flexWrap: 'wrap' }}>
               {customer?.phone && <span>📞 <strong>{customer.phone}</strong></span>}
+              {customer?.nic && <span>🪪 NIC: <strong>{customer.nic}</strong></span>}
               {customer?.address && <span>📍 {customer.address}</span>}
+              {customer?.creditLimit > 0 && <span>🛡️ සීමාව: Rs. {fmt(customer.creditLimit)}</span>}
             </div>
           </div>
+
           <div style={{ textAlign: 'right', display: 'flex', flexDirection: 'column', gap: 8, alignItems: 'flex-end' }}>
             <div>
               <div style={{ fontSize: 11, fontWeight: 800, color: '#64748b', textTransform: 'uppercase' }}>
@@ -1450,6 +1585,7 @@ export default function CustomerDetailClient({
                 Rs. {fmt(ledgerStats.officialBalance)}
               </div>
             </div>
+
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
               <button onClick={() => setShowAddPayModal(true)} style={S.btnPay}>
                 💵 මුදල් ලබාගැනීම
@@ -1495,6 +1631,7 @@ export default function CustomerDetailClient({
             </button>
           ))}
         </div>
+
         <div style={{ position: 'relative', minWidth: 220 }}>
           <input
             type="text"
@@ -1565,14 +1702,141 @@ export default function CustomerDetailClient({
         )}
       </div>
 
-      {/* ── MODALS (LOAN & PAYMENT) ── */}
+      {/* ── 10. EDIT CUSTOMER PROFILE MODAL ── */}
+      {showEditCustomerModal && (
+        <div style={S.modalOverlay}>
+          <div style={{ ...S.modalBox, maxWidth: 520 }}>
+            <div style={S.modalHead}>
+              <h3 style={{ margin: 0, fontSize: 18, color: '#0f172a' }}>
+                👤 පාරිභෝගික තොරතුරු සංස්කරණය (Edit Profile)
+              </h3>
+              <button onClick={() => setShowEditCustomerModal(false)} style={S.closeModalBtn}>✕</button>
+            </div>
+
+            <form onSubmit={handleEditCustomerSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              {/* Photo Upload */}
+              <div style={{ display: 'flex', alignItems: 'center', gap: 14, padding: '10px', background: '#f8fafc', borderRadius: 12 }}>
+                {customerForm.profilePicture ? (
+                  <img
+                    src={customerForm.profilePicture}
+                    alt="Preview"
+                    style={{ width: 56, height: 56, borderRadius: '50%', objectFit: 'cover', border: '2px solid #3b82f6' }}
+                  />
+                ) : (
+                  <div style={{ ...S.avatarPlaceholder, width: 56, height: 56, fontSize: 20 }}>
+                    {(customerForm.name || 'C')[0]?.toUpperCase()}
+                  </div>
+                )}
+                <div style={{ flex: 1 }}>
+                  <label style={{ ...S.label, marginBottom: 4 }}>පාරිභෝගික ඡායාරූපය (Photo)</label>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    onChange={handleProfileImageChange}
+                    style={{ fontSize: 12 }}
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label style={S.label}>පාරිභෝගිකයාගේ සම්පූර්ණ නම *</label>
+                <input
+                  type="text"
+                  required
+                  value={customerForm.name}
+                  onChange={(e) => setCustomerForm({ ...customerForm, name: e.target.value })}
+                  style={S.input}
+                  placeholder="නම ඇතුළත් කරන්න..."
+                />
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                <div>
+                  <label style={S.label}>දුරකථන අංකය</label>
+                  <input
+                    type="text"
+                    value={customerForm.phone}
+                    onChange={(e) => setCustomerForm({ ...customerForm, phone: e.target.value })}
+                    style={S.input}
+                    placeholder="07XXXXXXXX"
+                  />
+                </div>
+                <div>
+                  <label style={S.label}>ජාතික හැඳුනුම්පත් අංකය (NIC)</label>
+                  <input
+                    type="text"
+                    value={customerForm.nic}
+                    onChange={(e) => setCustomerForm({ ...customerForm, nic: e.target.value })}
+                    style={S.input}
+                    placeholder="NIC No"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label style={S.label}>ලිපිනය (Address)</label>
+                <input
+                  type="text"
+                  value={customerForm.address}
+                  onChange={(e) => setCustomerForm({ ...customerForm, address: e.target.value })}
+                  style={S.input}
+                  placeholder="ලිපිනය..."
+                />
+              </div>
+
+              <div>
+                <label style={S.label}>ණය සීමාව (Credit Limit Rs.)</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  value={customerForm.creditLimit}
+                  onChange={(e) => setCustomerForm({ ...customerForm, creditLimit: e.target.value })}
+                  style={S.input}
+                  placeholder="උදා: 50000"
+                />
+              </div>
+
+              <div>
+                <label style={S.label}>විශේෂ සටහන් (Notes)</label>
+                <input
+                  type="text"
+                  value={customerForm.notes}
+                  onChange={(e) => setCustomerForm({ ...customerForm, notes: e.target.value })}
+                  style={S.input}
+                  placeholder="වෙනත් විස්තර..."
+                />
+              </div>
+
+              <div style={{ display: 'flex', gap: 10, marginTop: 10 }}>
+                <button
+                  type="button"
+                  onClick={() => setShowEditCustomerModal(false)}
+                  style={S.btnCancel}
+                >
+                  අවලංගු කරන්න
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSavingCustomer}
+                  style={S.btnSaveCustomer}
+                >
+                  {isSavingCustomer ? 'සුරැකෙමින් පවතී...' : '💾 වෙනස්කම් සුරකින්න'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ── 11. ADD LOAN MODAL WITH REALTIME BALANCE PREVIEW ── */}
       {showAddLoanModal && (
         <div style={S.modalOverlay}>
           <div style={S.modalBox}>
             <div style={S.modalHead}>
-              <h3 style={{ margin: 0 }}>➕ ණය එකතු කිරීම (Add Debt)</h3>
+              <h3 style={{ margin: 0, color: '#9a3412', fontSize: 18 }}>➕ ණය එකතු කිරීම (Add Debt)</h3>
               <button onClick={() => setShowAddLoanModal(false)} style={S.closeModalBtn}>✕</button>
             </div>
+
             <form onSubmit={handleAddLoanSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
               <div>
                 <label style={S.label}>ණය මුදල (Rs.) *</label>
@@ -1583,34 +1847,58 @@ export default function CustomerDetailClient({
                   autoFocus
                   value={loanForm.amount}
                   onChange={(e) => setLoanForm({ ...loanForm, amount: e.target.value })}
-                  style={{ ...S.input, fontSize: 18, color: '#dc2626', fontWeight: 800 }}
+                  style={{ ...S.input, fontSize: 20, color: '#dc2626', fontWeight: 900 }}
+                  placeholder="0.00"
                 />
               </div>
+
+              {/* ⚡ REAL-TIME LIVE BALANCE CALCULATION BOX */}
+              <div style={S.liveBalanceCard}>
+                <div style={S.liveBalRow}>
+                  <span style={{ color: '#64748b', fontSize: 12 }}>පෙර ණය ශේෂය (Previous Balance):</span>
+                  <span style={{ fontWeight: 800, color: '#0f172a' }}>Rs. {fmt(currentOfficialBal)}</span>
+                </div>
+                <div style={S.liveBalRow}>
+                  <span style={{ color: '#dc2626', fontSize: 12 }}>එකතු වන ණය මුදල (+ Addition):</span>
+                  <span style={{ fontWeight: 900, color: '#dc2626' }}>+ Rs. {fmt(enteredLoanAmt)}</span>
+                </div>
+                <div style={{ ...S.liveBalRow, borderTop: '1px dashed #cbd5e1', paddingTop: 8, marginTop: 4 }}>
+                  <span style={{ fontWeight: 900, color: '#1e293b', fontSize: 13 }}>නව ණය ශේෂය (Projected New Debt):</span>
+                  <span style={{ fontWeight: 900, color: '#dc2626', fontSize: 16 }}>Rs. {fmt(loanProjectedNewBal)}</span>
+                </div>
+              </div>
+
               <div>
-                <label style={S.label}>සටහන්</label>
+                <label style={S.label}>සටහන් (Notes)</label>
                 <input
                   type="text"
                   value={loanForm.notes}
                   onChange={(e) => setLoanForm({ ...loanForm, notes: e.target.value })}
                   style={S.input}
+                  placeholder="හේතුව / භාණ්ඩ විස්තර..."
                 />
               </div>
+
               <div style={{ display: 'flex', gap: 10 }}>
                 <button type="button" onClick={() => setShowAddLoanModal(false)} style={S.btnCancel}>අවලංගු කරන්න</button>
-                <button type="submit" disabled={isSavingAction} style={S.btnSaveLoan}>සුරකින්න & Print</button>
+                <button type="submit" disabled={isSavingAction} style={S.btnSaveLoan}>
+                  {isSavingAction ? 'සුරැකෙමින්...' : 'සුරකින්න & Print'}
+                </button>
               </div>
             </form>
           </div>
         </div>
       )}
 
+      {/* ── 12. RECEIVE PAYMENT MODAL WITH REALTIME BALANCE PREVIEW ── */}
       {showAddPayModal && (
         <div style={S.modalOverlay}>
           <div style={S.modalBox}>
             <div style={S.modalHead}>
-              <h3 style={{ margin: 0 }}>💵 මුදල් ලබාගැනීම (Receive Payment)</h3>
+              <h3 style={{ margin: 0, color: '#166534', fontSize: 18 }}>💵 මුදල් ලබාගැනීම (Receive Payment)</h3>
               <button onClick={() => setShowAddPayModal(false)} style={S.closeModalBtn}>✕</button>
             </div>
+
             <form onSubmit={handleReceivePaymentSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
               <div>
                 <label style={S.label}>ලැබුණු මුදල (Rs.) *</label>
@@ -1621,21 +1909,86 @@ export default function CustomerDetailClient({
                   autoFocus
                   value={payForm.amount}
                   onChange={(e) => setPayForm({ ...payForm, amount: e.target.value })}
-                  style={{ ...S.input, fontSize: 18, color: '#16a34a', fontWeight: 800 }}
+                  style={{ ...S.input, fontSize: 20, color: '#16a34a', fontWeight: 900 }}
+                  placeholder="0.00"
                 />
               </div>
+
               <div>
-                <label style={S.label}>සටහන්</label>
+                <label style={S.label}>පියවීම් වට්ටම් (Settlement Discount Rs.)</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  value={payForm.discount}
+                  onChange={(e) => setPayForm({ ...payForm, discount: e.target.value })}
+                  style={S.input}
+                  placeholder="0.00"
+                />
+              </div>
+
+              {/* ⚡ REAL-TIME LIVE BALANCE CALCULATION BOX */}
+              <div style={{ ...S.liveBalanceCard, background: '#f0fdf4', border: '1px solid #bbf7d0' }}>
+                <div style={S.liveBalRow}>
+                  <span style={{ color: '#475569', fontSize: 12 }}>පෙර ණය ශේෂය (Previous Balance):</span>
+                  <span style={{ fontWeight: 800, color: '#0f172a' }}>Rs. {fmt(currentOfficialBal)}</span>
+                </div>
+                <div style={S.liveBalRow}>
+                  <span style={{ color: '#16a34a', fontSize: 12 }}>ලැබුණු මුදල (- Payment):</span>
+                  <span style={{ fontWeight: 900, color: '#16a34a' }}>- Rs. {fmt(enteredPayAmt)}</span>
+                </div>
+                {enteredPayDisc > 0 && (
+                  <div style={S.liveBalRow}>
+                    <span style={{ color: '#2563eb', fontSize: 12 }}>වට්ටම් (- Discount):</span>
+                    <span style={{ fontWeight: 900, color: '#2563eb' }}>- Rs. {fmt(enteredPayDisc)}</span>
+                  </div>
+                )}
+                <div style={{ ...S.liveBalRow, borderTop: '1px dashed #86efac', paddingTop: 8, marginTop: 4 }}>
+                  <span style={{ fontWeight: 900, color: '#1e293b', fontSize: 13 }}>
+                    {payProjectedNewBal < 0 ? 'අතිරික්ත / අත්තිකාරම් (Advance):' : 'නව ණය ශේෂය (Projected New Debt):'}
+                  </span>
+                  <span
+                    style={{
+                      fontWeight: 900,
+                      fontSize: 16,
+                      color: payProjectedNewBal < 0 ? '#2563eb' : (payProjectedNewBal === 0 ? '#16a34a' : '#dc2626'),
+                    }}
+                  >
+                    Rs. {fmt(Math.abs(payProjectedNewBal))}
+                    {payProjectedNewBal < 0 && ' (CR)'}
+                  </span>
+                </div>
+              </div>
+
+              <div>
+                <label style={S.label}>ගෙවීම් ක්‍රමය (Method)</label>
+                <select
+                  value={payForm.paymentMethod}
+                  onChange={(e) => setPayForm({ ...payForm, paymentMethod: e.target.value })}
+                  style={S.input}
+                >
+                  <option value="cash">💵 මුදල් (Cash)</option>
+                  <option value="card">💳 කාඩ්පත් (Card)</option>
+                  <option value="bank_transfer">🏦 බැංකු තැන්පතු (Bank Transfer)</option>
+                  <option value="cheque">📄 චෙක්පත් (Cheque)</option>
+                </select>
+              </div>
+
+              <div>
+                <label style={S.label}>සටහන් (Notes)</label>
                 <input
                   type="text"
                   value={payForm.notes}
                   onChange={(e) => setPayForm({ ...payForm, notes: e.target.value })}
                   style={S.input}
+                  placeholder="රිසිට්පත් අංක / බැංකු විස්තර..."
                 />
               </div>
+
               <div style={{ display: 'flex', gap: 10 }}>
                 <button type="button" onClick={() => setShowAddPayModal(false)} style={S.btnCancel}>අවලංගු කරන්න</button>
-                <button type="submit" disabled={isSavingAction} style={S.btnSavePay}>ගෙවීම සුරකින්න & Print</button>
+                <button type="submit" disabled={isSavingAction} style={S.btnSavePay}>
+                  {isSavingAction ? 'සුරැකෙමින්...' : 'ගෙවීම සුරකින්න & Print'}
+                </button>
               </div>
             </form>
           </div>
@@ -1661,15 +2014,16 @@ export default function CustomerDetailClient({
 ════════════════════════════════════════ */
 const S = {
   container: { padding: '16px 20px', background: '#f8fafc', minHeight: '100%', fontFamily: 'sans-serif' },
-  toast: { position: 'fixed', top: 20, left: '50%', transform: 'translateX(-50%)', background: '#0f172a', color: '#fff', padding: '10px 22px', borderRadius: 10, zIndex: 10005, fontWeight: 800, fontSize: 14 },
-  profileCard: { background: '#ffffff', padding: 18, borderRadius: 16, border: '1px solid #e2e8f0', marginBottom: 16 },
+  toast: { position: 'fixed', top: 20, left: '50%', transform: 'translateX(-50%)', background: '#0f172a', color: '#fff', padding: '10px 22px', borderRadius: 10, zIndex: 10005, fontWeight: 800, fontSize: 14, boxShadow: '0 10px 25px -5px rgba(0,0,0,0.3)' },
+  profileCard: { background: '#ffffff', padding: 18, borderRadius: 16, border: '1px solid #e2e8f0', marginBottom: 16, boxShadow: '0 2px 8px rgba(0,0,0,0.03)' },
   avatarPlaceholder: { width: 68, height: 68, borderRadius: '50%', background: '#3b82f6', color: '#fff', fontSize: 26, fontWeight: 900, display: 'flex', alignItems: 'center', justifyContent: 'center' },
-  avatarCameraBadge: { position: 'absolute', bottom: -2, right: -2, background: '#fff', borderRadius: '50%', width: 24, height: 24, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 12, border: '1px solid #cbd5e1' },
+  avatarCameraBadge: { position: 'absolute', bottom: -2, right: -2, background: '#fff', borderRadius: '50%', width: 24, height: 24, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 12, border: '1px solid #cbd5e1', boxShadow: '0 1px 3px rgba(0,0,0,0.1)' },
+  btnEditProfile: { padding: '4px 10px', background: '#eff6ff', color: '#2563eb', border: '1px solid #bfdbfe', borderRadius: 8, fontWeight: 800, fontSize: 12, cursor: 'pointer' },
   badge: { background: '#f1f5f9', color: '#475569', padding: '3px 8px', borderRadius: 6, fontSize: 12, fontWeight: 700 },
   tabsContainer: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, flexWrap: 'wrap', gap: 10 },
-  tabBtn: { padding: '8px 16px', border: 'none', borderRadius: 10, fontWeight: 800, fontSize: 13, cursor: 'pointer' },
+  tabBtn: { padding: '8px 16px', border: 'none', borderRadius: 10, fontWeight: 800, fontSize: 13, cursor: 'pointer', transition: 'all 0.15s ease' },
   searchInput: { padding: '8px 14px', borderRadius: 10, border: '2px solid #e2e8f0', fontSize: 13, width: '100%', boxSizing: 'border-box' },
-  tableCard: { background: '#ffffff', borderRadius: 14, border: '1px solid #e2e8f0', overflowX: 'auto' },
+  tableCard: { background: '#ffffff', borderRadius: 14, border: '1px solid #e2e8f0', overflowX: 'auto', boxShadow: '0 2px 8px rgba(0,0,0,0.03)' },
   table: { width: '100%', borderCollapse: 'collapse', fontSize: 13 },
   thRow: { background: '#f8fafc', borderBottom: '2px solid #e2e8f0' },
   th: { padding: '12px 14px', textAlign: 'left', fontWeight: 800, color: '#475569', fontSize: 12 },
@@ -1678,16 +2032,19 @@ const S = {
   emptyTd: { padding: 40, textAlign: 'center', color: '#94a3b8', fontWeight: 700 },
   typeBadge: { padding: '4px 8px', borderRadius: 6, fontSize: 11, fontWeight: 800, display: 'inline-block' },
   actionBtn: { padding: '6px 12px', background: '#eff6ff', color: '#2563eb', border: '1px solid #bfdbfe', borderRadius: 8, fontWeight: 800, fontSize: 11, cursor: 'pointer' },
-  btnPay: { padding: '8px 14px', background: '#10b981', color: '#ffffff', border: 'none', borderRadius: 8, fontWeight: 800, fontSize: 12, cursor: 'pointer' },
-  btnLoan: { padding: '8px 14px', background: '#ea580c', color: '#ffffff', border: 'none', borderRadius: 8, fontWeight: 800, fontSize: 12, cursor: 'pointer' },
+  btnPay: { padding: '8px 14px', background: '#10b981', color: '#ffffff', border: 'none', borderRadius: 8, fontWeight: 800, fontSize: 12, cursor: 'pointer', boxShadow: '0 2px 4px rgba(16,185,129,0.2)' },
+  btnLoan: { padding: '8px 14px', background: '#ea580c', color: '#ffffff', border: 'none', borderRadius: 8, fontWeight: 800, fontSize: 12, cursor: 'pointer', boxShadow: '0 2px 4px rgba(234,88,12,0.2)' },
   btnSync: { padding: '8px 12px', background: '#f1f5f9', color: '#334155', border: '1px solid #cbd5e1', borderRadius: 8, fontWeight: 800, fontSize: 12, cursor: 'pointer' },
-  modalOverlay: { position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.65)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 10001, padding: 16 },
-  modalBox: { background: '#ffffff', borderRadius: 18, padding: 22, width: '100%', maxWidth: 440 },
+  modalOverlay: { position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.65)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 10001, padding: 16, backdropFilter: 'blur(2px)' },
+  modalBox: { background: '#ffffff', borderRadius: 18, padding: 22, width: '100%', maxWidth: 460, boxShadow: '0 20px 25px -5px rgba(0,0,0,0.2)' },
   modalHead: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 },
-  closeModalBtn: { background: '#f1f5f9', border: 'none', width: 32, height: 32, borderRadius: '50%', cursor: 'pointer', fontWeight: 800 },
+  closeModalBtn: { background: '#f1f5f9', border: 'none', width: 32, height: 32, borderRadius: '50%', cursor: 'pointer', fontWeight: 800, color: '#475569' },
   label: { display: 'block', marginBottom: 5, fontSize: 12, fontWeight: 800, color: '#475569' },
-  input: { width: '100%', padding: 11, borderRadius: 10, border: '2px solid #e2e8f0', fontSize: 14, boxSizing: 'border-box' },
+  input: { width: '100%', padding: 10, borderRadius: 10, border: '2px solid #e2e8f0', fontSize: 14, boxSizing: 'border-box', outline: 'none' },
+  liveBalanceCard: { background: '#fef2f2', border: '1px solid #fecaca', borderRadius: 12, padding: 12, display: 'flex', flexDirection: 'column', gap: 6 },
+  liveBalRow: { display: 'flex', justifyContent: 'space-between', alignItems: 'center' },
   btnCancel: { flex: 1, padding: 12, background: '#f1f5f9', border: 'none', borderRadius: 10, color: '#64748b', fontWeight: 800, cursor: 'pointer' },
-  btnSaveLoan: { flex: 1, padding: 12, background: '#ea580c', border: 'none', borderRadius: 10, color: '#ffffff', fontWeight: 800, cursor: 'pointer' },
-  btnSavePay: { flex: 1, padding: 12, background: '#10b981', border: 'none', borderRadius: 10, color: '#ffffff', fontWeight: 800, cursor: 'pointer' },
+  btnSaveLoan: { flex: 1, padding: 12, background: '#ea580c', border: 'none', borderRadius: 10, color: '#ffffff', fontWeight: 800, cursor: 'pointer', boxShadow: '0 2px 6px rgba(234,88,12,0.3)' },
+  btnSavePay: { flex: 1, padding: 12, background: '#10b981', border: 'none', borderRadius: 10, color: '#ffffff', fontWeight: 800, cursor: 'pointer', boxShadow: '0 2px 6px rgba(16,185,129,0.3)' },
+  btnSaveCustomer: { flex: 1, padding: 12, background: '#2563eb', border: 'none', borderRadius: 10, color: '#ffffff', fontWeight: 800, cursor: 'pointer', boxShadow: '0 2px 6px rgba(37,99,235,0.3)' },
 };
