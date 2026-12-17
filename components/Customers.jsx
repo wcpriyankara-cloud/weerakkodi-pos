@@ -1,8 +1,8 @@
 'use client';
-// components/Customers.jsx · v8.0 (Instant Customer Detail View + Fast Photo Upload + POS Edition)
+// components/Customers.jsx · v8.5 (Live Ledger Aggregated Balances + Instant Detail Modal + 100% Offline Parity)
 // 🛡️ Zero cross-tenant leakage. Strict Active UID Protection.
 // ⚡ Dual Save: Dexie IndexedDB (Offline PC Hard Disk) + Cloud Firestore.
-// 🚀 Instant Detail View: Opens in 0.00s with initialCustomer caching.
+// 🚀 Live Dynamic Ledger Calculation: 100% matches CustomerDetailClient.jsx
 
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { db, auth } from '@/lib/firebase';
@@ -10,24 +10,17 @@ import {
   collection,
   doc,
   getDocs,
-  getDoc,
   setDoc,
-  updateDoc,
-  deleteDoc,
-  addDoc,
   query,
   where,
   onSnapshot,
   serverTimestamp,
-  increment,
-  Timestamp
 } from 'firebase/firestore';
 import { onAuthStateChanged } from 'firebase/auth';
 import { useRouter } from 'next/navigation';
 import { useUserAuth } from '@/context/UserContext';
 import localDb, { ensureDbOpen } from '@/lib/localDb';
 import { normalizeDate } from '@/lib/utils';
-import InvoiceOutputManager from './InvoiceOutputManager';
 import CustomerDetailClient from '@/app/(dashboard)/customers/[id]/CustomerDetailClient';
 
 /* ════════════════════════════════════════
@@ -44,8 +37,6 @@ const fmt = (v) =>
     maximumFractionDigits: 2,
   });
 
-const pad2 = (n) => String(n).padStart(2, '0');
-
 const slugify = (s) =>
   String(s || 'customer').toLowerCase().trim()
     .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
@@ -53,7 +44,7 @@ const slugify = (s) =>
 const makePortalKey = (name) =>
   `${slugify(name)}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 
-// Canvas-based client-side image compression (max 320x320 JPEG for fast storage)
+// Canvas-based client-side image compression (max 320x320 JPEG)
 const compressImage = (file, maxWidth = 320, maxHeight = 320, quality = 0.75) => {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -96,13 +87,13 @@ const T = {
     title: 'පාරිභෝගිකයින්', addNew: 'නව පාරිභෝගිකයෙක්', refresh: '🔄 Refresh',
     search: 'නම / දුරකථනය / NIC සොයන්න...', showCredit: 'ණය ඇති අය පමණක්',
     showAllBtn: '👁️ සියල්ල එකවර පෙන්වන්න', showPaginatedBtn: '📄 පිටු අනුව පෙන්වන්න',
-    name: 'නම', mobile: 'දුරකථන', address: 'ලිපිනය', balance: 'ශේෂය', action: 'ක්‍රියා',
+    name: 'නම', mobile: 'දුරකථන', address: 'ලිපිනය', balance: 'වත්මන් ණය ශේෂය', action: 'ක්‍රියා',
     loading: 'පූරණය වෙමින්...', noData: 'පාරිභෝගිකයින් හමු නොවීය',
     save: 'සුරකින්න', cancel: 'අවලංගු කරන්න', adding: 'එකතු කරමින්...',
     success: 'සාර්ථකව ඇතුළත් කරන ලදී!', loginRequired: 'කරුණාකර පළමුව ලොග් වන්න',
     totalReceivables: 'ලබාගත යුතු මුළු හිඟ මුදල', settled: 'පියවා ඇත',
-    totalCustomers: 'මුළු පාරිභෝගිකයින්', creditCustomers: 'ණය ඇති',
-    settledCustomers: 'පියවා ඇති', showing: 'පෙන්වන්නේ', of: 'න්',
+    totalCustomers: 'මුළු පාරිභෝගිකයින්', creditCustomers: 'ණය ඇති අය',
+    settledCustomers: 'පියවා ඇති අය', showing: 'පෙන්වන්නේ', of: 'න්',
     sortBalHigh: 'ශේෂය (වැඩි→අඩු)', sortBalLow: 'ශේෂය (අඩු→වැඩි)',
     sortNameAZ: 'නම (අ-ඔ)', sortNameZA: 'නම (ඔ-අ)',
     perPage: 'පිටුවකට පේළි', prev: 'පෙර', next: 'ඊළඟ', page: 'පිටුව',
@@ -113,7 +104,7 @@ const T = {
     title: 'Customers', addNew: 'New Customer', refresh: 'Refresh',
     search: 'Search Name / Mobile / NIC...', showCredit: 'Credit Only',
     showAllBtn: '👁️ Show All Customers', showPaginatedBtn: '📄 Paginated View',
-    name: 'Name', mobile: 'Mobile', address: 'Address', balance: 'Balance', action: 'Action',
+    name: 'Name', mobile: 'Mobile', address: 'Address', balance: 'Current Balance', action: 'Action',
     loading: 'Loading...', noData: 'No customers found',
     save: 'Save', cancel: 'Cancel', adding: 'Adding...',
     success: 'Customer added successfully!', loginRequired: 'Please login first',
@@ -126,6 +117,96 @@ const T = {
     photo: 'Profile Photo', uploadPhoto: 'Upload Photo', removePhoto: 'Remove',
     viewDetail: '👁️ Details', closeDetail: '✕ Close',
   },
+};
+
+/* ════════════════════════════════════════
+   FAST REALTIME BALANCE CALCULATOR ENGINE
+   (Calculates exact ledger balance for all)
+════════════════════════════════════════ */
+const aggregateAllCustomerBalances = async () => {
+  try {
+    const [invs, lns, debts, cusPays, pays, txns] = await Promise.all([
+      localDb.invoices ? localDb.invoices.toArray().catch(() => []) : [],
+      localDb.loans ? localDb.loans.toArray().catch(() => []) : [],
+      localDb.debts ? localDb.debts.toArray().catch(() => []) : [],
+      localDb.customerPayments ? localDb.customerPayments.toArray().catch(() => []) : [],
+      localDb.payments ? localDb.payments.toArray().catch(() => []) : [],
+      localDb.customerTransactions ? localDb.customerTransactions.toArray().catch(() => []) : [],
+    ]);
+
+    const balanceMap = new Map(); // cusId -> netDelta
+    const seenTxnKeys = new Set();
+
+    const getRefKey = (r, prefix) => {
+      const ref = String(r.refNo || r.reference || r.receiptNo || r.voucherNo || '').trim();
+      if (ref && !ref.startsWith('#LN-') && !ref.startsWith('#REC-')) return `ref_${ref}`;
+      return `${prefix}_${r.id || r.docId || Math.random()}`;
+    };
+
+    const addDelta = (cid, amount) => {
+      if (!cid) return;
+      const key = String(cid).trim();
+      balanceMap.set(key, (balanceMap.get(key) || 0) + amount);
+    };
+
+    // 1. Invoices (Unpaid Debt Addition)
+    for (const inv of invs) {
+      if (inv.status === 'cancelled' || inv.status === 'draft') continue;
+      const cId = inv.customerId || inv.customer_id;
+      if (!cId) continue;
+      const net = nn(inv.netAmount || inv.grandTotal || inv.total || 0);
+      const paid = nn(inv.payAmount || inv.paidAmount || inv.paid || 0);
+      const debt = Math.max(0, net - paid);
+      addDelta(cId, debt);
+    }
+
+    // 2. Loans / Debts
+    for (const ln of [...lns, ...debts]) {
+      const cId = ln.customerId || ln.customer_id;
+      if (!cId) continue;
+      const k = getRefKey(ln, 'ln');
+      if (seenTxnKeys.has(k)) continue;
+      seenTxnKeys.add(k);
+      const amt = nn(ln.amount || ln.loanAmount || ln.debtAmount || ln.totalAmount || ln.value || 0);
+      addDelta(cId, amt);
+    }
+
+    // 3. Payments
+    for (const p of [...cusPays, ...pays]) {
+      const cId = p.customerId || p.customer_id;
+      if (!cId) continue;
+      const k = getRefKey(p, 'pay');
+      if (seenTxnKeys.has(k)) continue;
+      seenTxnKeys.add(k);
+      const amt = nn(p.amount || p.paidAmount || p.payAmount || p.receivedAmount || 0);
+      const disc = nn(p.discount || p.settlementDiscount || 0);
+      addDelta(cId, -(amt + disc));
+    }
+
+    // 4. Customer Transactions
+    for (const tr of txns) {
+      const cId = tr.customerId || tr.customer_id;
+      if (!cId) continue;
+      const k = getRefKey(tr, 'ctxn');
+      if (seenTxnKeys.has(k)) continue;
+      seenTxnKeys.add(k);
+
+      const tType = String(tr.type || tr.transType || tr.category || '').toLowerCase();
+      const amt = nn(tr.amount || tr.paidAmount || tr.totalAmount || 0);
+      const disc = nn(tr.discount || 0);
+
+      if (tType.includes('loan') || tType.includes('debt') || tType.includes('credit')) {
+        addDelta(cId, amt);
+      } else if (tType.includes('payment') || tType.includes('settlement') || String(tr.id || '').startsWith('pay_')) {
+        addDelta(cId, -(amt + disc));
+      }
+    }
+
+    return balanceMap;
+  } catch (err) {
+    console.warn('Balance aggregator notice:', err);
+    return new Map();
+  }
 };
 
 /* ════════════════════════════════════════
@@ -188,7 +269,6 @@ export default function Customers({ lang = 'si' }) {
     });
   }, [rawCustomers, activeUid]);
 
-  // Selected customer object cached directly from state for instant render
   const selectedCustomerObj = useMemo(() => {
     if (!selectedDetailCustId) return null;
     return customers.find(c =>
@@ -198,8 +278,8 @@ export default function Customers({ lang = 'si' }) {
     ) || null;
   }, [customers, selectedDetailCustId]);
 
-  /* ── 1. Fetch Customers (Local First, then Cloud Sync) ── */
-  const fetchCustomers = useCallback(async (force = false) => {
+  /* ── 1. Fetch Customers & Calculate Accurate Live Ledger Balances ── */
+  const fetchCustomers = useCallback(async () => {
     setLoading(true);
     try {
       await ensureDbOpen();
@@ -211,26 +291,52 @@ export default function Customers({ lang = 'si' }) {
         console.error('Local fetch error:', e);
       }
 
-      const sortedLocal = localData.map(c => ({
-        ...c,
-        uid: activeUid || c.uid,
-        currentBalance: nn(c.currentBalance ?? c.balance),
-        createdAt: normalizeDate(c.createdAt),
-        updatedAt: normalizeDate(c.updatedAt)
-      })).sort((a, b) => b.createdAt - a.createdAt);
+      // Fast Dynamic Balance Ledger Aggregation
+      const balanceMap = await aggregateAllCustomerBalances();
+
+      const sortedLocal = localData.map(c => {
+        const cid = String(c.id || c.customerId || '');
+        const hasLedgerTxns = balanceMap.has(cid);
+        const dynamicDelta = balanceMap.get(cid) || 0;
+        const openingBal = nn(c.openingBalance || 0);
+        
+        // Exact calculated balance if ledger transactions exist, or stored currentBalance
+        const calculatedBal = hasLedgerTxns ? (openingBal + dynamicDelta) : nn(c.currentBalance ?? c.balance);
+
+        return {
+          ...c,
+          uid: activeUid || c.uid,
+          currentBalance: calculatedBal,
+          balance: calculatedBal,
+          createdAt: normalizeDate(c.createdAt),
+          updatedAt: normalizeDate(c.updatedAt)
+        };
+      }).sort((a, b) => b.createdAt - a.createdAt);
 
       setRawCustomers(sortedLocal);
 
+      // Cloud Fetch if Online
       if (navigator.onLine && db && activeUid) {
         try {
           const snap = await getDocs(query(collection(db, 'customers'), where('uid', '==', activeUid)));
-          const cloudList = snap.docs.map(d => ({
-            id: d.id,
-            ...d.data(),
-            uid: activeUid,
-            currentBalance: nn(d.data().currentBalance ?? d.data().balance),
-            synced: 1,
-          }));
+          const cloudList = snap.docs.map(d => {
+            const data = d.data();
+            const cid = d.id;
+            const hasLedgerTxns = balanceMap.has(cid);
+            const dynamicDelta = balanceMap.get(cid) || 0;
+            const openingBal = nn(data.openingBalance || 0);
+            const calculatedBal = hasLedgerTxns ? (openingBal + dynamicDelta) : nn(data.currentBalance ?? data.balance);
+
+            return {
+              id: cid,
+              ...data,
+              uid: activeUid,
+              currentBalance: calculatedBal,
+              balance: calculatedBal,
+              synced: 1,
+            };
+          });
+
           if (cloudList.length > 0) {
             await localDb.customers.bulkPut(cloudList);
             const all = await localDb.customers.toArray();
@@ -251,20 +357,33 @@ export default function Customers({ lang = 'si' }) {
     fetchCustomers();
   }, [fetchCustomers]);
 
-  /* ── 2. Realtime sync ── */
+  /* ── 2. Realtime Firestore Sync ── */
   useEffect(() => {
     if (!activeUid || !navigator.onLine || !db) return;
     try {
       const q = query(collection(db, 'customers'), where('uid', '==', activeUid));
       const unsub = onSnapshot(q, async (snap) => {
         if (snap.metadata.hasPendingWrites) return;
-        const cloudDocs = snap.docs.map(d => ({
-          id: d.id,
-          ...d.data(),
-          uid: activeUid,
-          currentBalance: nn(d.data().currentBalance ?? d.data().balance),
-          synced: 1
-        }));
+        const balanceMap = await aggregateAllCustomerBalances();
+
+        const cloudDocs = snap.docs.map(d => {
+          const data = d.data();
+          const cid = d.id;
+          const hasLedgerTxns = balanceMap.has(cid);
+          const dynamicDelta = balanceMap.get(cid) || 0;
+          const openingBal = nn(data.openingBalance || 0);
+          const calculatedBal = hasLedgerTxns ? (openingBal + dynamicDelta) : nn(data.currentBalance ?? data.balance);
+
+          return {
+            id: cid,
+            ...data,
+            uid: activeUid,
+            currentBalance: calculatedBal,
+            balance: calculatedBal,
+            synced: 1
+          };
+        });
+
         if (cloudDocs.length > 0) {
           await localDb.customers.bulkPut(cloudDocs);
           setRawCustomers(prev => {
@@ -278,7 +397,7 @@ export default function Customers({ lang = 'si' }) {
     } catch {}
   }, [activeUid]);
 
-  /* ── 3. Handle Photo Upload in Add Modal ── */
+  /* ── 3. Handle Photo Upload ── */
   const handlePhotoChange = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -291,7 +410,7 @@ export default function Customers({ lang = 'si' }) {
     }
   };
 
-  /* ── 4. Open Customer Detail ── */
+  /* ── 4. Open Customer Detail Modal ── */
   const handleOpenCustomerDetail = useCallback((cusId) => {
     if (!cusId) return;
     setSelectedDetailCustId(String(cusId));
@@ -366,7 +485,7 @@ export default function Customers({ lang = 'si' }) {
     let res = customers.filter(c => {
       const hay = [c.name, c.phone, c.address, c.email, c.nic].filter(Boolean).join(' ').toLowerCase();
       return (words.length === 0 || words.every(w => hay.includes(w))) &&
-             (!showCreditOnly || nn(c.currentBalance) > 0);
+             (!showCreditOnly || nn(c.currentBalance) > 0.01);
     });
     if (sortBy === 'nameAZ')  res = [...res].sort((a, b) => (a.name || '').localeCompare(b.name || ''));
     if (sortBy === 'nameZA')  res = [...res].sort((a, b) => (b.name || '').localeCompare(a.name || ''));
@@ -387,9 +506,9 @@ export default function Customers({ lang = 'si' }) {
 
   const BalBadge = ({ bal }) => {
     const b = nn(bal);
-    if (b > 0.01)  return <div style={{ fontWeight: 800, color: '#dc2626', fontSize: 15 }}>Rs.{fmt(b)}</div>;
-    if (b < -0.01) return <div style={{ fontWeight: 800, color: '#2563eb', fontSize: 14 }}>-Rs.{fmt(Math.abs(b))}</div>;
-    return <div style={{ fontWeight: 600, color: '#16a34a', fontSize: 13, background: '#dcfce7', padding: '4px 12px', borderRadius: 20, display: 'inline-block' }}>✅ {t.settled}</div>;
+    if (b > 0.01)  return <div style={{ fontWeight: 900, color: '#dc2626', fontSize: 15 }}>Rs. {fmt(b)}</div>;
+    if (b < -0.01) return <div style={{ fontWeight: 900, color: '#2563eb', fontSize: 14 }}>-Rs. {fmt(Math.abs(b))} (ඉදිරියට)</div>;
+    return <div style={{ fontWeight: 700, color: '#16a34a', fontSize: 12, background: '#dcfce7', padding: '4px 10px', borderRadius: 20, display: 'inline-block' }}>✅ {t.settled}</div>;
   };
 
   return (
@@ -400,7 +519,7 @@ export default function Customers({ lang = 'si' }) {
         </div>
       )}
 
-      {/* ── 🚀 INSTANT CUSTOMER DETAIL VIEW (0.00s RENDER) ── */}
+      {/* ── 🚀 INSTANT CUSTOMER DETAIL VIEW MODAL ── */}
       {selectedDetailCustId && (
         <div style={S.detailModalOverlay} onClick={() => { setSelectedDetailCustId(null); fetchCustomers(); }}>
           <div style={S.detailModalContent} onClick={e => e.stopPropagation()}>
@@ -433,9 +552,10 @@ export default function Customers({ lang = 'si' }) {
                 onClose={() => { setSelectedDetailCustId(null); fetchCustomers(); }}
                 onUpdate={(updatedData) => {
                   if (!updatedData) return;
+                  const newBal = nn(updatedData.currentBalance !== undefined ? updatedData.currentBalance : updatedData.balance);
                   setRawCustomers(prev => prev.map(c =>
-                    (String(c.id) === String(selectedDetailCustId) || String(c._id) === String(selectedDetailCustId))
-                      ? { ...c, ...updatedData }
+                    (String(c.id) === String(selectedDetailCustId) || String(c._id) === String(selectedDetailCustId) || String(c.customerId) === String(selectedDetailCustId))
+                      ? { ...c, ...updatedData, currentBalance: newBal, balance: newBal }
                       : c
                   ));
                 }}
@@ -457,7 +577,7 @@ export default function Customers({ lang = 'si' }) {
           </div>
         </div>
         <div style={{ display: 'flex', gap: 10 }}>
-          <button onClick={() => fetchCustomers(true)} disabled={loading}
+          <button onClick={() => fetchCustomers()} disabled={loading}
             style={{ padding: '10px 16px', background: '#f1f5f9', color: '#374151', border: '1px solid #e2e8f0', borderRadius: 10, cursor: 'pointer', fontWeight: 700, fontSize: 14 }}>
             {t.refresh}
           </button>
@@ -468,7 +588,7 @@ export default function Customers({ lang = 'si' }) {
       {/* Stats Cards */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(160px,1fr))', gap: 12, marginBottom: 16 }}>
         {[
-          { bg: 'linear-gradient(135deg,#fef2f2,#fee2e2)', bc: '#fca5a5', tc: '#991b1b', vc: '#dc2626', icon: '💸', label: t.totalReceivables, value: `Rs.${fmt(stats.totalRec)}` },
+          { bg: 'linear-gradient(135deg,#fef2f2,#fee2e2)', bc: '#fca5a5', tc: '#991b1b', vc: '#dc2626', icon: '💸', label: t.totalReceivables, value: `Rs. ${fmt(stats.totalRec)}` },
           { bg: 'linear-gradient(135deg,#eff6ff,#dbeafe)', bc: '#93c5fd', tc: '#1e40af', vc: '#2563eb', icon: '👥', label: t.totalCustomers, value: stats.total },
           { bg: 'linear-gradient(135deg,#fff7ed,#fed7aa)', bc: '#fdba74', tc: '#9a3412', vc: '#ea580c', icon: '⚠️', label: t.creditCustomers, value: stats.creditCnt },
           { bg: 'linear-gradient(135deg,#f0fdf4,#dcfce7)', bc: '#86efac', tc: '#166534', vc: '#16a34a', icon: '✅', label: t.settledCustomers, value: stats.settledCnt },
@@ -602,7 +722,6 @@ export default function Customers({ lang = 'si' }) {
               <button onClick={() => setShowAddModal(false)} style={S.closeBtn}>✕</button>
             </div>
             <form onSubmit={handleAdd} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-              {/* Photo Upload */}
               <div style={{ display: 'flex', alignItems: 'center', gap: 14, background: '#f8fafc', padding: 12, borderRadius: 12, border: '1px solid #e2e8f0' }}>
                 <div style={{
                   width: 64, height: 64, borderRadius: '50%',
@@ -698,7 +817,6 @@ const S = {
   cancelBtn: { flex: 1, padding: 13, background: '#f1f5f9', color: '#64748b', border: 'none', borderRadius: 10, cursor: 'pointer', fontWeight: 700 },
   saveBtn:   { flex: 1, padding: 13, background: 'linear-gradient(135deg,#10b981,#059669)', color: 'white', border: 'none', borderRadius: 10, cursor: 'pointer', fontWeight: 700 },
 
-  // Instant Customer Detail Overlay
   detailModalOverlay: {
     position: 'fixed', inset: 0, background: 'rgba(15, 23, 42, 0.75)',
     backdropFilter: 'blur(5px)', zIndex: 9999, display: 'flex',
