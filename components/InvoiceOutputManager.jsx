@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { db } from '@/shared/firebase-config';
 import { useUserAuth } from '@/context/UserContext';
 import {
@@ -18,6 +18,13 @@ const formatPhoneWA  = (p) => { if (!p) return ''; let c=String(p).replace(/\s/g
 const formatPhoneSMS = (p) => { if (!p) return ''; let c=String(p).replace(/[^\d+]/g,''); if(!c.startsWith('+')&&!c.startsWith('0'))c='+94'+c; return c; };
 const esc = (v) => String(v??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 const getSMSCount = (m) => { const u=/[^\u0000-\u007F]/.test(m); const ps=u?70:160; return { chars:m.length, perSMS:ps, parts:Math.ceil(m.length/ps) }; };
+
+/* ══════════════════════════════════════════
+   GLOBAL IN-MEMORY CACHE (සුපිරි වේගයක් සඳහා)
+══════════════════════════════════════════ */
+const SETTINGS_CACHE = new Map();      // uid -> business settings
+const MODES_CACHE = new Map();         // uid -> output modes settings
+const CUSTOMER_CACHE = new Map();      // customerId -> customer profile
 
 /* ══════════════════════════════════════════
    DOC TYPE DETECTORS
@@ -253,13 +260,11 @@ const PRESETS = {
 };
 
 function ToggleSwitch({checked,onChange}){return(<button type="button" onClick={()=>onChange(!checked)} style={{width:44,height:24,borderRadius:12,border:'none',cursor:'pointer',background:checked?'#16a34a':'#d1d5db',position:'relative',transition:'background 0.2s',flexShrink:0,padding:0}}><span style={{position:'absolute',top:2,left:checked?22:2,width:20,height:20,borderRadius:'50%',background:'white',transition:'left 0.2s',boxShadow:'0 1px 4px rgba(0,0,0,0.2)'}}/></button>);}
-
 function LanguageSelector({lang,onChange,modeLabel}){
   const opts=[{key:'en',label:'🇬🇧 English'},{key:'si',label:'🇱🇰 සිංහල'},{key:'mixed',label:'🔀 Mixed'}];
   const colors={en:'#2563eb',si:'#16a34a',mixed:'#7c3aed'};
   return(<div style={{marginBottom:14}}><div style={{fontSize:12,fontWeight:700,color:'#64748b',marginBottom:6}}>🌐 {modeLabel}</div><div style={{display:'flex',borderRadius:10,overflow:'hidden',border:'1px solid #e2e8f0'}}>{opts.map((o,i)=>(<button key={o.key} onClick={()=>onChange(o.key)} style={{flex:1,padding:'9px 4px',border:'none',borderLeft:i>0?'1px solid #e2e8f0':'none',fontWeight:800,fontSize:12,cursor:'pointer',background:lang===o.key?colors[o.key]:'#f8fafc',color:lang===o.key?'#fff':'#64748b'}}>{o.label}</button>))}</div></div>);
 }
-
 const LANG_BADGE={en:{color:'#2563eb',label:'EN'},si:{color:'#16a34a',label:'සිං'},mixed:{color:'#7c3aed',label:'Mix'}};
 function LangBadge({lang}){const b=LANG_BADGE[lang]||{color:'#64748b',label:lang};return(<span style={{fontSize:9,fontWeight:800,padding:'1px 5px',borderRadius:4,background:b.color,color:'#fff',marginLeft:4,verticalAlign:'middle'}}>{b.label}</span>);}
 const MODES=[{key:'print',icon:'🖨️',label:'Print',color:'#2563eb'},{key:'whatsapp',icon:'📲',label:'WhatsApp',color:'#25D366'},{key:'sms',icon:'📱',label:'SMS',color:'#f59e0b'},{key:'share',icon:'🔗',label:'Share',color:'#7c3aed'}];
@@ -272,7 +277,6 @@ function buildReceiptHTML(invoice, settings, visibility, customer, langKey='en')
   const isRet=isReturnDoc(invoice), L=getLang(langKey);
   const isPortalPay=isPortalInvoicePayment(invoice);
   
-  // Mathematical extraction with fallback
   const itemsSum = R2(items.reduce((sum, item) => sum + R2(item.lineTotal ?? (R2(item.sellingPrice) * R2(item.qty))), 0));
   const grossTotal = invoice?.grossTotal != null ? R2(invoice.grossTotal) : (itemsSum > 0 ? itemsSum : R2(invoice?.netAmount));
   const billDiscount = R2(invoice?.billDiscount);
@@ -288,7 +292,6 @@ function buildReceiptHTML(invoice, settings, visibility, customer, langKey='en')
   const portalLink = getPortalLink(customer);
   const oi = getOutstandingInfo(invoice,customer);
   const returnSettle = isRet?getReturnSettlementInfo(invoice):null;
-
   const {
     creditDue, isCreditSale, previousBalance, newBalance,
     isReturnCreditAdj, returnCreditAmount,
@@ -296,17 +299,14 @@ function buildReceiptHTML(invoice, settings, visibility, customer, langKey='en')
     isInvoiceSettlement, settledAmount,
     hasCustomerBalance,
   } = oi;
-
   const isReceiptType = isReceipt || isInvoiceSettlement || isPortalPay;
   const showCustomerOutstandingSection = !isRet && (isCreditSale || hasCustomerBalance);
   const bizAlign = biz.logoAlign || 'center';
-
   const row=(l,r,fs=14)=>`<div style="display:flex;justify-content:space-between;padding:2px 0;font-size:${fs}px;font-weight:900;color:#000;line-height:1.3"><span>${esc(l)}</span><span style="text-align:right;max-width:58%;word-break:break-word;margin-left:4px">${esc(r)}</span></div>`;
   const center=(t,fs=12)=>`<div style="text-align:${bizAlign};font-weight:900;color:#000;font-size:${fs}px;width:100%;word-break:break-word;">${esc(t)}</div>`;
   const div1=`<div style="border-top:2px dashed #000;margin:5px 0"></div>`;
   const div2=`<div style="border-top:1px dashed #000;margin:4px 0"></div>`;
   const div3=`<div style="border-top:3px solid #000;margin:5px 0"></div>`;
-
   let html='';
   if(v.showBusinessLogo&&biz.logo) {
     const lWidth = biz.logoWidth || 120;
@@ -319,21 +319,17 @@ function buildReceiptHTML(invoice, settings, visibility, customer, langKey='en')
   if(v.showBusinessAddress&&biz.address) html+=center(biz.address,11);
   if(v.showBusinessPhone&&biz.phone) html+=center(`Tel: ${biz.phone}`,11);
   html+=div1;
-
   if(v.showInvoiceNo){
     html+=row(isRet?L.returnNo:isPortalPay?'Receipt:':L.no, invoiceNo, 15);
     if(isRet&&originalInvNo) html+=row(L.originalInvoice, originalInvNo, 12);
     if(isPortalPay&&invoice?.invoiceNo&&!isRet) html+=row('Invoice:', invoice.invoiceNo, 12);
   }
   if(v.showDate) html+=row(L.date, invDate, 13);
-
   if(v.showCustomerName||v.showCustomerPhone||v.showCustomerAddress) html+=div2;
   if(v.showCustomerName) html+=row(L.customer, invoice?.customerName||'Cash', 15);
   if(v.showCustomerPhone&&invoice?.customerPhone) html+=row(L.phone, invoice.customerPhone, 13);
   if(v.showCustomerAddress&&invoice?.customerAddress) html+=row(L.address, invoice.customerAddress, 12);
-
   html+=div1;
-
   if(isPortalPay&&!isRet){
     html+=center('— Payment Details —',12);
     html+=div2;
@@ -364,27 +360,20 @@ function buildReceiptHTML(invoice, settings, visibility, customer, langKey='en')
       html+=`</div>`;
     });
   }
-
   html+=div1;
   
-  /* ── 1. GROSS TOTAL & DISCOUNTS ── */
   if(!isRet&&!isReceiptType){
     if(v.showGrossTotal) html+=row(L.gross,`Rs.${fmt(grossTotal)}`, 14);
     if(v.showTotalDiscount&&totalDiscount>0) html+=row(L.discount,`-Rs.${fmt(totalDiscount)}`, 13);
     if(v.showBillDiscount&&billDiscount>0) html+=row(L.billDisc,`-Rs.${fmt(billDiscount)}`, 13);
     if(v.showExchangeAmount&&exchangeAmt>0) html+=row(L.exchange,`-Rs.${fmt(exchangeAmt)}`, 13);
   }
-
-  /* ── 2. NET TOTAL ── */
   if(v.showNetAmount){
     html+=div3;
     html+=`<div style="display:flex;justify-content:space-between;padding:5px 0;font-size:20px;font-weight:900;color:#000"><span>${esc(isRet?L.refundTotal:isPortalPay?'PAID:':L.netTotal)}</span><span>Rs.${fmt(isPortalPay?settledAmount:netAmount)}</span></div>`;
     html+=div3;
   }
-
-  /* ── 3. PAYMENT METHOD & PAID AMOUNT ── */
   if(v.showPaymentMethod&&!isPortalPay) html+=row(isRet?L.refundVia:L.pay,isRet?getRefundLabel(payMethod,L):getPaymentLabel(payMethod,L),14);
-
   if(v.showPaidAmount){
     if(isRet&&returnSettle){
       if(returnSettle.method==='cash') html+=row(L.refundAmt,`Rs.${fmt(returnSettle.cashAmt)}`,15);
@@ -394,8 +383,6 @@ function buildReceiptHTML(invoice, settings, visibility, customer, langKey='en')
       html+=row(L.paid,`Rs.${fmt(payAmount)}`,16);
     }
   }
-
-  /* ── 4. BALANCE / CHANGE / DUE ── */
   if(!isRet && !isReceiptType && v.showBalance){
     html+=div2;
     if(balance >= 0) {
@@ -404,8 +391,6 @@ function buildReceiptHTML(invoice, settings, visibility, customer, langKey='en')
       html+=`<div style="display:flex;justify-content:space-between;padding:3px 0;font-size:16px;font-weight:900;color:#dc2626"><span>${esc(L.creditDue)}</span><span>Rs.${fmt(Math.abs(balance))}</span></div>`;
     }
   }
-
-  /* ── 5. OPTIONAL CUSTOMER LEDGER BALANCE (OUTSTANDING) ── */
   if(!isRet){
     if(isReceiptType){
       if(v.showPreviousBalance||v.showNewBalance){
@@ -438,22 +423,43 @@ function buildReceiptHTML(invoice, settings, visibility, customer, langKey='en')
       html+=`</div>`;
     }
   }
-
   if(v.showRemarks&&remarks) html+=div2+`<div style="font-size:12px;font-weight:900;color:#000;padding:2px 0;word-break:break-word">${esc(L.note)} ${esc(remarks)}</div>`;
-
   if(v.showPortalLink&&portalLink){
     const ptitle=isRet?(L.portalTitleReturn||L.portalTitle):L.portalTitle;
     const pbg=isRet?'#fef2f2':'#eff6ff', pbd=isRet?'#fecaca':'#bfdbfe', pcolor=isRet?'#dc2626':'#1e40af';
     html+=div2+`<div style="text-align:center;background:${pbg};border-radius:8px;padding:8px;margin-top:4px;border:1px solid ${pbd}"><div style="font-size:11px;font-weight:900;color:${pcolor};margin-bottom:3px">👤 ${esc(ptitle)}</div><div style="font-size:10px;font-weight:900;color:#1e293b;word-break:break-all">${esc(portalLink)}</div></div>`;
   }
-
   html+=div3;
   if(v.showFooterMessage) html+=center(biz.footerMessage||(isRet?'Return Processed!':'Thank You!'),14);
   html+=center(L.computerGenerated,9);
   return html;
 }
 
-function printViaIframe(rHTML){const f=`<!DOCTYPE html><html><head><meta charset="UTF-8"/><title>Receipt</title><style>*{margin:0;padding:0;box-sizing:border-box}html,body{width:80mm;max-width:80mm;font-family:'Courier New',monospace;font-size:14px;font-weight:900;color:#000;background:#fff;line-height:1.4}body{padding:2mm 3mm}div,span,p{color:#000!important;font-weight:900!important}img{max-width:80%!important}@page{size:80mm auto;margin:0}</style></head><body>${rHTML}</body></html>`;return new Promise(res=>{const iframe=document.createElement('iframe');iframe.style.cssText='position:fixed;right:0;bottom:0;width:0;height:0;border:0;opacity:0;';document.body.appendChild(iframe);const d=iframe.contentDocument||iframe.contentWindow?.document;if(!d){document.body.removeChild(iframe);res();return;}d.open();d.write(f);d.close();let done=false;const cl=()=>{if(done)return;done=true;setTimeout(()=>{if(document.body.contains(iframe))document.body.removeChild(iframe);res();},300);};let pr=false;const dp=async()=>{if(pr)return;pr=true;try{const imgs=Array.from(d.images||[]);await Promise.all(imgs.map(i=>i.complete?Promise.resolve():new Promise(r=>{i.onload=r;i.onerror=r;})));iframe.contentWindow?.addEventListener('afterprint',cl);iframe.contentWindow?.focus();iframe.contentWindow?.print();}catch(e){console.warn(e);cl();}setTimeout(cl,30000);};iframe.onload=()=>setTimeout(dp,300);setTimeout(dp,1500);});}
+function printViaIframe(rHTML){
+  const f=`<!DOCTYPE html><html><head><meta charset="UTF-8"/><title>Receipt</title><style>*{margin:0;padding:0;box-sizing:border-box}html,body{width:80mm;max-width:80mm;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Courier New",monospace;font-size:14px;font-weight:900;color:#000;background:#fff;line-height:1.4}body{padding:2mm 3mm}div,span,p{color:#000!important;font-weight:900!important}img{max-width:80%!important}@page{size:80mm auto;margin:0}</style></head><body>${rHTML}</body></html>`;
+  return new Promise(res=>{
+    const iframe=document.createElement('iframe');
+    iframe.style.cssText='position:fixed;right:0;bottom:0;width:0;height:0;border:0;opacity:0;';
+    document.body.appendChild(iframe);
+    const d=iframe.contentDocument||iframe.contentWindow?.document;
+    if(!d){if(document.body.contains(iframe))document.body.removeChild(iframe);res();return;}
+    d.open();d.write(f);d.close();
+    let done=false;
+    const cl=()=>{if(done)return;done=true;setTimeout(()=>{if(document.body.contains(iframe))document.body.removeChild(iframe);res();},200);};
+    let pr=false;
+    const dp=()=>{
+      if(pr)return;pr=true;
+      try{
+        iframe.contentWindow?.addEventListener('afterprint',cl);
+        iframe.contentWindow?.focus();
+        iframe.contentWindow?.print();
+      }catch(e){console.warn(e);cl();}
+      setTimeout(cl,10000);
+    };
+    iframe.onload=()=>setTimeout(dp,100);
+    setTimeout(dp,500);
+  });
+}
 
 /* ══════════════════════════════════════════
    BUILD WHATSAPP / SHARE MESSAGE
@@ -475,7 +481,6 @@ function buildWAMessage(invoice,customer,settings,visibility,langKey='en'){
   const {creditDue,isCreditSale,previousBalance,newBalance,isReturnCreditAdj,returnCreditAmount,isReceipt,isPayment,isCredit,isInvoiceSettlement,settledAmount,hasCustomerBalance}=oi;
   const isReceiptType=isReceipt||isInvoiceSettlement||isPortalPay;
   const showCustomerOutstandingSection=!isRet&&(isCreditSale||hasCustomerBalance);
-
   let msg='';
   
   if (v.showBusinessLogo && biz.logo && biz.logo.startsWith('http')) {
@@ -493,7 +498,6 @@ function buildWAMessage(invoice,customer,settings,visibility,langKey='en'){
   if(v.showCustomerName) msg+=`👤 *${L.customer}* ${invoice?.customerName||'Cash'}\n`;
   if(v.showCustomerPhone&&invoice?.customerPhone) msg+=`📞 ${invoice.customerPhone}\n`;
   msg+=`━━━━━━━━━━━━━━\n\n`;
-
   if(isPortalPay&&!isRet){
     msg+=`💵 *Paid:* Rs.${fmt(settledAmount)}\n🏦 *Method:* ${(invoice?.method||invoice?.paymentMethod||'').replace('_',' ')||'Cash'}\n`;
     if(remarks) msg+=`📝 ${remarks}\n`;
@@ -517,10 +521,8 @@ function buildWAMessage(invoice,customer,settings,visibility,langKey='en'){
       if(v.showWarranty&&it.warrantyCode) msg+=`   🛡️ ${it.warrantyCode}${it.warrantyPeriod?` · ${it.warrantyPeriod}`:''}\n`;
     });
   }
-
   msg+=`\n━━━━━━━━━━━━━━\n`;
   
-  /* ── 1. GROSS TOTAL & DISCOUNTS ── */
   if(!isRet&&!isReceiptType){
     if(v.showGrossTotal) msg+=`💰 *${L.gross}* Rs.${fmt(grossTotal)}\n`;
     if(v.showTotalDiscount&&R2(invoice?.totalDiscount)>0) msg+=`🏷️ *${L.discount}* -Rs.${fmt(R2(invoice.totalDiscount))}\n`;
@@ -528,10 +530,7 @@ function buildWAMessage(invoice,customer,settings,visibility,langKey='en'){
     if(v.showExchangeAmount&&R2(invoice?.exchangeAmount)>0) msg+=`🔄 *${L.exchange}* -Rs.${fmt(R2(invoice.exchangeAmount))}\n`;
   }
   
-  /* ── 2. NET TOTAL ── */
   if(v.showNetAmount) msg+=`\n💰 *${isRet?L.refundTotal:isPortalPay?'Total Paid:':L.netTotal}* *Rs.${fmt(isPortalPay?settledAmount:netAmount)}*\n`;
-  
-  /* ── 3. PAYMENT METHOD & PAID AMOUNT ── */
   if(v.showPaymentMethod&&!isPortalPay) msg+=isRet?`${getRefundLabel(payMethod,L,true)}\n`:`${getPaymentLabel(payMethod,L,true)}\n`;
   
   if(v.showPaidAmount){
@@ -543,8 +542,6 @@ function buildWAMessage(invoice,customer,settings,visibility,langKey='en'){
       msg+=`💵 *${L.paid}* Rs.${fmt(payAmount)}\n`;
     }
   }
-
-  /* ── 4. BALANCE / CHANGE / DUE ── */
   if(!isRet && !isReceiptType && v.showBalance){
     if(balance >= 0) {
       msg+=`⚖️ *${L.change}* Rs.${fmt(balance)}\n`;
@@ -552,8 +549,6 @@ function buildWAMessage(invoice,customer,settings,visibility,langKey='en'){
       msg+=`🔴 *${L.creditDue}* *Rs.${fmt(Math.abs(balance))}*\n`;
     }
   }
-
-  /* ── 5. CUSTOMER OUTSTANDING LEDGER ── */
   if(!isRet){
     if(isReceiptType){
       if(v.showPreviousBalance||v.showNewBalance){
@@ -582,16 +577,13 @@ function buildWAMessage(invoice,customer,settings,visibility,langKey='en'){
       if(v.showNewBalance) msg+=`${L.waNewBalance} Rs.${fmt(newBalance)}\n`;
     }
   }
-
   if(v.showRemarks&&remarks) msg+=`\n📝 ${remarks}\n`;
   msg+=`\n━━━━━━━━━━━━━━\n`;
   if(v.showFooterMessage) msg+=`✅ *${biz.footerMessage||(isRet?'Return Processed!':'Thank You!')}*\n`;
-
   if(v.showPortalLink&&portalLink){
     const label=isRet?(L.waPortalLabelReturn||L.waPortalLabel):L.waPortalLabel;
     msg+=`\n${label}\n${portalLink}\n`;
   }
-
   return msg;
 }
 
@@ -612,7 +604,6 @@ function buildSMSMessage(invoice,customer,settings,visibility,langKey='en'){
   const {creditDue,isCreditSale,previousBalance,newBalance,isReturnCreditAdj,returnCreditAmount,isReceipt,isPayment,isCredit,isInvoiceSettlement,settledAmount,hasCustomerBalance}=oi;
   const isReceiptType=isReceipt||isInvoiceSettlement||isPortalPay;
   const showCustomerOutstandingSection=!isRet&&(isCreditSale||hasCustomerBalance);
-
   let msg='';
   if(v.showBusinessName) msg+=`${biz.businessName||(isRet?L.returnTitle:L.invoiceTitle)}\n`;
   if(v.showInvoiceNo) msg+=`${isRet?L.smsRet:L.smsNo}:${invoice?.invoiceNo||''}\n`;
@@ -629,7 +620,6 @@ function buildSMSMessage(invoice,customer,settings,visibility,langKey='en'){
     });
     msg+=`---\n`;
   }
-
   if(!isRet&&!isReceiptType&&v.showGrossTotal) msg+=`${L.smsGross}:Rs.${fmt(grossTotal)}\n`;
   if(!isRet&&!isReceiptType&&v.showTotalDiscount&&R2(invoice?.totalDiscount)>0) msg+=`${L.smsDisc}:-Rs.${fmt(R2(invoice.totalDiscount))}\n`;
   if(v.showNetAmount) msg+=`${isRet?L.smsRefund:L.smsTotal}:Rs.${fmt(isPortalPay?settledAmount:net)}\n`;
@@ -642,7 +632,6 @@ function buildSMSMessage(invoice,customer,settings,visibility,langKey='en'){
       msg+=`${L.smsPaid}:Rs.${fmt(paid)}\n`;
     }
   }
-
   if(!isRet && !isReceiptType && v.showBalance){
     if(bal >= 0) {
       msg+=`${L.smsChange}:Rs.${fmt(bal)}\n`;
@@ -650,7 +639,6 @@ function buildSMSMessage(invoice,customer,settings,visibility,langKey='en'){
       msg+=`${L.smsDue}:Rs.${fmt(Math.abs(bal))}\n`;
     }
   }
-
   if(!isRet){
     if(isReceiptType){
       if(v.showPreviousBalance) msg+=`${L.smsPrevBal}:Rs.${fmt(previousBalance)}\n`;
@@ -670,9 +658,7 @@ function buildSMSMessage(invoice,customer,settings,visibility,langKey='en'){
       if(v.showNewBalance) msg+=`${L.smsNewBal}:Rs.${fmt(newBalance)}\n`;
     }
   }
-
   if(v.showPortalLink&&portalLink) msg+=`${L.smsAccount}:${portalLink}\n`;
-
   const remarks=invoice?.remarks||invoice?.invoiceRemark||invoice?.note||'';
   if(v.showRemarks&&remarks) msg+=`${L.smsNote}:${remarks}\n`;
   if(v.showFooterMessage) msg+=biz.footerMessage||(isRet?'Return Processed!':'Thank You!');
@@ -680,30 +666,40 @@ function buildSMSMessage(invoice,customer,settings,visibility,langKey='en'){
 }
 
 /* ══════════════════════════════════════════
-   MAIN EXPORT COMPONENT
+   MAIN EXPORT COMPONENT (OPTIMIZED)
 ══════════════════════════════════════════ */
 export default function InvoiceOutputManager({invoice,onClose,initialMode='print',forceVisibility=null}){
   const {user}=useUserAuth();
-  const [settings,setSettings]=useState(null);
-  const [settingsDocId,setSettingsDocId]=useState(null);
-  const [customer,setCustomer]=useState(null);
+  
+  // 1. Initial State hydrates immediately from Memory Cache
+  const initialCachedSettings = user?.uid ? SETTINGS_CACHE.get(user.uid) : null;
+  const initialCachedModes = user?.uid ? MODES_CACHE.get(user.uid) : null;
+  const initialCachedCustomer = (invoice?.customerId && invoice.customerId !== 'CASH_CUSTOMER') 
+    ? CUSTOMER_CACHE.get(invoice.customerId) 
+    : (invoice?.customer || null);
+
+  const [settings,setSettings]=useState(initialCachedSettings?.data || null);
+  const [settingsDocId,setSettingsDocId]=useState(initialCachedSettings?.id || null);
+  const [customer,setCustomer]=useState(initialCachedCustomer);
   const [activeTab,setActiveTab]=useState('preview');
   const [outputMode,setOutputMode]=useState(initialMode);
-  const [loading,setLoading]=useState(true);
+  
+  // Cache තිබේ නම් Loading නොපෙන්වා ක්ෂණිකව Preview පෙන්වයි
+  const [loading,setLoading]=useState(!initialCachedSettings);
   const [printing,setPrinting]=useState(false);
   const [toastMsg,setToastMsg]=useState('');
   const [settingsExpanded,setSettingsExpanded]=useState({});
-  const [modeSettings,setModeSettings]=useState(buildDefaultModeSettings);
+  const [modeSettings,setModeSettings]=useState(() => initialCachedModes || buildDefaultModeSettings());
   const [settingsMode,setSettingsMode]=useState('print');
   
-  const [bizLogo, setBizLogo] = useState('');
-  const [bizLogoWidth, setBizLogoWidth] = useState(120);
-  const [bizLogoAlign, setBizLogoAlign] = useState('center');
-  const [bizLogoGrayscale, setBizLogoGrayscale] = useState(false);
-  const [bizName, setBizName] = useState('');
-  const [bizAddress, setBizAddress] = useState('');
-  const [bizPhone, setBizPhone] = useState('');
-  const [bizFooter, setBizFooter] = useState('');
+  const [bizLogo, setBizLogo] = useState(initialCachedSettings?.data?.logo || '');
+  const [bizLogoWidth, setBizLogoWidth] = useState(initialCachedSettings?.data?.logoWidth || 120);
+  const [bizLogoAlign, setBizLogoAlign] = useState(initialCachedSettings?.data?.logoAlign || 'center');
+  const [bizLogoGrayscale, setBizLogoGrayscale] = useState(!!initialCachedSettings?.data?.logoGrayscale);
+  const [bizName, setBizName] = useState(initialCachedSettings?.data?.businessName || '');
+  const [bizAddress, setBizAddress] = useState(initialCachedSettings?.data?.address || '');
+  const [bizPhone, setBizPhone] = useState(initialCachedSettings?.data?.phone || '');
+  const [bizFooter, setBizFooter] = useState(initialCachedSettings?.data?.footerMessage || '');
   const [editBizExpanded, setEditBizExpanded] = useState(false);
 
   const isReturn=isReturnDoc(invoice);
@@ -725,14 +721,11 @@ export default function InvoiceOutputManager({invoice,onClose,initialMode='print
   const handleLogoUpload = (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
-
     if (file.size > 5 * 1024 * 1024) {
       showToast('❌ Image එක විශාල වැඩියි. (Max: 5MB)');
       return;
     }
-
     showToast('⏳ Image එක සකසමින් පවතී...');
-
     const reader = new FileReader();
     reader.onload = (event) => {
       const img = new Image();
@@ -742,7 +735,6 @@ export default function InvoiceOutputManager({invoice,onClose,initialMode='print
         const MAX_HEIGHT = 100;
         let width = img.width;
         let height = img.height;
-
         if (width > height) {
           if (width > MAX_WIDTH) {
             height *= MAX_WIDTH / width;
@@ -754,18 +746,15 @@ export default function InvoiceOutputManager({invoice,onClose,initialMode='print
             height = MAX_HEIGHT;
           }
         }
-
         canvas.width = width;
         canvas.height = height;
         const ctx = canvas.getContext('2d');
         ctx.drawImage(img, 0, 0, width, height);
-
         canvas.toBlob(async (blob) => {
           if (!blob) {
             showToast('❌ Processing failed');
             return;
           }
-
           try {
             showToast('☁️ Logo එක Cloud එකට Upload කරමින්...');
             const formData = new FormData();
@@ -782,7 +771,7 @@ export default function InvoiceOutputManager({invoice,onClose,initialMode='print
             if (Array.isArray(data) && data[0]?.src) {
               const cloudUrl = `https://telegra.ph${data[0].src}`;
               setBizLogo(cloudUrl);
-              showToast('✅ Cloud Upload සාර්ථකයි! (WhatsApp preview සඳහා සූදානම්)');
+              showToast('✅ Cloud Upload සාර්ථකයි!');
             } else {
               throw new Error('Invalid format');
             }
@@ -790,7 +779,7 @@ export default function InvoiceOutputManager({invoice,onClose,initialMode='print
             console.warn('Cloud upload failed, falling back to local Base64 string', cloudErr);
             const compressedBase64 = canvas.toDataURL('image/jpeg', 0.75);
             setBizLogo(compressedBase64);
-            showToast('⚠️ Cloud upload අසාර්ථකයි. Print කිරීම සඳහා පමණක් Base64 ලෙස සුරැකුණා.');
+            showToast('⚠️ Base64 ලෙස සුරැකුණා.');
           }
         }, 'image/jpeg', 0.75);
       };
@@ -802,55 +791,82 @@ export default function InvoiceOutputManager({invoice,onClose,initialMode='print
     reader.readAsDataURL(file);
   };
 
+  // 2. PARALLEL & CACHED DATA FETCHING (වේගය වැඩි කිරීමට ප්‍රධානම කොටස)
   useEffect(()=>{
-    if(!user?.uid||!invoice)return;let a=true;
-    (async()=>{
-      setLoading(true);
-      try{
-        const [ss,ps]=await Promise.all([
-          getDocs(query(collection(db,'invoice_settings'),where('uid','==',user.uid))),
-          getDoc(doc(db,`users/${user.uid}/settings`,'invoiceOutputModes')),
-        ]);
-        const cid=invoice.customerId;let rc=null;
-        if(cid&&cid!=='CASH_CUSTOMER'){try{const cs=await getDoc(doc(db,'customers',cid));if(cs.exists())rc={id:cs.id,...cs.data()};}catch{}}
-        if(!a)return;
-        
-        if(!ss.empty) {
-          const docSnap = ss.docs[0];
-          const data = docSnap.data();
-          setSettings(data);
-          setSettingsDocId(docSnap.id);
-          setBizLogo(data.logo || '');
-          setBizLogoWidth(data.logoWidth || 120);
-          setBizLogoAlign(data.logoAlign || 'center');
-          setBizLogoGrayscale(!!data.logoGrayscale);
-          setBizName(data.businessName || '');
-          setBizAddress(data.address || '');
-          setBizPhone(data.phone || '');
-          setBizFooter(data.footerMessage || '');
-        } else {
-          setBizLogo('');
-          setBizLogoWidth(120);
-          setBizLogoAlign('center');
-          setBizLogoGrayscale(false);
-          setBizName('');
-          setBizAddress('');
-          setBizPhone('');
-          setBizFooter('');
-        }
-        
-        setCustomer(rc);
-        if(ps.exists()){
-          const saved=ps.data();
-          setModeSettings(p=>{const m={...p},d=buildDefaultModeSettings();MODES.forEach(({key:k})=>{const s=saved[k],dd=d[k]||d.print;m[k]={lang:s?.lang||dd.lang,visibility:{...dd.visibility,...(s?.visibility||{})}};});return m;});
-        }
-      }catch(e){console.error(e);if(a)showToast('❌ Load failed');}
-      finally{if(a)setLoading(false);}
-    })();
-    return()=>{a=false;};
-  },[user?.uid,invoice,showToast]);
+    if(!user?.uid||!invoice) return;
+    let isMounted = true;
 
-  useEffect(()=>{const fn=(e)=>{if(e.key==='Escape')onClose();};document.addEventListener('keydown',fn);return()=>document.removeEventListener('keydown',fn);},[onClose]);
+    async function loadData() {
+      try {
+        const cid = invoice.customerId;
+        const needSettings = !SETTINGS_CACHE.has(user.uid);
+        const needModes = !MODES_CACHE.has(user.uid);
+        const needCustomer = (cid && cid !== 'CASH_CUSTOMER' && !CUSTOMER_CACHE.has(cid));
+
+        // සියලු queries එකවරම ක්‍රියාත්මක වේ (Parallel)
+        const [ss, ps, cs] = await Promise.all([
+          needSettings ? getDocs(query(collection(db,'invoice_settings'),where('uid','==',user.uid))) : Promise.resolve(null),
+          needModes ? getDoc(doc(db,`users/${user.uid}/settings`,'invoiceOutputModes')) : Promise.resolve(null),
+          needCustomer ? getDoc(doc(db,'customers',cid)) : Promise.resolve(null),
+        ]);
+
+        if (!isMounted) return;
+
+        // Settings Cache & State Update
+        if (ss) {
+          if (!ss.empty) {
+            const docSnap = ss.docs[0];
+            const data = docSnap.data();
+            SETTINGS_CACHE.set(user.uid, { id: docSnap.id, data });
+            setSettings(data);
+            setSettingsDocId(docSnap.id);
+            setBizLogo(data.logo || '');
+            setBizLogoWidth(data.logoWidth || 120);
+            setBizLogoAlign(data.logoAlign || 'center');
+            setBizLogoGrayscale(!!data.logoGrayscale);
+            setBizName(data.businessName || '');
+            setBizAddress(data.address || '');
+            setBizPhone(data.phone || '');
+            setBizFooter(data.footerMessage || '');
+          }
+        }
+
+        // Mode Settings Cache & State Update
+        if (ps && ps.exists()) {
+          const saved = ps.data();
+          const d = buildDefaultModeSettings();
+          const m = {};
+          MODES.forEach(({key:k})=>{
+            const s=saved[k], dd=d[k]||d.print;
+            m[k]={lang:s?.lang||dd.lang,visibility:{...dd.visibility,...(s?.visibility||{})}};
+          });
+          MODES_CACHE.set(user.uid, m);
+          setModeSettings(m);
+        }
+
+        // Customer Cache & State Update
+        if (cs && cs.exists()) {
+          const cData = { id: cs.id, ...cs.data() };
+          CUSTOMER_CACHE.set(cid, cData);
+          setCustomer(cData);
+        }
+
+      } catch(e) {
+        console.error("Quick preview error:", e);
+      } finally {
+        if (isMounted) setLoading(false);
+      }
+    }
+
+    loadData();
+    return () => { isMounted = false; };
+  }, [user?.uid, invoice]);
+
+  useEffect(()=>{
+    const fn=(e)=>{if(e.key==='Escape')onClose();};
+    document.addEventListener('keydown',fn);
+    return()=>document.removeEventListener('keydown',fn);
+  },[onClose]);
 
   const activeSettings = useMemo(() => ({
     ...settings,
@@ -864,15 +880,41 @@ export default function InvoiceOutputManager({invoice,onClose,initialMode='print
     footerMessage: bizFooter
   }), [settings, bizLogo, bizLogoWidth, bizLogoAlign, bizLogoGrayscale, bizName, bizAddress, bizPhone, bizFooter]);
 
-  const receiptHTML=useMemo(()=>buildReceiptHTML(invoice,activeSettings,currentVisibility,customer,currentLang),[invoice,activeSettings,currentVisibility,customer,currentLang]);
-  const waMessage=useMemo(()=>buildWAMessage(invoice,customer,activeSettings,getModeSettings('whatsapp').visibility,getModeSettings('whatsapp').lang),[invoice,customer,activeSettings,getModeSettings]);
-  const smsMessage=useMemo(()=>buildSMSMessage(invoice,customer,activeSettings,getModeSettings('sms').visibility,getModeSettings('sms').lang),[invoice,customer,activeSettings,getModeSettings]);
-  const shareMessage=useMemo(()=>buildWAMessage(invoice,customer,activeSettings,getModeSettings('share').visibility,getModeSettings('share').lang),[invoice,customer,activeSettings,getModeSettings]);
-  const smsInfo=useMemo(()=>getSMSCount(smsMessage),[smsMessage]);
-  const portalLink=useMemo(()=>getPortalLink(customer),[customer]);
+  // Fast Memoized Generators
+  const receiptHTML = useMemo(() => {
+    if (!invoice) return '';
+    return buildReceiptHTML(invoice, activeSettings, currentVisibility, customer, currentLang);
+  }, [invoice, activeSettings, currentVisibility, customer, currentLang]);
 
-  const saveAll=useCallback(async()=>{if(!user?.uid)return;try{await setDoc(doc(db,`users/${user.uid}/settings`,'invoiceOutputModes'),{...modeSettings,updatedAt:serverTimestamp()},{merge:true});showToast('✅ Saved!');}catch(e){showToast(`❌ ${e.message}`);}}, [user?.uid,modeSettings,showToast]);
-  
+  const waMessage = useMemo(() => {
+    if (!invoice) return '';
+    return buildWAMessage(invoice, customer, activeSettings, getModeSettings('whatsapp').visibility, getModeSettings('whatsapp').lang);
+  }, [invoice, customer, activeSettings, getModeSettings]);
+
+  const smsMessage = useMemo(() => {
+    if (!invoice) return '';
+    return buildSMSMessage(invoice, customer, activeSettings, getModeSettings('sms').visibility, getModeSettings('sms').lang);
+  }, [invoice, customer, activeSettings, getModeSettings]);
+
+  const shareMessage = useMemo(() => {
+    if (!invoice) return '';
+    return buildWAMessage(invoice, customer, activeSettings, getModeSettings('share').visibility, getModeSettings('share').lang);
+  }, [invoice, customer, activeSettings, getModeSettings]);
+
+  const smsInfo = useMemo(() => getSMSCount(smsMessage), [smsMessage]);
+  const portalLink = useMemo(() => getPortalLink(customer), [customer]);
+
+  const saveAll = useCallback(async () => {
+    if (!user?.uid) return;
+    try {
+      await setDoc(doc(db, `users/${user.uid}/settings`, 'invoiceOutputModes'), { ...modeSettings, updatedAt: serverTimestamp() }, { merge: true });
+      MODES_CACHE.set(user.uid, modeSettings); // Update Memory Cache
+      showToast('✅ Saved!');
+    } catch (e) {
+      showToast(`❌ ${e.message}`);
+    }
+  }, [user?.uid, modeSettings, showToast]);
+
   const saveBusinessSettings = async () => {
     if (!user?.uid) return;
     try {
@@ -888,14 +930,17 @@ export default function InvoiceOutputManager({invoice,onClose,initialMode='print
         footerMessage: bizFooter,
         updatedAt: serverTimestamp()
       };
-      
+
+      let docId = settingsDocId;
       if (settingsDocId) {
         await setDoc(doc(db, 'invoice_settings', settingsDocId), data, { merge: true });
       } else {
         const newDocRef = doc(collection(db, 'invoice_settings'));
         await setDoc(newDocRef, data);
-        setSettingsDocId(newDocRef.id);
+        docId = newDocRef.id;
+        setSettingsDocId(docId);
       }
+      SETTINGS_CACHE.set(user.uid, { id: docId, data }); // Update Memory Cache
       setSettings(data);
       showToast('🏢 ව්‍යාපාර තොරතුරු සුරැකින ලදී!');
     } catch (e) {
@@ -911,8 +956,8 @@ export default function InvoiceOutputManager({invoice,onClose,initialMode='print
   const copyToAll=useCallback(()=>{const c=getModeSettings(settingsMode);setModeSettings(p=>{const u={...p};MODES.forEach(({key:m})=>{u[m]={lang:c.lang,visibility:{...c.visibility}};});return u;});showToast('✅ All modes!');},[settingsMode,getModeSettings,showToast]);
 
   const handlePrint=useCallback(async()=>{if(printing)return;setPrinting(true);try{await printViaIframe(receiptHTML);showToast('🖨️ Print!');}catch{showToast('❌ Failed');}finally{setPrinting(false);}},[receiptHTML,printing,showToast]);
-  const handleWA=useCallback(()=>{const ph=invoice?.customerPhone||'';if(!ph){showToast('⚠️ No phone');return;}window.open(`https://wa.me/${formatPhoneWA(ph)}?text=${encodeURIComponent(waMessage)}`,'_blank');showToast('📲 WhatsApp!');},[invoice,waMessage,showToast]);
-  const handleSMS=useCallback(()=>{const ph=invoice?.customerPhone||'';if(!ph){showToast('⚠️ No phone');return;}window.open(`sms:${formatPhoneSMS(ph)}?body=${encodeURIComponent(smsMessage)}`,'_self');},[invoice,smsMessage,showToast]);
+  const handleWA=useCallback(()=>{const ph=invoice?.customerPhone||customer?.phone||'';if(!ph){showToast('⚠️ No phone');return;}window.open(`https://wa.me/${formatPhoneWA(ph)}?text=${encodeURIComponent(waMessage)}`,'_blank');showToast('📲 WhatsApp!');},[invoice,customer,waMessage,showToast]);
+  const handleSMS=useCallback(()=>{const ph=invoice?.customerPhone||customer?.phone||'';if(!ph){showToast('⚠️ No phone');return;}window.open(`sms:${formatPhoneSMS(ph)}?body=${encodeURIComponent(smsMessage)}`,'_self');},[invoice,customer,smsMessage,showToast]);
   const handleShare=useCallback(async()=>{try{if(navigator.share)await navigator.share({title:`${isReturn?'Return':'Invoice'} ${invoice?.invoiceNo||''}`,text:shareMessage});else{await navigator.clipboard.writeText(shareMessage);showToast('📋 Copied!');}}catch{}},[invoice,shareMessage,isReturn,showToast]);
   const handleCopy=useCallback(async()=>{try{const t=outputMode==='sms'?smsMessage:outputMode==='share'?shareMessage:outputMode==='print'?receiptHTML.replace(/<[^>]*>/g,''):waMessage;await navigator.clipboard.writeText(t);showToast('📋 Copied!');}catch{showToast('❌ Failed');}},[outputMode,smsMessage,waMessage,shareMessage,receiptHTML,showToast]);
 
@@ -922,358 +967,339 @@ export default function InvoiceOutputManager({invoice,onClose,initialMode='print
   const returnSettle=isReturn?getReturnSettlementInfo(invoice):null;
 
   return(
-    <>{toastMsg&&(<div style={{position:'fixed',top:16,left:'50%',transform:'translateX(-50%)',background:'#1e293b',color:'#fff',padding:'10px 20px',borderRadius:10,zIndex:10002,fontWeight:700,fontSize:14,boxShadow:'0 4px 20px rgba(0,0,0,0.4)',whiteSpace:'nowrap'}}>{toastMsg}</div>)}
-
-    <div onClick={(e)=>{if(e.target===e.currentTarget)onClose();}} style={{position:'fixed',inset:0,zIndex:9999,background:'rgba(0,0,0,0.6)',display:'flex',alignItems:'stretch',justifyContent:'center'}}>
-    <div style={{background:'#fff',width:'100%',maxWidth:900,display:'flex',flexDirection:'column',overflow:'hidden'}}>
-
-    {/* Header */}
-    <div style={{background:headerBg,color:'#fff',padding:'12px 16px',display:'flex',alignItems:'center',justifyContent:'space-between',flexShrink:0}}>
-      <div>
-        <div style={{fontWeight:900,fontSize:16}}>{isReturn?'↩️ Return Output':isPortalPay?'💰 Payment Receipt':'🧾 Output Manager'}</div>
-        <div style={{fontSize:11,color:'#cbd5e1'}}>{invoice?.invoiceNo} — {invoice?.customerName||'Cash'}</div>
-      </div>
-      <button onClick={onClose} style={{background:'rgba(255,255,255,0.15)',border:'none',color:'#fff',borderRadius:8,padding:'6px 14px',cursor:'pointer',fontWeight:700,fontSize:15}}>✕</button>
-    </div>
-
-    {/* Return badge */}
-    {isReturn&&(<div style={{background:returnSettle?.method==='credit'?'#eff6ff':returnSettle?.method==='exchange'?'#fefce8':'#fef2f2',borderBottom:'1px solid',borderColor:returnSettle?.method==='credit'?'#bfdbfe':returnSettle?.method==='exchange'?'#fde047':'#fecaca',padding:'8px 16px',display:'flex',alignItems:'center',gap:8,flexShrink:0}}>
-      <span style={{fontSize:18}}>↩️</span>
-      <div style={{flex:1}}><div style={{fontWeight:800,fontSize:13,color:'#dc2626'}}>Sales Return</div>{invoice?.originalInvoiceNo&&<div style={{fontSize:11,color:'#64748b'}}>Original: {invoice.originalInvoiceNo}</div>}</div>
-      <div style={{textAlign:'right'}}><div style={{fontWeight:900,fontSize:15,color:'#dc2626'}}>Rs.{fmt(R2(invoice?.netAmount))}</div><div style={{fontSize:11,fontWeight:800,marginTop:2,color:returnSettle?.method==='credit'?'#1d4ed8':'#dc2626',background:returnSettle?.method==='credit'?'#dbeafe':'#fecaca',padding:'2px 8px',borderRadius:6}}>{returnSettle?.method==='credit'?'🏦 ණය අඩු':returnSettle?.method==='exchange'?'🔄 Exchange':'💵 Cash Refund'}</div></div>
-    </div>)}
-
-    {/* Portal pay badge */}
-    {isPortalPay&&!isReturn&&(<div style={{background:'#f0fdf4',borderBottom:'1px solid #bbf7d0',padding:'8px 16px',display:'flex',alignItems:'center',gap:8,flexShrink:0}}>
-      <span style={{fontSize:18}}>💰</span><div style={{flex:1}}><div style={{fontWeight:800,fontSize:13,color:'#16a34a'}}>Payment</div></div>
-      <div style={{fontWeight:900,fontSize:15,color:'#16a34a'}}>Rs.{fmt(R2(invoice?.amount||invoice?.netAmount))}</div>
-    </div>)}
-
-    {/* Receipt badge */}
-    {invoice?._isReceipt&&(<div style={{background:invoice._receiptType==='payment'?'#f0fdf4':'#fef2f2',borderBottom:'1px solid',borderColor:invoice._receiptType==='payment'?'#bbf7d0':'#fecaca',padding:'8px 16px',display:'flex',alignItems:'center',gap:8,flexShrink:0}}>
-      <span style={{fontSize:18}}>{invoice._receiptType==='payment'?'💰':'➕'}</span>
-      <div style={{flex:1}}><div style={{fontWeight:800,fontSize:13,color:invoice._receiptType==='payment'?'#16a34a':'#dc2626'}}>{invoice._receiptType==='payment'?'ගෙවීම්':'ණය ඇතුළු'}</div></div>
-      <div style={{fontWeight:900,fontSize:15,color:invoice._receiptType==='payment'?'#16a34a':'#dc2626'}}>Rs.{fmt(R2(invoice?.netAmount))}</div>
-    </div>)}
-
-    {/* Portal status */}
-    {portalLink?(
-      <div style={{background:'#f0fdf4',borderBottom:'1px solid #bbf7d0',padding:'6px 16px',fontSize:11,color:'#16a34a',fontWeight:700}}>
-        ✅ Portal: <span style={{color:'#1e293b',fontFamily:'monospace'}}>{portalLink}</span>
-        {isReturn&&<span style={{marginLeft:8,background:'#dc2626',color: 'white',fontSize:9,padding:'1px 6px',borderRadius:4}}>↩️ Return</span>}
-      </div>
-    ):(
-      <div style={{background:'#fef3c7',borderBottom:'1px solid #fde68a',padding:'6px 16px',fontSize:11,color:'#92400e',fontWeight:700}}>⚠️ No portal link</div>
-    )}
-
-    {/* Mode tabs */}
-    <div style={{display:'flex',borderBottom:'2px solid #e2e8f0',flexShrink:0,overflowX:'auto'}}>
-      {MODES.map((m)=>{const a=outputMode===m.key;return(<button key={m.key} onClick={()=>setOutputMode(m.key)} style={{flex:1,padding:'10px 4px',border:'none',fontWeight:800,fontSize:12,cursor:'pointer',minWidth:75,background:a?m.color:'#fff',color:a?'#fff':'#64748b',borderBottom:a?`3px solid ${m.color}`:'none',display:'flex',flexDirection:'column',alignItems:'center',gap:2}}><span>{m.icon} {m.label}</span><LangBadge lang={getModeSettings(m.key).lang}/></button>);})}
-    </div>
-
-    {/* Preview/Settings tabs */}
-    <div style={{display:'flex',borderBottom:'1px solid #e2e8f0',flexShrink:0}}>
-      {[{key:'preview',label:'👁️ Preview'},{key:'settings',label:'⚙️ සැකසුම්'}].map(tb=>(
-        <button key={tb.key} onClick={()=>setActiveTab(tb.key)} style={{flex:1,padding:10,border:'none',fontWeight:700,fontSize:13,cursor:'pointer',background:activeTab===tb.key?'#f1f5f9':'#fff',color:activeTab===tb.key?'#1e293b':'#94a3b8',borderBottom:activeTab===tb.key?'2px solid #3b82f6':'none'}}>{tb.label}</button>
-      ))}
-    </div>
-
-    {/* Content */}
-    <div style={{flex:1,overflow:'auto',padding:16}}>
-      {loading ? (
-        <div style={{textAlign:'center',padding:60}}><div style={{fontSize:36}}>⏳</div></div>
-      ) : activeTab === 'preview' ? (
-        <div>
-          <div style={{textAlign:'center',marginBottom:10,fontSize:11,color:'#64748b'}}>
-            🌐 {currentLang==='si'?'සිංහල':currentLang==='mixed'?'Mix':'EN'} · {MODES.find(m=>m.key===outputMode)?.icon} {MODES.find(m=>m.key===outputMode)?.label}
+    <>
+      {toastMsg&&(<div style={{position:'fixed',top:16,left:'50%',transform:'translateX(-50%)',background:'#1e293b',color:'#fff',padding:'10px 20px',borderRadius:10,zIndex:10002,fontWeight:700,fontSize:14,boxShadow:'0 4px 20px rgba(0,0,0,0.4)',whiteSpace:'nowrap'}}>{toastMsg}</div>)}
+      <div onClick={(e)=>{if(e.target===e.currentTarget)onClose();}} style={{position:'fixed',inset:0,zIndex:9999,background:'rgba(0,0,0,0.6)',display:'flex',alignItems:'stretch',justifyContent:'center'}}>
+        <div style={{background:'#fff',width:'100%',maxWidth:900,display:'flex',flexDirection:'column',overflow:'hidden'}}>
+          {/* Header */}
+          <div style={{background:headerBg,color:'#fff',padding:'12px 16px',display:'flex',alignItems:'center',justifyContent:'space-between',flexShrink:0}}>
+            <div>
+              <div style={{fontWeight:900,fontSize:16}}>{isReturn?'↩️ Return Output':isPortalPay?'💰 Payment Receipt':'🧾 Output Manager'}</div>
+              <div style={{fontSize:11,color:'#cbd5e1'}}>{invoice?.invoiceNo} — {invoice?.customerName||'Cash'}</div>
+            </div>
+            <button onClick={onClose} style={{background:'rgba(255,255,255,0.15)',border:'none',color:'#fff',borderRadius:8,padding:'6px 14px',cursor:'pointer',fontWeight:700,fontSize:15}}>✕</button>
           </div>
-          {outputMode==='print'&&(<div style={{maxWidth:380,margin:'0 auto',border:'1px solid #e2e8f0',borderRadius:12,overflow:'hidden',boxShadow:'0 2px 12px rgba(0,0,0,0.08)'}}><div style={{fontFamily:"'Courier New',monospace",fontSize:14,padding:'8px 6px',lineHeight:1.4,color:'#000',fontWeight:900,background:'#fff'}} dangerouslySetInnerHTML={{__html:receiptHTML}}/></div>)}
-          {outputMode==='whatsapp'&&(<div style={{maxWidth:420,margin:'0 auto',background:'#e5ddd5',borderRadius:12,padding:16}}><div style={{background:isReturn?'#fde8e8':'#dcf8c6',borderRadius:10,padding:12,fontSize:13,whiteSpace:'pre-wrap',lineHeight:1.6,wordBreak:'break-word'}}>{waMessage}</div></div>)}
-          {outputMode==='sms'&&(<div style={{maxWidth:360,margin:'0 auto',background:'#f8fafc',borderRadius:12,padding:16,border:'1px solid #e2e8f0'}}><div style={{fontSize:12,color:'#64748b',marginBottom:8,textAlign:'center'}}>📱 SMS <span style={{padding:'2px 8px',borderRadius:8,fontSize:11,fontWeight:700,background:smsInfo.chars>smsInfo.perSMS?'#fef3c7':'#dcfce7',color:smsInfo.chars>smsInfo.perSMS?'#b45309':'#16a34a'}}>{smsInfo.chars}ch</span></div><div style={{background:'#fff',borderRadius:8,padding:12,fontSize:13,whiteSpace:'pre-wrap',lineHeight:1.6,border:'1px solid #e2e8f0',wordBreak:'break-word',fontFamily:'monospace'}}>{smsMessage}</div></div>)}
-          {outputMode==='share'&&(<div style={{maxWidth:420,margin:'0 auto',background:isReturn?'#fef5f5':'#f5f3ff',borderRadius:12,padding:16,border:`1px solid ${isReturn?'#fecaca':'#e9e5ff'}`}}><div style={{background:'#fff',borderRadius:8,padding:12,fontSize:13,whiteSpace:'pre-wrap',lineHeight:1.6,border:'1px solid #e2e8f0',wordBreak:'break-word'}}>{shareMessage}</div></div>)}
-        </div>
-      ) : (
-        <div>
-          {/* Collapsible Business Profile Editor */}
-          <div style={{marginBottom:16, borderRadius:12, border:'2px solid #2563eb', overflow:'hidden', boxShadow:'0 2px 10px rgba(37,99,235,0.15)'}}>
-            <button
-              onClick={() => setEditBizExpanded(!editBizExpanded)}
-              style={{
-                width:'100%', padding:'12px 16px', border:'none',
-                background:'linear-gradient(135deg,#1e40af,#2563eb)', color:'#fff',
-                cursor:'pointer', display:'flex', justifyContent:'space-between',
-                alignItems:'center', fontWeight:800, fontSize:14
-              }}
-            >
-              <span>🏢 ව්‍යාපාර තොරතුරු සංස්කරණය (Edit Business Profile)</span>
-              <span style={{fontSize:12}}>{editBizExpanded ? '▲' : '▼'}</span>
-            </button>
-            {editBizExpanded && (
-              <div style={{padding:16, background:'#f8fafc', display:'flex', flexDirection:'column', gap:12, borderTop:'1px solid #cbd5e1'}}>
-                
-                {/* Logo Drag/Select Upload Panel */}
-                <div>
-                  <label style={{fontSize:12, fontWeight:800, color:'#475569', display:'block', marginBottom:4}}>Business Logo / ව්‍යාපාරයේ ලාංඡනය</label>
-                  <div style={{display:'flex', alignItems:'center', gap:12, background:'#fff', padding:10, borderRadius:8, border:'1px solid #cbd5e1'}}>
-                    {bizLogo ? (
-                      <div style={{position:'relative', display:'inline-block', flexShrink:0}}>
-                        <img src={bizLogo} alt="Logo Preview" style={{maxHeight:55, maxWidth:120, objectFit:'contain', borderRadius:4, border:'1px solid #e2e8f0'}} />
-                        <button
-                          type="button"
-                          onClick={() => setBizLogo('')}
-                          style={{
-                            position:'absolute', top:-6, right:-6, background:'#ef4444', color:'#fff',
-                            border:'none', borderRadius:'50%', width:18, height:18, display:'flex',
-                            alignItems:'center', justifyContent:'center', fontSize:10, cursor:'pointer',
-                            fontWeight:900, boxShadow:'0 1px 3px rgba(0,0,0,0.3)'
-                          }}
-                        >
-                          ✕
-                        </button>
+
+          {/* Return badge */}
+          {isReturn&&(<div style={{background:returnSettle?.method==='credit'?'#eff6ff':returnSettle?.method==='exchange'?'#fefce8':'#fef2f2',borderBottom:'1px solid',borderColor:returnSettle?.method==='credit'?'#bfdbfe':returnSettle?.method==='exchange'?'#fde047':'#fecaca',padding:'8px 16px',display:'flex',alignItems:'center',gap:8,flexShrink:0}}>
+            <span style={{fontSize:18}}>↩️</span>
+            <div style={{flex:1}}><div style={{fontWeight:800,fontSize:13,color:'#dc2626'}}>Sales Return</div>{invoice?.originalInvoiceNo&&<div style={{fontSize:11,color:'#64748b'}}>Original: {invoice.originalInvoiceNo}</div>}</div>
+            <div style={{textAlign:'right'}}><div style={{fontWeight:900,fontSize:15,color:'#dc2626'}}>Rs.{fmt(R2(invoice?.netAmount))}</div><div style={{fontSize:11,fontWeight:800,marginTop:2,color:returnSettle?.method==='credit'?'#1d4ed8':'#dc2626',background:returnSettle?.method==='credit'?'#dbeafe':'#fecaca',padding:'2px 8px',borderRadius:6}}>{returnSettle?.method==='credit'?'🏦 ණය අඩු':returnSettle?.method==='exchange'?'🔄 Exchange':'💵 Cash Refund'}</div></div>
+          </div>)}
+
+          {/* Portal pay badge */}
+          {isPortalPay&&!isReturn&&(<div style={{background:'#f0fdf4',borderBottom:'1px solid #bbf7d0',padding:'8px 16px',display:'flex',alignItems:'center',gap:8,flexShrink:0}}>
+            <span style={{fontSize:18}}>💰</span><div style={{flex:1}}><div style={{fontWeight:800,fontSize:13,color:'#16a34a'}}>Payment</div></div>
+            <div style={{fontWeight:900,fontSize:15,color:'#16a34a'}}>Rs.{fmt(R2(invoice?.amount||invoice?.netAmount))}</div>
+          </div>)}
+
+          {/* Receipt badge */}
+          {invoice?._isReceipt&&(<div style={{background:invoice._receiptType==='payment'?'#f0fdf4':'#fef2f2',borderBottom:'1px solid',borderColor:invoice._receiptType==='payment'?'#bbf7d0':'#fecaca',padding:'8px 16px',display:'flex',alignItems:'center',gap:8,flexShrink:0}}>
+            <span style={{fontSize:18}}>{invoice._receiptType==='payment'?'💰':'➕'}</span>
+            <div style={{flex:1}}><div style={{fontWeight:800,fontSize:13,color:invoice._receiptType==='payment'?'#16a34a':'#dc2626'}}>{invoice._receiptType==='payment'?'ගෙවීම්':'ණය ඇතුළු'}</div></div>
+            <div style={{fontWeight:900,fontSize:15,color:invoice._receiptType==='payment'?'#16a34a':'#dc2626'}}>Rs.{fmt(R2(invoice?.netAmount))}</div>
+          </div>)}
+
+          {/* Portal status */}
+          {portalLink?(
+            <div style={{background:'#f0fdf4',borderBottom:'1px solid #bbf7d0',padding:'6px 16px',fontSize:11,color:'#16a34a',fontWeight:700}}>
+              ✅ Portal: <span style={{color:'#1e293b',fontFamily:'monospace'}}>{portalLink}</span>
+              {isReturn&&<span style={{marginLeft:8,background:'#dc2626',color: 'white',fontSize:9,padding:'1px 6px',borderRadius:4}}>↩️ Return</span>}
+            </div>
+          ):(
+            <div style={{background:'#fef3c7',borderBottom:'1px solid #fde68a',padding:'6px 16px',fontSize:11,color:'#92400e',fontWeight:700}}>⚠️ No portal link</div>
+          )}
+
+          {/* Mode tabs */}
+          <div style={{display:'flex',borderBottom:'2px solid #e2e8f0',flexShrink:0,overflowX:'auto'}}>
+            {MODES.map((m)=>{const a=outputMode===m.key;return(<button key={m.key} onClick={()=>setOutputMode(m.key)} style={{flex:1,padding:'10px 4px',border:'none',fontWeight:800,fontSize:12,cursor:'pointer',minWidth:75,background:a?m.color:'#fff',color:a?'#fff':'#64748b',borderBottom:a?`3px solid ${m.color}`:'none',display:'flex',flexDirection:'column',alignItems:'center',gap:2}}><span>{m.icon} {m.label}</span><LangBadge lang={getModeSettings(m.key).lang}/></button>);})}
+          </div>
+
+          {/* Preview/Settings tabs */}
+          <div style={{display:'flex',borderBottom:'1px solid #e2e8f0',flexShrink:0}}>
+            {[{key:'preview',label:'👁️ Preview'},{key:'settings',label:'⚙️ සැකසුම්'}].map(tb=>(
+              <button key={tb.key} onClick={()=>setActiveTab(tb.key)} style={{flex:1,padding:10,border:'none',fontWeight:700,fontSize:13,cursor:'pointer',background:activeTab===tb.key?'#f1f5f9':'#fff',color:activeTab===tb.key?'#1e293b':'#94a3b8',borderBottom:activeTab===tb.key?'2px solid #3b82f6':'none'}}>{tb.label}</button>
+            ))}
+          </div>
+
+          {/* Content Body */}
+          <div style={{flex:1,overflow:'auto',padding:16}}>
+            {loading ? (
+              <div style={{textAlign:'center',padding:60}}><div style={{fontSize:32}}>⏳</div><div style={{fontSize:13,color:'#64748b',marginTop:8}}>බිල්පත සකසමින් පවතී...</div></div>
+            ) : activeTab === 'preview' ? (
+              <div>
+                <div style={{textAlign:'center',marginBottom:10,fontSize:11,color:'#64748b'}}>
+                  🌐 {currentLang==='si'?'සිංහල':currentLang==='mixed'?'Mix':'EN'} · {MODES.find(m=>m.key===outputMode)?.icon} {MODES.find(m=>m.key===outputMode)?.label}
+                </div>
+                {outputMode==='print'&&(<div style={{maxWidth:380,margin:'0 auto',border:'1px solid #e2e8f0',borderRadius:12,overflow:'hidden',boxShadow:'0 2px 12px rgba(0,0,0,0.08)'}}><div style={{fontFamily:"'Courier New',monospace",fontSize:14,padding:'8px 6px',lineHeight:1.4,color:'#000',fontWeight:900,background:'#fff'}} dangerouslySetInnerHTML={{__html:receiptHTML}}/></div>)}
+                {outputMode==='whatsapp'&&(<div style={{maxWidth:420,margin:'0 auto',background:'#e5ddd5',borderRadius:12,padding:16}}><div style={{background:isReturn?'#fde8e8':'#dcf8c6',borderRadius:10,padding:12,fontSize:13,whiteSpace:'pre-wrap',lineHeight:1.6,wordBreak:'break-word'}}>{waMessage}</div></div>)}
+                {outputMode==='sms'&&(<div style={{maxWidth:360,margin:'0 auto',background:'#f8fafc',borderRadius:12,padding:16,border:'1px solid #e2e8f0'}}><div style={{fontSize:12,color:'#64748b',marginBottom:8,textAlign:'center'}}>📱 SMS <span style={{padding:'2px 8px',borderRadius:8,fontSize:11,fontWeight:700,background:smsInfo.chars>smsInfo.perSMS?'#fef3c7':'#dcfce7',color:smsInfo.chars>smsInfo.perSMS?'#b45309':'#16a34a'}}>{smsInfo.chars}ch</span></div><div style={{background:'#fff',borderRadius:8,padding:12,fontSize:13,whiteSpace:'pre-wrap',lineHeight:1.6,border:'1px solid #e2e8f0',wordBreak:'break-word',fontFamily:'monospace'}}>{smsMessage}</div></div>)}
+                {outputMode==='share'&&(<div style={{maxWidth:420,margin:'0 auto',background:isReturn?'#fef5f5':'#f5f3ff',borderRadius:12,padding:16,border:`1px solid ${isReturn?'#fecaca':'#e9e5ff'}`}}><div style={{background:'#fff',borderRadius:8,padding:12,fontSize:13,whiteSpace:'pre-wrap',lineHeight:1.6,border:'1px solid #e2e8f0',wordBreak:'break-word'}}>{shareMessage}</div></div>)}
+              </div>
+            ) : (
+              <div>
+                {/* Collapsible Business Profile Editor */}
+                <div style={{marginBottom:16, borderRadius:12, border:'2px solid #2563eb', overflow:'hidden', boxShadow:'0 2px 10px rgba(37,99,235,0.15)'}}>
+                  <button
+                    onClick={() => setEditBizExpanded(!editBizExpanded)}
+                    style={{
+                      width:'100%', padding:'12px 16px', border:'none',
+                      background:'linear-gradient(135deg,#1e40af,#2563eb)', color:'#fff',
+                      cursor:'pointer', display:'flex', justifyContent:'space-between',
+                      alignItems:'center', fontWeight:800, fontSize:14
+                    }}
+                  >
+                    <span>🏢 ව්‍යාපාර තොරතුරු සංස්කරණය (Edit Business Profile)</span>
+                    <span style={{fontSize:12}}>{editBizExpanded ? '▲' : '▼'}</span>
+                  </button>
+                  {editBizExpanded && (
+                    <div style={{padding:16, background:'#f8fafc', display:'flex', flexDirection:'column', gap:12, borderTop:'1px solid #cbd5e1'}}>
+                      
+                      {/* Logo Drag/Select Upload Panel */}
+                      <div>
+                        <label style={{fontSize:12, fontWeight:800, color:'#475569', display:'block', marginBottom:4}}>Business Logo / ව්‍යාපාරයේ ලාංඡනය</label>
+                        <div style={{display:'flex', alignItems:'center', gap:12, background:'#fff', padding:10, borderRadius:8, border:'1px solid #cbd5e1'}}>
+                          {bizLogo ? (
+                            <div style={{position:'relative', display:'inline-block', flexShrink:0}}>
+                              <img src={bizLogo} alt="Logo Preview" style={{maxHeight:55, maxWidth:120, objectFit:'contain', borderRadius:4, border:'1px solid #e2e8f0'}} />
+                              <button
+                                type="button"
+                                onClick={() => setBizLogo('')}
+                                style={{
+                                  position:'absolute', top:-6, right:-6, background:'#ef4444', color:'#fff',
+                                  border:'none', borderRadius:'50%', width:18, height:18, display:'flex',
+                                  alignItems:'center', justifyContent:'center', fontSize:10, cursor:'pointer',
+                                  fontWeight:900, boxShadow:'0 1px 3px rgba(0,0,0,0.3)'
+                                }}
+                              >
+                                ✕
+                              </button>
+                            </div>
+                          ) : (
+                            <div style={{fontSize:11, color:'#94a3b8', fontStyle:'italic', width:60, height:55, display:'flex', alignItems:'center', justifyContent:'center', border:'1px dashed #cbd5e1', borderRadius:4}}>No Logo</div>
+                          )}
+                          <div style={{flex:1, display:'flex', flexDirection:'column', gap:4}}>
+                            <input
+                              type="file"
+                              accept="image/*"
+                              id="logo-file-input"
+                              onChange={handleLogoUpload}
+                              style={{display:'none'}}
+                            />
+                            <button
+                              type="button"
+                              onClick={() => document.getElementById('logo-file-input').click()}
+                              style={{
+                                padding:'8px 12px', background:'#f1f5f9', border:'1px solid #cbd5e1',
+                                borderRadius:6, cursor:'pointer', fontSize:12, fontWeight:800, color:'#1e293b',
+                                textAlign:'center'
+                              }}
+                            >
+                              📁 Logo එකක් තෝරන්න (Select Image)
+                            </button>
+                            <span style={{fontSize:10, color:'#94a3b8'}}> thermal printing සඳහා compress වේ.</span>
+                          </div>
+                        </div>
+
+                        {/* Display Settings */}
+                        <div style={{background:'#fff', padding:12, borderRadius:8, border:'1px solid #cbd5e1', marginTop:8, display:'flex', flexDirection:'column', gap:10}}>
+                          <div style={{fontSize:11, fontWeight:800, color:'#1e3a8a'}}>⚙️ Logo දර්ශනය වන ආකාරය (Display Settings)</div>
+                          <div>
+                            <div style={{display:'flex', justifyContent:'space-between', fontSize:11, fontWeight:700, color:'#475569', marginBottom:4}}>
+                              <span>ලාංඡනයේ විශාලත්වය (Width)</span>
+                              <span>{bizLogoWidth}px</span>
+                            </div>
+                            <input 
+                              type="range" 
+                              min="50" 
+                              max="250" 
+                              value={bizLogoWidth} 
+                              onChange={(e) => setBizLogoWidth(Number(e.target.value))}
+                              style={{width:'100%', accentColor:'#2563eb', cursor:'pointer'}}
+                            />
+                          </div>
+                          <div style={{display:'flex', alignItems:'center', justifyContent:'space-between'}}>
+                            <span style={{fontSize:11, fontWeight:700, color:'#475569'}}>ස්ථානගත කිරීම (Alignment)</span>
+                            <div style={{display:'flex', border:'1px solid #cbd5e1', borderRadius:6, overflow:'hidden'}}>
+                              {['left', 'center', 'right'].map((align) => (
+                                <button
+                                  key={align}
+                                  type="button"
+                                  onClick={() => setBizLogoAlign(align)}
+                                  style={{
+                                    padding:'4px 10px', fontSize:10, border:'none', cursor:'pointer', fontWeight:800,
+                                    background: bizLogoAlign === align ? '#2563eb' : '#fff',
+                                    color: bizLogoAlign === align ? '#fff' : '#64748b'
+                                  }}
+                                >
+                                  {align === 'left' ? '⬅️ වමට' : align === 'center' ? '⏺️ මැදට' : '➡️ දකුණට'}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                          <div style={{display:'flex', alignItems:'center', justifyContent:'space-between', borderTop:'1px dotted #e2e8f0', paddingTop:8}}>
+                            <div>
+                              <span style={{fontSize:11, fontWeight:700, color:'#475569', display:'block'}}>කළු-සුදු මුද්‍රණය (Grayscale Mode)</span>
+                              <span style={{fontSize:9, color:'#94a3b8'}}>Thermal Print පැහැදිලි කිරීමට උපකාරී වේ.</span>
+                            </div>
+                            <ToggleSwitch checked={bizLogoGrayscale} onChange={setBizLogoGrayscale} />
+                          </div>
+                        </div>
+                        <div style={{marginTop:8}}>
+                          <details style={{fontSize:11, color:'#64748b'}}>
+                            <summary style={{cursor:'pointer', fontWeight:700}}>ලාංඡන URL (Web Link) එකක් ඇතුළත් කිරීමට (WhatsApp preview සඳහා ✅)</summary>
+                            <input
+                              type="text"
+                              value={bizLogo}
+                              onChange={(e) => setBizLogo(e.target.value)}
+                              placeholder="https://example.com/logo.png"
+                              style={{width:'100%', padding:'8px', borderRadius:6, border:'1px solid #cbd5e1', fontSize:12, color:'#000', marginTop:4}}
+                            />
+                          </details>
+                        </div>
                       </div>
-                    ) : (
-                      <div style={{fontSize:11, color:'#94a3b8', fontStyle:'italic', width:60, height:55, display:'flex', alignItems:'center', justifyContent:'center', border:'1px dashed #cbd5e1', borderRadius:4}}>No Logo</div>
-                    )}
-                    <div style={{flex:1, display:'flex', flexDirection:'column', gap:4}}>
-                      <input
-                        type="file"
-                        accept="image/*"
-                        id="logo-file-input"
-                        onChange={handleLogoUpload}
-                        style={{display:'none'}}
-                      />
+                      <div>
+                        <label style={{fontSize:12, fontWeight:800, color:'#475569', display:'block', marginBottom:4}}>Business Name / ව්‍යාපාරයේ නම</label>
+                        <input
+                          type="text"
+                          value={bizName}
+                          onChange={(e) => setBizName(e.target.value)}
+                          placeholder="My Business"
+                          style={{width:'100%', padding:'10px', borderRadius:8, border:'1px solid #cbd5e1', fontSize:13, fontWeight:700, color:'#000'}}
+                        />
+                      </div>
+                      <div>
+                        <label style={{fontSize:12, fontWeight:800, color:'#475569', display:'block', marginBottom:4}}>Address / ලිපිනය</label>
+                        <textarea
+                          value={bizAddress}
+                          onChange={(e) => setBizAddress(e.target.value)}
+                          placeholder="No 123, Main Street, Colombo"
+                          rows={2}
+                          style={{width:'100%', padding:'10px', borderRadius:8, border:'1px solid #cbd5e1', fontSize:13, fontFamily:'inherit', color:'#000'}}
+                        />
+                      </div>
+                      <div>
+                        <label style={{fontSize:12, fontWeight:800, color:'#475569', display:'block', marginBottom:4}}>Phone / දුරකථන අංකය</label>
+                        <input
+                          type="text"
+                          value={bizPhone}
+                          onChange={(e) => setBizPhone(e.target.value)}
+                          placeholder="0771234567"
+                          style={{width:'100%', padding:'10px', borderRadius:8, border:'1px solid #cbd5e1', fontSize:13, color:'#000'}}
+                        />
+                      </div>
+                      <div>
+                        <label style={{fontSize:12, fontWeight:800, color:'#475569', display:'block', marginBottom:4}}>Footer Note / බිල්පත පහළ සටහන</label>
+                        <input
+                          type="text"
+                          value={bizFooter}
+                          onChange={(e) => setBizFooter(e.target.value)}
+                          placeholder="Thank You! Come Again!"
+                          style={{width:'100%', padding:'10px', borderRadius:8, border:'1px solid #cbd5e1', fontSize:13, color:'#000'}}
+                        />
+                      </div>
                       <button
-                        type="button"
-                        onClick={() => document.getElementById('logo-file-input').click()}
+                        onClick={saveBusinessSettings}
                         style={{
-                          padding:'8px 12px', background:'#f1f5f9', border:'1px solid #cbd5e1',
-                          borderRadius:6, cursor:'pointer', fontSize:12, fontWeight:800, color:'#1e293b',
-                          textAlign:'center'
+                          padding:'12px', background:'#2563eb', color:'#fff',
+                          border:'none', borderRadius:8, fontWeight:800, fontSize:14,
+                          cursor:'pointer', marginTop:4, display:'flex', alignItems:'center', justifyContent:'center', gap:8
                         }}
                       >
-                        📁 Logo එකක් තෝරන්න (Select Image)
+                        💾 ව්‍යාපාර තොරතුරු සුරකින්න (Save Profile)
                       </button>
-                      <span style={{fontSize:10, color:'#94a3b8'}}> thermal printing සඳහා ස්වයංක්‍රීයව compress වේ.</span>
                     </div>
-                  </div>
+                  )}
+                </div>
 
-                  {/* Logo Display Settings (Alignment, Width & Grayscale) */}
-                  <div style={{background:'#fff', padding:12, borderRadius:8, border:'1px solid #cbd5e1', marginTop:8, display:'flex', flexDirection:'column', gap:10}}>
-                    <div style={{fontSize:11, fontWeight:800, color:'#1e3a8a'}}>⚙️ Logo දර්ශනය වන ආකාරය (Display Settings)</div>
-                    
-                    {/* Logo Width */}
-                    <div>
-                      <div style={{display:'flex', justifyContent:'space-between', fontSize:11, fontWeight:700, color:'#475569', marginBottom:4}}>
-                        <span>ලාංඡනයේ විශාලත්වය (Width)</span>
-                        <span>{bizLogoWidth}px</span>
-                      </div>
-                      <input 
-                        type="range" 
-                        min="50" 
-                        max="250" 
-                        value={bizLogoWidth} 
-                        onChange={(e) => setBizLogoWidth(Number(e.target.value))}
-                        style={{width:'100%', accentColor:'#2563eb', cursor:'pointer'}}
-                      />
-                    </div>
-
-                    {/* Logo Align */}
-                    <div style={{display:'flex', alignItems:'center', justifyContent:'space-between'}}>
-                      <span style={{fontSize:11, fontWeight:700, color:'#475569'}}>ස්ථානගත කිරීම (Alignment)</span>
-                      <div style={{display:'flex', border:'1px solid #cbd5e1', borderRadius:6, overflow:'hidden'}}>
-                        {['left', 'center', 'right'].map((align) => (
-                          <button
-                            key={align}
-                            type="button"
-                            onClick={() => setBizLogoAlign(align)}
-                            style={{
-                              padding:'4px 10px', fontSize:10, border:'none', cursor:'pointer', fontWeight:800,
-                              background: bizLogoAlign === align ? '#2563eb' : '#fff',
-                              color: bizLogoAlign === align ? '#fff' : '#64748b'
-                            }}
-                          >
-                            {align === 'left' ? '⬅️ වමට' : align === 'center' ? '⏺️ මැදට' : '➡️ දකුණට'}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    {/* Grayscale switch */}
-                    <div style={{display:'flex', alignItems:'center', justifyContent:'space-between', borderTop:'1px dotted #e2e8f0', paddingTop:8}}>
-                      <div>
-                        <span style={{fontSize:11, fontWeight:700, color:'#475569', display:'block'}}>කළු-සුදු මුද්‍රණය (Grayscale Mode)</span>
-                        <span style={{fontSize:9, color:'#94a3b8'}}>Thermal Print වඩාත් පැහැදිලි කිරීමට උපකාරී වේ.</span>
-                      </div>
-                      <ToggleSwitch checked={bizLogoGrayscale} onChange={setBizLogoGrayscale} />
-                    </div>
-                  </div>
-
-                  <div style={{marginTop:8}}>
-                    <details style={{fontSize:11, color:'#64748b'}}>
-                      <summary style={{cursor:'pointer', fontWeight:700}}>ලාංඡන URL (Web Link) එකක් ඇතුළත් කිරීමට (WhatsApp preview සඳහා ✅)</summary>
-                      <input
-                        type="text"
-                        value={bizLogo}
-                        onChange={(e) => setBizLogo(e.target.value)}
-                        placeholder="https://example.com/logo.png"
-                        style={{width:'100%', padding:'8px', borderRadius:6, border:'1px solid #cbd5e1', fontSize:12, color:'#000', marginTop:4}}
-                      />
-                      <span style={{fontSize:9, color:'#94a3b8', display:'block', marginTop:4}}>💡 Logo එක WhatsApp හා Share මඟින් Preview කිරීමට නම් ලාංඡනය Web Link (URL) එකක් ලෙස මෙහි ඇතුළත් කරන්න.</span>
-                    </details>
+                <div style={{background:'#f0f9ff', borderRadius:12, padding:12, marginBottom:16, border:'1px solid #bae6fd'}}>
+                  <div style={{fontSize:13, fontWeight:800, color:'#0369a1', marginBottom:8}}>🎯 Mode</div>
+                  <div style={{display:'flex', gap:6, flexWrap:'wrap'}}>
+                    {MODES.map((m) => {
+                      const ia = settingsMode === m.key;
+                      return (
+                        <button
+                          key={m.key}
+                          onClick={() => setSettingsMode(m.key)}
+                          style={{
+                            flex: 1, minWidth: 70, padding: '9px 4px', borderRadius: 8,
+                            border: ia ? `2px solid ${m.color}` : '1px solid #e2e8f0',
+                            background: ia ? m.color : '#fff', color: ia ? '#fff' : '#64748b',
+                            fontWeight: 800, fontSize: 12, cursor: 'pointer',
+                            display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 3
+                          }}
+                        >
+                          <span>{m.icon} {m.label}</span>
+                          {!ia && <LangBadge lang={getModeSettings(m.key).lang}/>}
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
 
-                <div>
-                  <label style={{fontSize:12, fontWeight:800, color:'#475569', display:'block', marginBottom:4}}>Business Name / ව්‍යාපාරයේ නම</label>
-                  <input
-                    type="text"
-                    value={bizName}
-                    onChange={(e) => setBizName(e.target.value)}
-                    placeholder="My Business"
-                    style={{width:'100%', padding:'10px', borderRadius:8, border:'1px solid #cbd5e1', fontSize:13, fontWeight:700, color:'#000'}}
-                  />
+                <LanguageSelector lang={editingLang} onChange={setEditLang} modeLabel={MODES.find(m=>m.key===settingsMode)?.label||''}/>
+
+                <div style={{background:'#fffbeb',borderRadius:10,padding:10,marginBottom:14,border:'1px solid #fde68a'}}>
+                  <div style={{fontSize:11,fontWeight:700,color:'#b45309',marginBottom:6}}>📋 Copy from:</div>
+                  <div style={{display:'flex',gap:4,flexWrap:'wrap'}}>
+                    {MODES.filter(m=>m.key!==settingsMode).map(m=>(<button key={m.key} onClick={()=>copyFrom(m.key)} style={{padding:'5px 10px',borderRadius:6,border:'1px solid #e2e8f0',background:'#fff',fontWeight:700,fontSize:11,cursor:'pointer'}}>{m.icon} {m.label}</button>))}
+                    <button onClick={copyToAll} style={{padding:'5px 10px',borderRadius:6,border:'1px solid #bbf7d0',background:'#f0fdf4',fontWeight:700,fontSize:11,cursor:'pointer',color:'#16a34a'}}>→ All</button>
+                  </div>
                 </div>
-                <div>
-                  <label style={{fontSize:12, fontWeight:800, color:'#475569', display:'block', marginBottom:4}}>Address / ලිපිනය</label>
-                  <textarea
-                    value={bizAddress}
-                    onChange={(e) => setBizAddress(e.target.value)}
-                    placeholder="No 123, Main Street, Colombo"
-                    rows={2}
-                    style={{width:'100%', padding:'10px', borderRadius:8, border:'1px solid #cbd5e1', fontSize:13, fontFamily:'inherit', color:'#000'}}
-                  />
+
+                <div style={{marginBottom:14}}>
+                  <div style={{fontSize:13,fontWeight:800,marginBottom:8}}>⚡ Presets</div>
+                  <div style={{display:'flex',gap:6,flexWrap:'wrap'}}>
+                    {Object.entries(PRESETS).map(([k,p])=>(<button key={k} onClick={()=>applyPreset(k)} style={{padding:'7px 14px',borderRadius:8,border:'1px solid #e2e8f0',background:'#f8fafc',fontWeight:700,fontSize:12,cursor:'pointer'}}>{p.name}</button>))}
+                  </div>
                 </div>
-                <div>
-                  <label style={{fontSize:12, fontWeight:800, color:'#475569', display:'block', marginBottom:4}}>Phone / දුරකථන අංකය</label>
-                  <input
-                    type="text"
-                    value={bizPhone}
-                    onChange={(e) => setBizPhone(e.target.value)}
-                    placeholder="0771234567"
-                    style={{width:'100%', padding:'10px', borderRadius:8, border:'1px solid #cbd5e1', fontSize:13, color:'#000'}}
-                  />
+
+                <div style={{display:'flex',gap:8,marginBottom:14}}>
+                  <button onClick={()=>setAllFlds(true)} style={{padding:'6px 14px',borderRadius:8,border:'1px solid #bbf7d0',background:'#f0fdf4',color:'#16a34a',fontWeight:700,fontSize:12,cursor:'pointer'}}>✅ All ON</button>
+                  <button onClick={()=>setAllFlds(false)} style={{padding:'6px 14px',borderRadius:8,border:'1px solid #fecaca',background:'#fef2f2',color:'#dc2626',fontWeight:700,fontSize:12,cursor:'pointer'}}>❌ All OFF</button>
                 </div>
-                <div>
-                  <label style={{fontSize:12, fontWeight:800, color:'#475569', display:'block', marginBottom:4}}>Footer Note / බිල්පත පහළ සටහන</label>
-                  <input
-                    type="text"
-                    value={bizFooter}
-                    onChange={(e) => setBizFooter(e.target.value)}
-                    placeholder="Thank You! Come Again!"
-                    style={{width:'100%', padding:'10px', borderRadius:8, border:'1px solid #cbd5e1', fontSize:13, color:'#000'}}
-                  />
+
+                {VISIBILITY_SECTIONS.map((sec)=>{
+                  const ek=`${settingsMode}_${sec.title}`,io=settingsExpanded[ek]!==false,on=sec.fields.filter(f=>editingVisibility[f.key]).length;
+                  return(<div key={ek} style={{marginBottom:10,borderRadius:10,border:'1px solid #e2e8f0',overflow:'hidden'}}>
+                    <button onClick={()=>setSettingsExpanded(p=>({...p,[ek]:!io}))} style={{width:'100%',padding:'10px 14px',border:'none',background:'#f8fafc',cursor:'pointer',display:'flex',justifyContent:'space-between',alignItems:'center',fontWeight:800,fontSize:14,color:'#1e293b'}}>
+                      <span>{sec.icon} {sec.title}</span>
+                      <span style={{display:'flex',alignItems:'center',gap:8}}>
+                        <span style={{fontSize:11,padding:'2px 8px',borderRadius:10,fontWeight:700,background:on===sec.fields.length?'#dcfce7':'#fef3c7',color:on===sec.fields.length?'#16a34a':'#b45309'}}>{on}/{sec.fields.length}</span>
+                        <span style={{fontSize:12,color:'#94a3b8'}}>{io?'▲':'▼'}</span>
+                      </span>
+                    </button>
+                    {io&&(<div style={{padding:'4px 0'}}>
+                      {sec.fields.map(f=>(
+                        <div key={f.key} style={{display:'flex',alignItems:'center',justifyContent:'space-between',padding:'9px 14px',borderBottom:'1px solid #f8fafc'}}>
+                          <div>
+                            <div style={{fontWeight:600,fontSize:13}}>{f.label}</div>
+                            <div style={{fontSize:11,color:'#94a3b8'}}>{f.labelEn}</div>
+                          </div>
+                          <ToggleSwitch checked={!!editingVisibility[f.key]} onChange={()=>toggleField(f.key)}/>
+                        </div>
+                      ))}
+                    </div>)}
+                  </div>);
+                })}
+                <div style={{marginTop:20,textAlign:'center'}}>
+                  <button onClick={saveAll} style={{padding:'14px 40px',background:'#16a34a',color:'#fff',border:'none',borderRadius:10,fontWeight:800,fontSize:15,cursor:'pointer'}}>💾 Save Settings</button>
                 </div>
-                <button
-                  onClick={saveBusinessSettings}
-                  style={{
-                    padding:'12px', background:'#2563eb', color:'#fff',
-                    border:'none', borderRadius:8, fontWeight:800, fontSize:14,
-                    cursor:'pointer', marginTop:4, display:'flex', alignItems:'center', justifyContent:'center', gap:8
-                  }}
-                >
-                  💾 ව්‍යාපාර තොරතුරු සුරකින්න (Save Profile)
-                </button>
               </div>
             )}
           </div>
 
-          <div style={{background:'#f0f9ff', borderRadius:12, padding:12, marginBottom:16, border:'1px solid #bae6fd'}}>
-            <div style={{fontSize:13, fontWeight:800, color:'#0369a1', marginBottom:8}}>🎯 Mode</div>
-            <div style={{display:'flex', gap:6, flexWrap:'wrap'}}>
-              {MODES.map((m) => {
-                const ia = settingsMode === m.key;
-                return (
-                  <button
-                    key={m.key}
-                    onClick={() => setSettingsMode(m.key)}
-                    style={{
-                      flex: 1,
-                      minWidth: 70,
-                      padding: '9px 4px',
-                      borderRadius: 8,
-                      border: ia ? `2px solid ${m.color}` : '1px solid #e2e8f0',
-                      background: ia ? m.color : '#fff',
-                      color: ia ? '#fff' : '#64748b',
-                      fontWeight: 800,
-                      fontSize: 12,
-                      cursor: 'pointer',
-                      display: 'flex',
-                      flexDirection: 'column',
-                      alignItems: 'center',
-                      gap: 3
-                    }}
-                  >
-                    <span>{m.icon} {m.label}</span>
-                    {!ia && <LangBadge lang={getModeSettings(m.key).lang}/>}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <LanguageSelector lang={editingLang} onChange={setEditLang} modeLabel={MODES.find(m=>m.key===settingsMode)?.label||''}/>
-
-          <div style={{background:'#fffbeb',borderRadius:10,padding:10,marginBottom:14,border:'1px solid #fde68a'}}>
-            <div style={{fontSize:11,fontWeight:700,color:'#b45309',marginBottom:6}}>📋 Copy from:</div>
-            <div style={{display:'flex',gap:4,flexWrap:'wrap'}}>
-              {MODES.filter(m=>m.key!==settingsMode).map(m=>(<button key={m.key} onClick={()=>copyFrom(m.key)} style={{padding:'5px 10px',borderRadius:6,border:'1px solid #e2e8f0',background:'#fff',fontWeight:700,fontSize:11,cursor:'pointer'}}>{m.icon} {m.label}</button>))}
-              <button onClick={copyToAll} style={{padding:'5px 10px',borderRadius:6,border:'1px solid #bbf7d0',background:'#f0fdf4',fontWeight:700,fontSize:11,cursor:'pointer',color:'#16a34a'}}>→ All</button>
-            </div>
-          </div>
-
-          <div style={{marginBottom:14}}>
-            <div style={{fontSize:13,fontWeight:800,marginBottom:8}}>⚡ Presets</div>
-            <div style={{display:'flex',gap:6,flexWrap:'wrap'}}>
-              {Object.entries(PRESETS).map(([k,p])=>(<button key={k} onClick={()=>applyPreset(k)} style={{padding:'7px 14px',borderRadius:8,border:'1px solid #e2e8f0',background:'#f8fafc',fontWeight:700,fontSize:12,cursor:'pointer'}}>{p.name}</button>))}
-            </div>
-          </div>
-
-          <div style={{display:'flex',gap:8,marginBottom:14}}>
-            <button onClick={()=>setAllFlds(true)} style={{padding:'6px 14px',borderRadius:8,border:'1px solid #bbf7d0',background:'#f0fdf4',color:'#16a34a',fontWeight:700,fontSize:12,cursor:'pointer'}}>✅ All ON</button>
-            <button onClick={()=>setAllFlds(false)} style={{padding:'6px 14px',borderRadius:8,border:'1px solid #fecaca',background:'#fef2f2',color:'#dc2626',fontWeight:700,fontSize:12,cursor:'pointer'}}>❌ All OFF</button>
-          </div>
-
-          {VISIBILITY_SECTIONS.map((sec)=>{
-            const ek=`${settingsMode}_${sec.title}`,io=settingsExpanded[ek]!==false,on=sec.fields.filter(f=>editingVisibility[f.key]).length;
-            return(<div key={ek} style={{marginBottom:10,borderRadius:10,border:'1px solid #e2e8f0',overflow:'hidden'}}>
-              <button onClick={()=>setSettingsExpanded(p=>({...p,[ek]:!io}))} style={{width:'100%',padding:'10px 14px',border:'none',background:'#f8fafc',cursor:'pointer',display:'flex',justifyContent:'space-between',alignItems:'center',fontWeight:800,fontSize:14,color:'#1e293b'}}>
-                <span>{sec.icon} {sec.title}</span>
-                <span style={{display:'flex',alignItems:'center',gap:8}}>
-                  <span style={{fontSize:11,padding:'2px 8px',borderRadius:10,fontWeight:700,background:on===sec.fields.length?'#dcfce7':'#fef3c7',color:on===sec.fields.length?'#16a34a':'#b45309'}}>{on}/{sec.fields.length}</span>
-                  <span style={{fontSize:12,color:'#94a3b8'}}>{io?'▲':'▼'}</span>
-                </span>
-              </button>
-              {io&&(<div style={{padding:'4px 0'}}>
-                {sec.fields.map(f=>(
-                  <div key={f.key} style={{display:'flex',alignItems:'center',justifyContent:'space-between',padding:'9px 14px',borderBottom:'1px solid #f8fafc'}}>
-                    <div>
-                      <div style={{fontWeight:600,fontSize:13}}>{f.label}</div>
-                      <div style={{fontSize:11,color:'#94a3b8'}}>{f.labelEn}</div>
-                    </div>
-                    <ToggleSwitch checked={!!editingVisibility[f.key]} onChange={()=>toggleField(f.key)}/>
-                  </div>
-                ))}
-              </div>)}
-            </div>);
-          })}
-
-          <div style={{marginTop:20,textAlign:'center'}}>
-            <button onClick={saveAll} style={{padding:'14px 40px',background:'#16a34a',color:'#fff',border:'none',borderRadius:10,fontWeight:800,fontSize:15,cursor:'pointer'}}>💾 Save Settings</button>
+          {/* Footer Actions */}
+          <div style={{padding:'12px 16px',borderTop:'2px solid #e2e8f0',background:'#f8fafc',flexShrink:0,display:'flex',gap:8,flexWrap:'wrap',justifyContent:'center'}}>
+            {outputMode==='print'&&(<button onClick={handlePrint} disabled={printing} style={{padding:'12px 28px',background:printing?'#94a3b8':isReturn?'#dc2626':'#2563eb',color:'#fff',border:'none',borderRadius:10,fontWeight:800,fontSize:15,cursor:printing?'wait':'pointer'}}>{printing?'⏳':'🖨️ Print'}</button>)}
+            {outputMode==='whatsapp'&&(<button onClick={handleWA} style={{padding:'12px 28px',background:'linear-gradient(135deg,#25D366,#128C7E)',color:'#fff',border:'none',borderRadius:10,fontWeight:800,fontSize:15,cursor:'pointer'}}>📲 WhatsApp</button>)}
+            {outputMode==='sms'&&(<button onClick={handleSMS} style={{padding:'12px 28px',background:'#f59e0b',color:'#fff',border:'none',borderRadius:10,fontWeight:800,fontSize:15,cursor:'pointer'}}>📱 SMS</button>)}
+            {outputMode==='share'&&(<button onClick={handleShare} style={{padding:'12px 28px',background:isReturn?'linear-gradient(135deg,#dc2626,#b91c1c)':'#7c3aed',color:'#fff',border:'none',borderRadius:10,fontWeight:800,fontSize:15,cursor:'pointer'}}>🔗 Share</button>)}
+            <button onClick={handleCopy} style={{padding:'12px 20px',background:'#f1f5f9',color:'#374151',border:'1px solid #e2e8f0',borderRadius:10,fontWeight:700,fontSize:13,cursor:'pointer'}}>📋 Copy</button>
+            <button onClick={onClose} style={{padding:'12px 20px',background:'#fef2f2',color:'#dc2626',border:'1px solid #fecaca',borderRadius:10,fontWeight:700,fontSize:13,cursor:'pointer'}}>✕ Close</button>
           </div>
         </div>
-      )}
-    </div>
-
-    {/* Footer */}
-    <div style={{padding:'12px 16px',borderTop:'2px solid #e2e8f0',background:'#f8fafc',flexShrink:0,display:'flex',gap:8,flexWrap:'wrap',justifyContent:'center'}}>
-      {outputMode==='print'&&(<button onClick={handlePrint} disabled={printing} style={{padding:'12px 28px',background:printing?'#94a3b8':isReturn?'#dc2626':'#2563eb',color:'#fff',border:'none',borderRadius:10,fontWeight:800,fontSize:15,cursor:printing?'wait':'pointer'}}>{printing?'⏳':'🖨️ Print'}</button>)}
-      {outputMode==='whatsapp'&&(<button onClick={handleWA} style={{padding:'12px 28px',background:'linear-gradient(135deg,#25D366,#128C7E)',color:'#fff',border:'none',borderRadius:10,fontWeight:800,fontSize:15,cursor:'pointer'}}>📲 WhatsApp</button>)}
-      {outputMode==='sms'&&(<button onClick={handleSMS} style={{padding:'12px 28px',background:'#f59e0b',color:'#fff',border:'none',borderRadius:10,fontWeight:800,fontSize:15,cursor:'pointer'}}>📱 SMS</button>)}
-      {outputMode==='share'&&(<button onClick={handleShare} style={{padding:'12px 28px',background:isReturn?'linear-gradient(135deg,#dc2626,#b91c1c)':'#7c3aed',color:'#fff',border:'none',borderRadius:10,fontWeight:800,fontSize:15,cursor:'pointer'}}>🔗 Share</button>)}
-      <button onClick={handleCopy} style={{padding:'12px 20px',background:'#f1f5f9',color:'#374151',border:'1px solid #e2e8f0',borderRadius:10,fontWeight:700,fontSize:13,cursor:'pointer'}}>📋 Copy</button>
-      <button onClick={onClose} style={{padding:'12px 20px',background:'#fef2f2',color:'#dc2626',border:'1px solid #fecaca',borderRadius:10,fontWeight:700,fontSize:13,cursor:'pointer'}}>✕ Close</button>
-    </div>
-
-    </div></div></>
+      </div>
+    </>
   );
 }
