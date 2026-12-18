@@ -1,10 +1,10 @@
 'use client';
-// components/Customers.jsx · v8.5 (Live Ledger Aggregated Balances + Instant Detail Modal + 100% Offline Parity)
+// components/Customers.jsx · v8.6 (100% Offline-First Parity + Offline POS Sales Engine + Dexie Auto-Sync)
 // 🛡️ Zero cross-tenant leakage. Strict Active UID Protection.
 // ⚡ Dual Save: Dexie IndexedDB (Offline PC Hard Disk) + Cloud Firestore.
-// 🚀 Live Dynamic Ledger Calculation: 100% matches CustomerDetailClient.jsx
+// 🚀 Live Dynamic Ledger Calculation: 100% matches CustomerDetailClient.jsx & POS Offline Credit Sales.
 
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { db, auth } from '@/lib/firebase';
 import {
   collection,
@@ -43,6 +43,12 @@ const slugify = (s) =>
 
 const makePortalKey = (name) =>
   `${slugify(name)}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+
+// Extract last 9 digits of phone for 100% reliable matching (+9477... vs 077... vs 77...)
+const normalizePhone9 = (ph) => {
+  const digits = String(ph || '').replace(/\D/g, '');
+  return digits.length >= 9 ? digits.slice(-9) : digits;
+};
 
 // Canvas-based client-side image compression (max 320x320 JPEG)
 const compressImage = (file, maxWidth = 320, maxHeight = 320, quality = 0.75) => {
@@ -120,13 +126,17 @@ const T = {
 };
 
 /* ════════════════════════════════════════
-   FAST REALTIME BALANCE CALCULATOR ENGINE
-   (Calculates exact ledger balance for all)
+   OFFLINE-FIRST ADVANCED LEDGER AGGREGATOR
+   (Scans invoices, offline POS sales, debts, loans, payments)
 ════════════════════════════════════════ */
-const aggregateAllCustomerBalances = async () => {
+const aggregateAllCustomerBalances = async (customerList = []) => {
   try {
-    const [invs, lns, debts, cusPays, pays, txns] = await Promise.all([
+    await ensureDbOpen();
+
+    // 1. Safe scan of all offline storage tables in Dexie
+    const [invs, sales, lns, debts, cusPays, pays, txns] = await Promise.all([
       localDb.invoices ? localDb.invoices.toArray().catch(() => []) : [],
+      localDb.sales ? localDb.sales.toArray().catch(() => []) : [],
       localDb.loans ? localDb.loans.toArray().catch(() => []) : [],
       localDb.debts ? localDb.debts.toArray().catch(() => []) : [],
       localDb.customerPayments ? localDb.customerPayments.toArray().catch(() => []) : [],
@@ -134,77 +144,162 @@ const aggregateAllCustomerBalances = async () => {
       localDb.customerTransactions ? localDb.customerTransactions.toArray().catch(() => []) : [],
     ]);
 
-    const balanceMap = new Map(); // cusId -> netDelta
+    // 2. Build multi-field fast lookup mapping for all customers
+    const idToCanonicalId = new Map();
+    const phoneToCanonicalId = new Map();
+    const nameToCanonicalId = new Map();
+
+    customerList.forEach(c => {
+      if (!c) return;
+      const canonicalId = String(c.id || c.customerId || c._id || '').trim();
+      if (!canonicalId) return;
+
+      idToCanonicalId.set(canonicalId, canonicalId);
+      if (c.id) idToCanonicalId.set(String(c.id).trim(), canonicalId);
+      if (c.customerId) idToCanonicalId.set(String(c.customerId).trim(), canonicalId);
+      if (c._id) idToCanonicalId.set(String(c._id).trim(), canonicalId);
+
+      const p9 = normalizePhone9(c.phone || c.mobile);
+      if (p9) phoneToCanonicalId.set(p9, canonicalId);
+
+      const n = String(c.name || '').toLowerCase().trim();
+      if (n) nameToCanonicalId.set(n, canonicalId);
+    });
+
+    const resolveCanonicalId = (r) => {
+      if (!r) return null;
+      // Direct ID checks
+      const possibleIds = [
+        r.customerId, r.customer_id, r.cusId, r.cust_id, r.client_id,
+        r.customer?.id, r.customer?.customerId
+      ].filter(Boolean);
+
+      for (const pid of possibleIds) {
+        const s = String(pid).trim();
+        if (idToCanonicalId.has(s)) return idToCanonicalId.get(s);
+      }
+
+      // Phone matching
+      const p9 = normalizePhone9(r.customerPhone || r.phone || r.mobile || r.cusPhone || r.customer?.phone);
+      if (p9 && phoneToCanonicalId.has(p9)) return phoneToCanonicalId.get(p9);
+
+      // Name matching
+      const name = String(r.customerName || r.cusName || r.name || r.customer?.name || '').toLowerCase().trim();
+      if (name && nameToCanonicalId.has(name)) return nameToCanonicalId.get(name);
+
+      // Fallback directly to the first ID field present
+      return possibleIds[0] ? String(possibleIds[0]).trim() : null;
+    };
+
+    const balanceMap = new Map(); // canonicalId -> netDelta
+    const seenInvoiceKeys = new Set();
     const seenTxnKeys = new Set();
 
-    const getRefKey = (r, prefix) => {
-      const ref = String(r.refNo || r.reference || r.receiptNo || r.voucherNo || '').trim();
-      if (ref && !ref.startsWith('#LN-') && !ref.startsWith('#REC-')) return `ref_${ref}`;
-      return `${prefix}_${r.id || r.docId || Math.random()}`;
+    const addDelta = (canonicalId, amount) => {
+      if (!canonicalId) return;
+      balanceMap.set(canonicalId, (balanceMap.get(canonicalId) || 0) + amount);
     };
 
-    const addDelta = (cid, amount) => {
-      if (!cid) return;
-      const key = String(cid).trim();
-      balanceMap.set(key, (balanceMap.get(key) || 0) + amount);
-    };
+    // ── STEP A: COMBINED INVOICES & OFFLINE POS SALES ──
+    const allInvoicesAndSales = [...invs, ...sales];
+    for (const inv of allInvoicesAndSales) {
+      if (!inv) continue;
+      const status = String(inv.status || '').toLowerCase();
+      if (status === 'cancelled' || status === 'void' || status === 'draft') continue;
 
-    // 1. Invoices (Unpaid Debt Addition)
-    for (const inv of invs) {
-      if (inv.status === 'cancelled' || inv.status === 'draft') continue;
-      const cId = inv.customerId || inv.customer_id;
-      if (!cId) continue;
-      const net = nn(inv.netAmount || inv.grandTotal || inv.total || 0);
-      const paid = nn(inv.payAmount || inv.paidAmount || inv.paid || 0);
-      const debt = Math.max(0, net - paid);
-      addDelta(cId, debt);
+      // Unique deduplication key
+      const invRef = String(inv.invoiceNumber || inv.invoiceNo || inv.invNo || inv.billNo || inv.refNo || '').trim();
+      const invId = String(inv.id || inv._id || inv.docId || '').trim();
+      const dedupKey = invRef ? `ref_${invRef}` : `id_${invId}`;
+
+      if (seenInvoiceKeys.has(dedupKey)) continue;
+      seenInvoiceKeys.add(dedupKey);
+
+      const canonicalId = resolveCanonicalId(inv);
+      if (!canonicalId) continue;
+
+      // Extract Net and Paid
+      const net = nn(inv.netAmount ?? inv.grandTotal ?? inv.total ?? inv.finalAmount ?? inv.subTotal ?? 0);
+      const paid = nn(inv.payAmount ?? inv.paidAmount ?? inv.paid ?? inv.tendered ?? 0);
+
+      let debtAdded = 0;
+      if (inv.balance !== undefined && inv.balance !== null) debtAdded = nn(inv.balance);
+      else if (inv.dueAmount !== undefined && inv.dueAmount !== null) debtAdded = nn(inv.dueAmount);
+      else if (inv.creditAmount !== undefined && inv.creditAmount !== null) debtAdded = nn(inv.creditAmount);
+      else debtAdded = Math.max(0, net - paid);
+
+      const payMethod = String(inv.paymentMethod || inv.payMethod || inv.method || '').toLowerCase();
+      if (payMethod === 'credit' && paid === 0 && debtAdded === 0) {
+        debtAdded = net;
+      }
+
+      if (debtAdded !== 0) {
+        addDelta(canonicalId, debtAdded);
+      }
     }
 
-    // 2. Loans / Debts
+    // ── STEP B: LOANS / MANUAL DEBTS ──
     for (const ln of [...lns, ...debts]) {
-      const cId = ln.customerId || ln.customer_id;
-      if (!cId) continue;
-      const k = getRefKey(ln, 'ln');
-      if (seenTxnKeys.has(k)) continue;
-      seenTxnKeys.add(k);
-      const amt = nn(ln.amount || ln.loanAmount || ln.debtAmount || ln.totalAmount || ln.value || 0);
-      addDelta(cId, amt);
+      if (!ln) continue;
+      const canonicalId = resolveCanonicalId(ln);
+      if (!canonicalId) continue;
+
+      const ref = String(ln.refNo || ln.reference || ln.voucherNo || ln.id || ln.docId || '').trim();
+      const dedupKey = `ln_${ref}`;
+      if (seenTxnKeys.has(dedupKey)) continue;
+      seenTxnKeys.add(dedupKey);
+
+      const amt = nn(ln.amount ?? ln.loanAmount ?? ln.debtAmount ?? ln.totalAmount ?? ln.value ?? 0);
+      if (amt !== 0) {
+        addDelta(canonicalId, amt);
+      }
     }
 
-    // 3. Payments
+    // ── STEP C: PAYMENTS & SETTLEMENT DISCOUNTS ──
     for (const p of [...cusPays, ...pays]) {
-      const cId = p.customerId || p.customer_id;
-      if (!cId) continue;
-      const k = getRefKey(p, 'pay');
-      if (seenTxnKeys.has(k)) continue;
-      seenTxnKeys.add(k);
-      const amt = nn(p.amount || p.paidAmount || p.payAmount || p.receivedAmount || 0);
-      const disc = nn(p.discount || p.settlementDiscount || 0);
-      addDelta(cId, -(amt + disc));
+      if (!p) continue;
+      const canonicalId = resolveCanonicalId(p);
+      if (!canonicalId) continue;
+
+      const ref = String(p.receiptNo || p.refNo || p.reference || p.voucherNo || p.id || p.docId || '').trim();
+      const dedupKey = `pay_${ref}`;
+      if (seenTxnKeys.has(dedupKey)) continue;
+      seenTxnKeys.add(dedupKey);
+
+      const amt = nn(p.amount ?? p.paidAmount ?? p.payAmount ?? p.receivedAmount ?? 0);
+      const disc = nn(p.discount ?? p.settlementDiscount ?? 0);
+      const totalDeduction = amt + disc;
+
+      if (totalDeduction !== 0) {
+        addDelta(canonicalId, -totalDeduction);
+      }
     }
 
-    // 4. Customer Transactions
+    // ── STEP D: CUSTOMER TRANSACTIONS TABLE ──
     for (const tr of txns) {
-      const cId = tr.customerId || tr.customer_id;
-      if (!cId) continue;
-      const k = getRefKey(tr, 'ctxn');
-      if (seenTxnKeys.has(k)) continue;
-      seenTxnKeys.add(k);
+      if (!tr) continue;
+      const canonicalId = resolveCanonicalId(tr);
+      if (!canonicalId) continue;
+
+      const ref = String(tr.id || tr.docId || tr.refNo || '').trim();
+      const dedupKey = `ctxn_${ref}`;
+      if (seenTxnKeys.has(dedupKey)) continue;
+      seenTxnKeys.add(dedupKey);
 
       const tType = String(tr.type || tr.transType || tr.category || '').toLowerCase();
-      const amt = nn(tr.amount || tr.paidAmount || tr.totalAmount || 0);
-      const disc = nn(tr.discount || 0);
+      const amt = nn(tr.amount ?? tr.paidAmount ?? tr.totalAmount ?? 0);
+      const disc = nn(tr.discount ?? 0);
 
-      if (tType.includes('loan') || tType.includes('debt') || tType.includes('credit')) {
-        addDelta(cId, amt);
-      } else if (tType.includes('payment') || tType.includes('settlement') || String(tr.id || '').startsWith('pay_')) {
-        addDelta(cId, -(amt + disc));
+      if (tType.includes('loan') || tType.includes('debt') || tType.includes('credit') || tType.includes('invoice')) {
+        addDelta(canonicalId, amt);
+      } else if (tType.includes('payment') || tType.includes('settle') || tType.includes('receipt') || String(tr.id || '').startsWith('pay_')) {
+        addDelta(canonicalId, -(amt + disc));
       }
     }
 
     return balanceMap;
   } catch (err) {
-    console.warn('Balance aggregator notice:', err);
+    console.warn('Advanced balance aggregator notice:', err);
     return new Map();
   }
 };
@@ -278,9 +373,12 @@ export default function Customers({ lang = 'si' }) {
     ) || null;
   }, [customers, selectedDetailCustId]);
 
-  /* ── 1. Fetch Customers & Calculate Accurate Live Ledger Balances ── */
+  /* ── 1. Fetch Customers & Calculate Accurate Live Offline Ledger Balances ── */
+  const isFetchingRef = useRef(false);
+
   const fetchCustomers = useCallback(async () => {
-    setLoading(true);
+    if (isFetchingRef.current) return;
+    isFetchingRef.current = true;
     try {
       await ensureDbOpen();
       let localData = [];
@@ -288,20 +386,33 @@ export default function Customers({ lang = 'si' }) {
         const allLocal = await localDb.customers.toArray();
         localData = allLocal.filter(c => c && (!activeUid || String(c.uid || c.userId || '').trim() === activeUid));
       } catch (e) {
-        console.error('Local fetch error:', e);
+        console.error('Local customer fetch error:', e);
       }
 
-      // Fast Dynamic Balance Ledger Aggregation
-      const balanceMap = await aggregateAllCustomerBalances();
+      // Fast Dynamic Balance Ledger Aggregation (Offline Invoices + POS Sales + Debts + Payments)
+      const balanceMap = await aggregateAllCustomerBalances(localData);
+
+      const dexieUpdates = [];
 
       const sortedLocal = localData.map(c => {
-        const cid = String(c.id || c.customerId || '');
+        const cid = String(c.id || c.customerId || c._id || '').trim();
         const hasLedgerTxns = balanceMap.has(cid);
         const dynamicDelta = balanceMap.get(cid) || 0;
         const openingBal = nn(c.openingBalance || 0);
-        
+
         // Exact calculated balance if ledger transactions exist, or stored currentBalance
         const calculatedBal = hasLedgerTxns ? (openingBal + dynamicDelta) : nn(c.currentBalance ?? c.balance);
+        const storedBal = nn(c.currentBalance ?? c.balance);
+
+        // Auto-sync back to local Dexie DB so POS & other offline screens immediately see exact debt
+        if (Math.abs(calculatedBal - storedBal) > 0.01) {
+          dexieUpdates.push({
+            id: c.id,
+            currentBalance: calculatedBal,
+            balance: calculatedBal,
+            updatedAt: new Date().toISOString()
+          });
+        }
 
         return {
           ...c,
@@ -314,6 +425,13 @@ export default function Customers({ lang = 'si' }) {
       }).sort((a, b) => b.createdAt - a.createdAt);
 
       setRawCustomers(sortedLocal);
+
+      // Write-back out-of-sync balances to Dexie asynchronously
+      if (dexieUpdates.length > 0) {
+        Promise.all(
+          dexieUpdates.map(u => localDb.customers.update(u.id, { currentBalance: u.currentBalance, balance: u.balance, updatedAt: u.updatedAt }).catch(() => {}))
+        ).catch(() => {});
+      }
 
       // Cloud Fetch if Online
       if (navigator.onLine && db && activeUid) {
@@ -350,6 +468,7 @@ export default function Customers({ lang = 'si' }) {
       console.error('Database connection error:', err);
     } finally {
       setLoading(false);
+      isFetchingRef.current = false;
     }
   }, [activeUid]);
 
@@ -357,14 +476,37 @@ export default function Customers({ lang = 'si' }) {
     fetchCustomers();
   }, [fetchCustomers]);
 
-  /* ── 2. Realtime Firestore Sync ── */
+  /* ── 2. Realtime Tab Focus & Fast 5s Offline Polling Engine ── */
+  useEffect(() => {
+    const onWindowFocus = () => fetchCustomers();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') fetchCustomers();
+    };
+
+    window.addEventListener('focus', onWindowFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+
+    // 5-second lightweight local polling for offline POS transactions
+    const pollInterval = setInterval(() => {
+      fetchCustomers();
+    }, 5000);
+
+    return () => {
+      window.removeEventListener('focus', onWindowFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+      clearInterval(pollInterval);
+    };
+  }, [fetchCustomers]);
+
+  /* ── 3. Realtime Firestore Sync (When Online) ── */
   useEffect(() => {
     if (!activeUid || !navigator.onLine || !db) return;
     try {
       const q = query(collection(db, 'customers'), where('uid', '==', activeUid));
       const unsub = onSnapshot(q, async (snap) => {
         if (snap.metadata.hasPendingWrites) return;
-        const balanceMap = await aggregateAllCustomerBalances();
+        const allLocal = await localDb.customers.toArray().catch(() => []);
+        const balanceMap = await aggregateAllCustomerBalances(allLocal);
 
         const cloudDocs = snap.docs.map(d => {
           const data = d.data();
@@ -397,7 +539,7 @@ export default function Customers({ lang = 'si' }) {
     } catch {}
   }, [activeUid]);
 
-  /* ── 3. Handle Photo Upload ── */
+  /* ── 4. Handle Photo Upload ── */
   const handlePhotoChange = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -410,13 +552,13 @@ export default function Customers({ lang = 'si' }) {
     }
   };
 
-  /* ── 4. Open Customer Detail Modal ── */
+  /* ── 5. Open Customer Detail Modal ── */
   const handleOpenCustomerDetail = useCallback((cusId) => {
     if (!cusId) return;
     setSelectedDetailCustId(String(cusId));
   }, []);
 
-  /* ── 5. Add Customer ── */
+  /* ── 6. Add Customer ── */
   const handleAdd = async (e) => {
     if (e) e.preventDefault();
     if (!newCust.name || !phoneSuffix) return alert('Name + Phone required');
