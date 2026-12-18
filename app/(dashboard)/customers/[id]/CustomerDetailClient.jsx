@@ -5,6 +5,7 @@
 // 🛡️ Strict Active UID Protection · 100% Offline-First Indexed DB Access
 // 👤 Edit Customer Profile & Profile Picture (Instant Compressed Base64 Storage)
 // 💰 Real-time Live Balance Calculation While Typing (Add Debt & Payment)
+// 🛒 100% Offline POS Credit Invoices Automatic Balance Ledger Aggregation
 // 💾 Instant Local PC Hard Disk Save & Non-Blocking Async Background Cloud Sync
 // 🖨️ Direct Integration with InvoiceOutputManager.jsx with Accurate Prev/New Debt Calculations
 
@@ -140,21 +141,28 @@ const normalizePhone = (p) => {
   return digits.length >= 9 ? digits.slice(-9) : '';
 };
 
+/* ════════════════════════════════════════
+   ACCURATE OFFLINE RECORD MATCHER
+════════════════════════════════════════ */
 const isRecordForCustomer = (rec, idSet, phoneList, nameStr, resolvedCid) => {
   if (!rec) return false;
-  const recCusId = String(
-    rec.customerId ||
-    rec.customer_id ||
-    rec.cusId ||
-    rec.cus_id ||
-    rec.partyId ||
-    rec.clientId ||
-    rec.customerRef ||
-    ''
-  ).trim();
 
-  if (recCusId) {
-    return idSet.has(recCusId) || recCusId === String(resolvedCid).trim();
+  const rawCusId =
+    rec.customerId ??
+    rec.customer_id ??
+    rec.cusId ??
+    rec.cus_id ??
+    rec.partyId ??
+    rec.clientId ??
+    rec.customerRef ??
+    '';
+  const recCusId = String(rawCusId).trim();
+
+  const ignoreIds = new Set(['walk_in', 'walk-in', 'cash', 'guest', 'none', 'null', 'undefined', '0', '']);
+  if (recCusId && !ignoreIds.has(recCusId.toLowerCase())) {
+    if (idSet.has(recCusId) || recCusId === String(resolvedCid).trim()) {
+      return true;
+    }
   }
 
   const rawP = rec.customerPhone || rec.phone || rec.mobile || rec.partyPhone || rec.telephone || '';
@@ -165,9 +173,9 @@ const isRecordForCustomer = (rec, idSet, phoneList, nameStr, resolvedCid) => {
     }
   }
 
-  if (nameStr && nameStr.length >= 3) {
+  if (nameStr && nameStr.length >= 2) {
     const recName = String(rec.customerName || rec.customer || rec.name || rec.partyName || '').trim().toLowerCase();
-    if (recName && recName === nameStr) {
+    if (recName && (recName === nameStr || recName.includes(nameStr) || nameStr.includes(recName))) {
       return true;
     }
   }
@@ -178,26 +186,11 @@ const getCustomerRecordsFast = async (tableName, cid, idSet, phoneList, nameStr)
   try {
     if (!localDb || !localDb[tableName]) return [];
     const table = localDb[tableName];
-    let items = [];
-    let indexedQueried = false;
-
-    if (typeof table.where === 'function') {
-      try {
-        const byCusId = await table.where('customerId').equals(cid).toArray();
-        if (byCusId && byCusId.length > 0) {
-          items = byCusId;
-          indexedQueried = true;
-        }
-      } catch {}
-    }
-
-    if (!indexedQueried || items.length === 0) {
-      if (typeof table.toArray === 'function') {
-        const fullArr = await table.toArray();
-        items = fullArr.filter((rec) => isRecordForCustomer(rec, idSet, phoneList, nameStr, cid));
-      }
-    }
-    return items;
+    if (typeof table.toArray !== 'function') return [];
+    
+    // Always read from toArray() to guarantee full offline parity without Dexie compound index limitations
+    const fullArr = await table.toArray();
+    return fullArr.filter((rec) => isRecordForCustomer(rec, idSet, phoneList, nameStr, cid));
   } catch (e) {
     console.warn(`Fast read notice on ${tableName}:`, e?.message);
     return [];
@@ -242,26 +235,44 @@ const safeLocalDbUpdate = async (tableName, id, changes) => {
    NORMALIZERS WITH PREV/NEW BALANCES
 ════════════════════════════════════════ */
 const normalizeInvoice = (raw, id) => {
-  const net = toNum(raw.netAmount || raw.grandTotal || raw.total || 0);
+  const net = toNum(raw.netAmount || raw.grandTotal || raw.total || raw.subTotal || 0);
   const pay = toNum(raw.payAmount || raw.paidAmount || raw.paid || 0);
   const gross = toNum(raw.grossTotal || raw.subTotal || raw.invoiceValue || 0);
   const dt = parseRecordDateTime(raw);
   const balBefore = raw.balanceBefore !== undefined ? toNum(raw.balanceBefore) : (raw.previousBalance !== undefined ? toNum(raw.previousBalance) : undefined);
   const balAfter = raw.balanceAfter !== undefined ? toNum(raw.balanceAfter) : (raw.newBalance !== undefined ? toNum(raw.newBalance) : undefined);
 
+  // Exact unpaid balance added by this invoice
+  let debtAdded = 0;
+  if (raw.balance !== undefined && raw.balance !== null) {
+    debtAdded = toNum(raw.balance);
+  } else if (raw.dueAmount !== undefined && raw.dueAmount !== null) {
+    debtAdded = toNum(raw.dueAmount);
+  } else if (raw.creditAmount !== undefined && raw.creditAmount !== null) {
+    debtAdded = toNum(raw.creditAmount);
+  } else {
+    debtAdded = Math.max(0, net - pay);
+  }
+
+  // Credit payment method override
+  if (String(raw.paymentMethod || '').toLowerCase() === 'credit' && pay === 0 && debtAdded === 0) {
+    debtAdded = net;
+  }
+
   return {
-    id: id || raw.id,
+    id: id || raw.id || raw.docId || `inv_${Date.now()}`,
     _raw: raw,
     type: 'invoice',
     entryType: 'invoice',
     customerName: raw.customerName || raw.customer || '',
     customerPhone: raw.customerPhone || raw.phone || '',
-    customerId: raw.customerId || raw.customer_id || '',
+    customerId: raw.customerId || raw.customer_id || raw.cusId || '',
     customerAddress: raw.customerAddress || '',
     netAmount: net,
     grossTotal: gross,
     payAmount: pay,
-    balance: raw.balance !== undefined ? toNum(raw.balance) : Math.max(0, net - pay),
+    balance: debtAdded,
+    invoiceBalance: debtAdded,
     totalDiscount: toNum(raw.totalDiscount || raw.discount || 0),
     billDiscount: toNum(raw.billDiscount || 0),
     status: raw.status || 'completed',
@@ -270,7 +281,7 @@ const normalizeInvoice = (raw, id) => {
     tsMs: dt.tsMs,
     date: dt.date,
     time: dt.time,
-    invoiceNo: raw.invoiceNo || raw.invoiceNumber || `#${String(id || '').slice(-6).toUpperCase()}`,
+    invoiceNo: raw.invoiceNo || raw.invoiceNumber || raw.billNo || `#${String(id || '').slice(-6).toUpperCase()}`,
     invoiceCode: raw.invoiceCode || raw.invoiceNo || `INV-${String(id || '').slice(-6).toUpperCase()}`,
     synced: raw.synced !== undefined ? raw.synced : 1,
     balanceBefore: balBefore,
@@ -602,43 +613,7 @@ export default function CustomerDetailClient({
   }, [effectiveUid, resolvedId]);
 
   /* ════════════════════════════════════════
-     2. CONTINUOUS POLLING & AUTO-SYNC
-  ════════════════════════════════════════ */
-  useEffect(() => {
-    if (typeof navigator !== 'undefined' && navigator.onLine) {
-      triggerBackgroundPendingSync();
-    }
-
-    const syncInterval = setInterval(() => {
-      if (typeof navigator !== 'undefined' && navigator.onLine) {
-        triggerBackgroundPendingSync();
-      }
-    }, 12000);
-
-    const handleOnline = async () => {
-      setIsOnline(true);
-      await triggerBackgroundPendingSync();
-      await loadCustomerData();
-      showToast('🌐 Internet සම්බන්ධ විය! Cloud Sync සාර්ථකයි.');
-    };
-
-    const handleOffline = () => {
-      setIsOnline(false);
-      showToast('⚠️ Offline Mode: දත්ත පරිගණකයේ සුරැකේ.');
-    };
-
-    window.addEventListener('online', handleOnline);
-    window.addEventListener('offline', handleOffline);
-
-    return () => {
-      clearInterval(syncInterval);
-      window.removeEventListener('online', handleOnline);
-      window.removeEventListener('offline', handleOffline);
-    };
-  }, [triggerBackgroundPendingSync]);
-
-  /* ════════════════════════════════════════
-     3. UNIVERSAL DATA LOADER
+     2. UNIVERSAL DATA LOADER (OFFLINE FIRST)
   ════════════════════════════════════════ */
   const loadCustomerData = useCallback(async () => {
     if (!resolvedId) return;
@@ -687,8 +662,10 @@ export default function CustomerDetailClient({
 
       const nameStr = String(custObj?.name || '').trim().toLowerCase();
 
+      // Read from all local tables including 'sales' for POS offline invoices
       const [
         localInvs,
+        localSales,
         localLns,
         localDebts,
         localCusPays,
@@ -696,6 +673,7 @@ export default function CustomerDetailClient({
         localCustTrans,
       ] = await Promise.all([
         getCustomerRecordsFast('invoices', cid, idSet, phoneList, nameStr),
+        getCustomerRecordsFast('sales', cid, idSet, phoneList, nameStr),
         getCustomerRecordsFast('loans', cid, idSet, phoneList, nameStr),
         getCustomerRecordsFast('debts', cid, idSet, phoneList, nameStr),
         getCustomerRecordsFast('customerPayments', cid, idSet, phoneList, nameStr),
@@ -715,23 +693,27 @@ export default function CustomerDetailClient({
         return `id_${fallbackId || rec.id || rec.docId}`;
       };
 
-      localInvs.forEach((inv) => {
-        const norm = normalizeInvoice(inv, inv.id);
+      // Invoices & POS Credit Sales
+      [...localInvs, ...localSales].forEach((inv) => {
+        const norm = normalizeInvoice(inv, inv.id || inv.docId);
         if (norm.status !== 'cancelled' && norm.status !== 'draft') {
           invMap.set(norm.id, norm);
         }
       });
 
+      // Loans & Debts
       [...localLns, ...localDebts].forEach((ln) => {
-        const norm = normalizeLoan(ln, ln.id);
-        if (norm.amount > 0) loanMap.set(getRecordUniqueKey(ln, ln.id), norm);
+        const norm = normalizeLoan(ln, ln.id || ln.docId);
+        if (norm.amount > 0) loanMap.set(getRecordUniqueKey(ln, ln.id || ln.docId), norm);
       });
 
+      // Payments
       [...localCusPays, ...localPays].forEach((p) => {
         const norm = normalizePayment(p, p.id || p.docId);
         if (norm.amount > 0 || norm.discount > 0) payMap.set(getRecordUniqueKey(p, p.id || p.docId), norm);
       });
 
+      // Customer Transactions Table
       localCustTrans.forEach((tr) => {
         const tType = String(tr.type || tr.transType || tr.category || '').toLowerCase();
         if (
@@ -752,6 +734,9 @@ export default function CustomerDetailClient({
         ) {
           const norm = normalizePayment(tr, tr.id || tr.docId);
           if (norm.amount > 0 || norm.discount > 0) payMap.set(getRecordUniqueKey(tr, tr.id || tr.docId), norm);
+        } else if (tType.includes('invoice') || tType.includes('sale')) {
+          const norm = normalizeInvoice(tr, tr.id || tr.docId);
+          if (norm.status !== 'cancelled') invMap.set(norm.id, norm);
         }
       });
 
@@ -760,6 +745,7 @@ export default function CustomerDetailClient({
       setPayments(Array.from(payMap.values()).sort((a, b) => b.tsMs - a.tsMs));
       setLoading(false);
 
+      // Cloud Fetch (Online Mode)
       if (isOnline && db) {
         setSyncing(true);
         (async () => {
@@ -770,8 +756,6 @@ export default function CustomerDetailClient({
               setCustomer((prev) => ({
                 ...cloudCust,
                 ...prev,
-                currentBalance: cloudCust.currentBalance !== undefined ? cloudCust.currentBalance : prev?.currentBalance,
-                balance: cloudCust.balance !== undefined ? cloudCust.balance : prev?.balance,
               }));
               safeSaveToLocalTable('customers', { ...cloudCust, synced: 1 });
             }
@@ -837,25 +821,53 @@ export default function CustomerDetailClient({
     loadCustomerData();
   }, [loadCustomerData]);
 
+  // Periodic Polling & Tab Focus Sync for Cross-Window Offline Sales
+  useEffect(() => {
+    const handleFocus = () => loadCustomerData();
+    window.addEventListener('focus', handleFocus);
+    const pollInterval = setInterval(() => {
+      loadCustomerData();
+    }, 4500);
+
+    return () => {
+      window.removeEventListener('focus', handleFocus);
+      clearInterval(pollInterval);
+    };
+  }, [loadCustomerData]);
+
   /* ════════════════════════════════════════
-     4. ACCURATE REALTIME LEDGER STATS
+     3. REALTIME OFFLINE LEDGER AGGREGATION
   ════════════════════════════════════════ */
   const ledgerStats = useMemo(() => {
     const totalInvoicesNet = invoices.reduce((s, i) => s + toNum(i.netAmount), 0);
     const totalInvoiceCounterPaid = invoices.reduce((s, i) => s + toNum(i.payAmount), 0);
-    const totalInvoiceDebtAdded = Math.max(0, totalInvoicesNet - totalInvoiceCounterPaid);
+
+    // Precise individual invoice unpaid balance summation
+    const totalInvoiceDebtAdded = invoices.reduce((s, i) => {
+      const invBal = i.balance !== undefined
+        ? toNum(i.balance)
+        : Math.max(0, toNum(i.netAmount) - toNum(i.payAmount));
+      return s + invBal;
+    }, 0);
+
     const totalLoansAdded = loans.reduce((s, l) => s + toNum(l.amount), 0);
     const totalPaymentsReceived = payments.reduce((s, p) => s + toNum(p.amount), 0);
     const totalSettlementDiscounts = payments.reduce((s, p) => s + toNum(p.discount), 0);
 
     const openingBal = toNum(customer?.openingBalance || 0);
+
+    // Exact dynamic ledger balance
     const netLedgerBalance =
       openingBal + totalInvoiceDebtAdded + totalLoansAdded - (totalPaymentsReceived + totalSettlementDiscounts);
 
-    const officialBalance =
-      customer && (customer.currentBalance !== undefined || customer.balance !== undefined)
-        ? toNum(customer.currentBalance !== undefined ? customer.currentBalance : customer.balance)
-        : netLedgerBalance;
+    const hasLedgerTxns = invoices.length > 0 || loans.length > 0 || payments.length > 0;
+
+    // KEY FIX: When offline transactions exist, netLedgerBalance is ALWAYS the ground truth!
+    const officialBalance = hasLedgerTxns
+      ? netLedgerBalance
+      : (customer && (customer.currentBalance !== undefined || customer.balance !== undefined)
+          ? toNum(customer.currentBalance !== undefined ? customer.currentBalance : customer.balance)
+          : openingBal);
 
     const isExcess = officialBalance < -0.01;
     const debtBalance = Math.max(0, officialBalance);
@@ -879,8 +891,27 @@ export default function CustomerDetailClient({
     };
   }, [invoices, loans, payments, customer]);
 
+  // Sync Calculated Ledger Balance to Local Customers Table
+  useEffect(() => {
+    if (!resolvedId || loading) return;
+    const calculatedBal = ledgerStats.officialBalance;
+    const storedBal = toNum(customer?.currentBalance ?? customer?.balance ?? 0);
+
+    if (Math.abs(calculatedBal - storedBal) > 0.01) {
+      setCustomer((prev) => prev ? { ...prev, currentBalance: calculatedBal, balance: calculatedBal } : prev);
+      safeLocalDbUpdate('customers', resolvedId, {
+        currentBalance: calculatedBal,
+        balance: calculatedBal,
+        updatedAt: new Date().toISOString(),
+      });
+      if (onUpdate) {
+        onUpdate({ currentBalance: calculatedBal, balance: calculatedBal });
+      }
+    }
+  }, [resolvedId, loading, ledgerStats.officialBalance, customer?.currentBalance, customer?.balance, onUpdate]);
+
   /* ════════════════════════════════════════
-     4.1 PRECISE RUNNING LEDGER MAP
+     4. PRECISE RUNNING LEDGER MAP
   ════════════════════════════════════════ */
   const runningBalanceMap = useMemo(() => {
     const allAsc = [
@@ -910,9 +941,7 @@ export default function CustomerDetailClient({
 
       let delta = 0;
       if (item.entryType === 'invoice') {
-        const net = toNum(item.netAmount);
-        const pay = toNum(item.payAmount);
-        delta = Math.max(0, net - pay);
+        delta = item.balance !== undefined ? toNum(item.balance) : Math.max(0, toNum(item.netAmount) - toNum(item.payAmount));
       } else if (item.entryType === 'loan') {
         delta = toNum(item.amount);
       } else if (item.entryType === 'payment') {
@@ -996,18 +1025,15 @@ export default function CustomerDetailClient({
         _isPendingSync: true,
       };
 
-      // 1. Instant Optimistic State Update
       setCustomer(updatedCust);
       if (onUpdate) onUpdate(updatedCust);
 
-      // 2. Save to Local Dexie DB
       await safeSaveToLocalTable('customers', updatedCust);
       await safeLocalDbUpdate('customers', resolvedId, updatedCust);
 
       setShowEditCustomerModal(false);
       showToast('✅ පාරිභෝගික තොරතුරු සාර්ථකව යාවත්කාලීන විය!');
 
-      // 3. Background Cloud Sync
       if (isOnline && db) {
         setDoc(doc(db, 'customers', String(resolvedId).trim()), {
           ...updatedCust,
@@ -1225,7 +1251,7 @@ export default function CustomerDetailClient({
   ════════════════════════════════════════ */
   const handlePrintInvoice = (inv) => {
     const runData = runningBalanceMap.get(String(inv.id));
-    const invoiceDebtAdded = Math.max(0, toNum(inv.netAmount) - toNum(inv.payAmount));
+    const invoiceDebtAdded = inv.balance !== undefined ? toNum(inv.balance) : Math.max(0, toNum(inv.netAmount) - toNum(inv.payAmount));
 
     let prevBal = 0;
     if (inv.previousBalance !== undefined) prevBal = toNum(inv.previousBalance);
@@ -1497,12 +1523,10 @@ export default function CustomerDetailClient({
   /* ════════════════════════════════════════
      9. LIVE BALANCE COMPUTATIONS FOR MODALS
   ════════════════════════════════════════ */
-  // 9.1 Add Loan Live Balance
   const currentOfficialBal = toNum(ledgerStats.officialBalance);
   const enteredLoanAmt = toNum(loanForm.amount);
   const loanProjectedNewBal = currentOfficialBal + enteredLoanAmt;
 
-  // 9.2 Receive Payment Live Balance
   const enteredPayAmt = toNum(payForm.amount);
   const enteredPayDisc = toNum(payForm.discount);
   const totalPayDeduction = enteredPayAmt + enteredPayDisc;
@@ -1683,7 +1707,8 @@ export default function CustomerDetailClient({
                       <div style={{ fontSize: 11, color: '#64748b' }}>{item.notes || '-'}</div>
                     </td>
                     <td style={{ ...S.td, textAlign: 'right', fontWeight: 800, color: '#dc2626' }}>
-                      {item.entryType === 'invoice' && item.netAmount > 0 && `+Rs. ${fmt(item.netAmount)}`}
+                      {item.entryType === 'invoice' && item.balance > 0 && `+Rs. ${fmt(item.balance)}`}
+                      {item.entryType === 'invoice' && item.balance === 0 && <span style={{ color: '#16a34a', fontSize: 11 }}>සම්පූර්ණයෙන් ගෙවා ඇත</span>}
                       {item.entryType === 'loan' && item.amount > 0 && `+Rs. ${fmt(item.amount)}`}
                     </td>
                     <td style={{ ...S.td, textAlign: 'right', fontWeight: 800, color: '#16a34a' }}>
@@ -1714,7 +1739,6 @@ export default function CustomerDetailClient({
             </div>
 
             <form onSubmit={handleEditCustomerSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              {/* Photo Upload */}
               <div style={{ display: 'flex', alignItems: 'center', gap: 14, padding: '10px', background: '#f8fafc', borderRadius: 12 }}>
                 {customerForm.profilePicture ? (
                   <img
@@ -1852,7 +1876,7 @@ export default function CustomerDetailClient({
                 />
               </div>
 
-              {/* ⚡ REAL-TIME LIVE BALANCE CALCULATION BOX */}
+              {/* REAL-TIME LIVE BALANCE CALCULATION */}
               <div style={S.liveBalanceCard}>
                 <div style={S.liveBalRow}>
                   <span style={{ color: '#64748b', fontSize: 12 }}>පෙර ණය ශේෂය (Previous Balance):</span>
@@ -1926,7 +1950,7 @@ export default function CustomerDetailClient({
                 />
               </div>
 
-              {/* ⚡ REAL-TIME LIVE BALANCE CALCULATION BOX */}
+              {/* REAL-TIME LIVE BALANCE CALCULATION */}
               <div style={{ ...S.liveBalanceCard, background: '#f0fdf4', border: '1px solid #bbf7d0' }}>
                 <div style={S.liveBalRow}>
                   <span style={{ color: '#475569', fontSize: 12 }}>පෙර ණය ශේෂය (Previous Balance):</span>
