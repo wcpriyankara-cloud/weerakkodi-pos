@@ -1,7 +1,7 @@
 'use client';
-// components/Customers.jsx · v8.6 (100% Offline-First Parity + Offline POS Sales Engine + Dexie Auto-Sync)
+// components/Customers.jsx · v9.0 (100% Offline-First Parity + Universal Deduplication + Zero Double-Deduction)
 // 🛡️ Zero cross-tenant leakage. Strict Active UID Protection.
-// ⚡ Dual Save: Dexie IndexedDB (Offline PC Hard Disk) + Cloud Firestore.
+// ⚡ Dual Save: Dexie IndexedDB (Offline PC Hard Disk) + Cloud Firestore + LocalStorage Fallback.
 // 🚀 Live Dynamic Ledger Calculation: 100% matches CustomerDetailClient.jsx & POS Offline Credit Sales.
 
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
@@ -48,6 +48,29 @@ const makePortalKey = (name) =>
 const normalizePhone9 = (ph) => {
   const digits = String(ph || '').replace(/\D/g, '');
   return digits.length >= 9 ? digits.slice(-9) : digits;
+};
+
+const getLocalStorageTxns = () => {
+  try {
+    if (typeof window === 'undefined') return [];
+    const raw = localStorage.getItem('pos_offline_customer_txns');
+    return raw ? JSON.parse(raw) : [];
+  } catch {
+    return [];
+  }
+};
+
+const getTxnDedupKey = (rec, fallbackPrefix = 'txn') => {
+  if (!rec) return '';
+  const ref = String(rec.refNo || rec.reference || rec.receiptNo || rec.voucherNo || '').trim();
+  if (ref && !ref.startsWith('#LN-') && !ref.startsWith('#REC-')) {
+    return `ref_${ref.toLowerCase()}`;
+  }
+  const id = String(rec.id || rec.docId || rec._id || '').trim();
+  if (id) {
+    return `id_${id.toLowerCase()}`;
+  }
+  return `${fallbackPrefix}_${Math.random().toString(36).slice(2, 9)}`;
 };
 
 // Canvas-based client-side image compression (max 320x320 JPEG)
@@ -127,14 +150,14 @@ const T = {
 
 /* ════════════════════════════════════════
    OFFLINE-FIRST ADVANCED LEDGER AGGREGATOR
-   (Scans invoices, offline POS sales, debts, loans, payments)
+   (Accurate Parity with CustomerDetailClient)
 ════════════════════════════════════════ */
 const aggregateAllCustomerBalances = async (customerList = []) => {
   try {
     await ensureDbOpen();
 
-    // 1. Safe scan of all offline storage tables in Dexie
-    const [invs, sales, lns, debts, cusPays, pays, txns] = await Promise.all([
+    // 1. Safe scan of all offline storage tables in Dexie + LocalStorage fallback
+    const [invs, sales, lns, debts, cusPays, pays, custTxns, genTxns] = await Promise.all([
       localDb.invoices ? localDb.invoices.toArray().catch(() => []) : [],
       localDb.sales ? localDb.sales.toArray().catch(() => []) : [],
       localDb.loans ? localDb.loans.toArray().catch(() => []) : [],
@@ -142,14 +165,17 @@ const aggregateAllCustomerBalances = async (customerList = []) => {
       localDb.customerPayments ? localDb.customerPayments.toArray().catch(() => []) : [],
       localDb.payments ? localDb.payments.toArray().catch(() => []) : [],
       localDb.customerTransactions ? localDb.customerTransactions.toArray().catch(() => []) : [],
+      localDb.transactions ? localDb.transactions.toArray().catch(() => []) : [],
     ]);
+
+    const lsTxns = getLocalStorageTxns();
 
     // 2. Build multi-field fast lookup mapping for all customers
     const idToCanonicalId = new Map();
     const phoneToCanonicalId = new Map();
     const nameToCanonicalId = new Map();
 
-    customerList.forEach(c => {
+    customerList.forEach((c) => {
       if (!c) return;
       const canonicalId = String(c.id || c.customerId || c._id || '').trim();
       if (!canonicalId) return;
@@ -159,7 +185,7 @@ const aggregateAllCustomerBalances = async (customerList = []) => {
       if (c.customerId) idToCanonicalId.set(String(c.customerId).trim(), canonicalId);
       if (c._id) idToCanonicalId.set(String(c._id).trim(), canonicalId);
 
-      const p9 = normalizePhone9(c.phone || c.mobile);
+      const p9 = normalizePhone9(c.phone || c.mobile || c.telephone);
       if (p9) phoneToCanonicalId.set(p9, canonicalId);
 
       const n = String(c.name || '').toLowerCase().trim();
@@ -168,57 +194,68 @@ const aggregateAllCustomerBalances = async (customerList = []) => {
 
     const resolveCanonicalId = (r) => {
       if (!r) return null;
-      // Direct ID checks
-      const possibleIds = [
-        r.customerId, r.customer_id, r.cusId, r.cust_id, r.client_id,
-        r.customer?.id, r.customer?.customerId
-      ].filter(Boolean);
+      const rawCusId =
+        r.customerId ??
+        r.customer_id ??
+        r.cusId ??
+        r.cus_id ??
+        r.partyId ??
+        r.clientId ??
+        r.customerRef ??
+        r.customer?.id ??
+        r.customer?.customerId ??
+        '';
 
-      for (const pid of possibleIds) {
-        const s = String(pid).trim();
-        if (idToCanonicalId.has(s)) return idToCanonicalId.get(s);
+      const recCusId = String(rawCusId).trim();
+      const ignoreIds = new Set(['walk_in', 'walk-in', 'cash', 'guest', 'none', 'null', 'undefined', '0', '']);
+
+      if (recCusId && !ignoreIds.has(recCusId.toLowerCase())) {
+        if (idToCanonicalId.has(recCusId)) return idToCanonicalId.get(recCusId);
       }
 
-      // Phone matching
-      const p9 = normalizePhone9(r.customerPhone || r.phone || r.mobile || r.cusPhone || r.customer?.phone);
-      if (p9 && phoneToCanonicalId.has(p9)) return phoneToCanonicalId.get(p9);
+      const p9 = normalizePhone9(r.customerPhone || r.phone || r.mobile || r.partyPhone || r.customer?.phone);
+      if (p9 && p9.length === 9 && phoneToCanonicalId.has(p9)) {
+        return phoneToCanonicalId.get(p9);
+      }
 
-      // Name matching
-      const name = String(r.customerName || r.cusName || r.name || r.customer?.name || '').toLowerCase().trim();
-      if (name && nameToCanonicalId.has(name)) return nameToCanonicalId.get(name);
+      const name = String(r.customerName || r.customer || r.name || r.partyName || r.customer?.name || '').toLowerCase().trim();
+      if (name && name.length >= 2 && nameToCanonicalId.has(name)) {
+        return nameToCanonicalId.get(name);
+      }
 
-      // Fallback directly to the first ID field present
-      return possibleIds[0] ? String(possibleIds[0]).trim() : null;
+      return recCusId && !ignoreIds.has(recCusId.toLowerCase()) ? recCusId : null;
     };
 
     const balanceMap = new Map(); // canonicalId -> netDelta
-    const seenInvoiceKeys = new Set();
-    const seenTxnKeys = new Set();
+    const hasAnyTxnMap = new Map(); // canonicalId -> boolean
+    const knownInvoiceRefs = new Set();
+    const invMap = new Map();
 
     const addDelta = (canonicalId, amount) => {
       if (!canonicalId) return;
+      hasAnyTxnMap.set(canonicalId, true);
       balanceMap.set(canonicalId, (balanceMap.get(canonicalId) || 0) + amount);
     };
 
     // ── STEP A: COMBINED INVOICES & OFFLINE POS SALES ──
+    const seenInvoiceKeys = new Set();
     const allInvoicesAndSales = [...invs, ...sales];
+
     for (const inv of allInvoicesAndSales) {
       if (!inv) continue;
       const status = String(inv.status || '').toLowerCase();
       if (status === 'cancelled' || status === 'void' || status === 'draft') continue;
 
-      // Unique deduplication key
-      const invRef = String(inv.invoiceNumber || inv.invoiceNo || inv.invNo || inv.billNo || inv.refNo || '').trim();
+      const invNo = String(inv.invoiceNo || inv.invoiceNumber || inv.billNo || inv.refNo || '').trim();
       const invId = String(inv.id || inv._id || inv.docId || '').trim();
-      const dedupKey = invRef ? `ref_${invRef}` : `id_${invId}`;
+      const dedupKey = invNo ? `ref_${invNo.toLowerCase()}` : `id_${invId.toLowerCase()}`;
 
       if (seenInvoiceKeys.has(dedupKey)) continue;
       seenInvoiceKeys.add(dedupKey);
 
-      const canonicalId = resolveCanonicalId(inv);
-      if (!canonicalId) continue;
+      if (invNo) knownInvoiceRefs.add(invNo.toLowerCase());
+      if (invId) knownInvoiceRefs.add(invId.toLowerCase());
 
-      // Extract Net and Paid
       const net = nn(inv.netAmount ?? inv.grandTotal ?? inv.total ?? inv.finalAmount ?? inv.subTotal ?? 0);
       const paid = nn(inv.payAmount ?? inv.paidAmount ?? inv.paid ?? inv.tendered ?? 0);
 
@@ -233,74 +270,88 @@ const aggregateAllCustomerBalances = async (customerList = []) => {
         debtAdded = net;
       }
 
-      if (debtAdded !== 0) {
+      invMap.set(dedupKey, { net, paid, debtAdded });
+
+      const canonicalId = resolveCanonicalId(inv);
+      if (canonicalId && debtAdded !== 0) {
         addDelta(canonicalId, debtAdded);
       }
     }
 
     // ── STEP B: LOANS / MANUAL DEBTS ──
+    const seenLoanKeys = new Set();
     for (const ln of [...lns, ...debts]) {
       if (!ln) continue;
+      const refCheck = String(ln.refNo || ln.invoiceNo || ln.id || '').toLowerCase().trim();
+      if (knownInvoiceRefs.has(refCheck)) continue;
+
+      const dedupKey = getTxnDedupKey(ln, 'loan');
+      if (seenLoanKeys.has(dedupKey)) continue;
+      seenLoanKeys.add(dedupKey);
+
+      const amt = nn(ln.amount ?? ln.loanAmount ?? ln.debtAmount ?? ln.totalAmount ?? ln.debit ?? ln.value ?? 0);
       const canonicalId = resolveCanonicalId(ln);
-      if (!canonicalId) continue;
-
-      const ref = String(ln.refNo || ln.reference || ln.voucherNo || ln.id || ln.docId || '').trim();
-      const dedupKey = `ln_${ref}`;
-      if (seenTxnKeys.has(dedupKey)) continue;
-      seenTxnKeys.add(dedupKey);
-
-      const amt = nn(ln.amount ?? ln.loanAmount ?? ln.debtAmount ?? ln.totalAmount ?? ln.value ?? 0);
-      if (amt !== 0) {
+      if (canonicalId && amt > 0) {
         addDelta(canonicalId, amt);
       }
     }
 
     // ── STEP C: PAYMENTS & SETTLEMENT DISCOUNTS ──
+    const seenPayKeys = new Set();
     for (const p of [...cusPays, ...pays]) {
       if (!p) continue;
-      const canonicalId = resolveCanonicalId(p);
-      if (!canonicalId) continue;
+      const pInvRef = String(p.invoiceNo || p.refNo || p.invoiceId || '').toLowerCase().trim();
+      // Skip duplicate counter checkout payment deduction
+      if (pInvRef && knownInvoiceRefs.has(pInvRef) && p.source !== 'manual') {
+        continue;
+      }
 
-      const ref = String(p.receiptNo || p.refNo || p.reference || p.voucherNo || p.id || p.docId || '').trim();
-      const dedupKey = `pay_${ref}`;
-      if (seenTxnKeys.has(dedupKey)) continue;
-      seenTxnKeys.add(dedupKey);
+      const dedupKey = getTxnDedupKey(p, 'pay');
+      if (seenPayKeys.has(dedupKey)) continue;
+      seenPayKeys.add(dedupKey);
 
-      const amt = nn(p.amount ?? p.paidAmount ?? p.payAmount ?? p.receivedAmount ?? 0);
-      const disc = nn(p.discount ?? p.settlementDiscount ?? 0);
+      const amt = nn(p.amount ?? p.paidAmount ?? p.newPaid ?? p.payAmount ?? p.totalPaid ?? p.amountPaid ?? p.credit ?? p.receivedAmount ?? 0);
+      const disc = nn(p.discount ?? p.settlementDiscount ?? p.discountAmount ?? 0);
       const totalDeduction = amt + disc;
 
-      if (totalDeduction !== 0) {
+      const canonicalId = resolveCanonicalId(p);
+      if (canonicalId && totalDeduction > 0) {
         addDelta(canonicalId, -totalDeduction);
       }
     }
 
-    // ── STEP D: CUSTOMER TRANSACTIONS TABLE ──
-    for (const tr of txns) {
+    // ── STEP D: UNIFIED CUSTOMER TRANSACTIONS & LOCAL STORAGE ──
+    for (const tr of [...custTxns, ...genTxns, ...lsTxns]) {
       if (!tr) continue;
-      const canonicalId = resolveCanonicalId(tr);
-      if (!canonicalId) continue;
-
-      const ref = String(tr.id || tr.docId || tr.refNo || '').trim();
-      const dedupKey = `ctxn_${ref}`;
-      if (seenTxnKeys.has(dedupKey)) continue;
-      seenTxnKeys.add(dedupKey);
-
       const tType = String(tr.type || tr.transType || tr.category || '').toLowerCase();
-      const amt = nn(tr.amount ?? tr.paidAmount ?? tr.totalAmount ?? 0);
-      const disc = nn(tr.discount ?? 0);
+      const trRef = String(tr.refNo || tr.invoiceNo || tr.receiptNo || tr.id || '').toLowerCase().trim();
 
-      if (tType.includes('loan') || tType.includes('debt') || tType.includes('credit') || tType.includes('invoice')) {
-        addDelta(canonicalId, amt);
+      if (tType.includes('loan') || tType.includes('debt') || tType.includes('credit')) {
+        if (knownInvoiceRefs.has(trRef)) continue;
+        const dedupKey = getTxnDedupKey(tr, 'loan');
+        if (!seenLoanKeys.has(dedupKey)) {
+          seenLoanKeys.add(dedupKey);
+          const amt = nn(tr.amount ?? tr.loanAmount ?? tr.debtAmount ?? tr.totalAmount ?? 0);
+          const canonicalId = resolveCanonicalId(tr);
+          if (canonicalId && amt > 0) addDelta(canonicalId, amt);
+        }
       } else if (tType.includes('payment') || tType.includes('settle') || tType.includes('receipt') || String(tr.id || '').startsWith('pay_')) {
-        addDelta(canonicalId, -(amt + disc));
+        if (trRef && knownInvoiceRefs.has(trRef) && tr.source !== 'manual') continue;
+        const dedupKey = getTxnDedupKey(tr, 'pay');
+        if (!seenPayKeys.has(dedupKey)) {
+          seenPayKeys.add(dedupKey);
+          const amt = nn(tr.amount ?? tr.paidAmount ?? tr.payAmount ?? 0);
+          const disc = nn(tr.discount ?? 0);
+          const canonicalId = resolveCanonicalId(tr);
+          if (canonicalId && (amt + disc) > 0) addDelta(canonicalId, -(amt + disc));
+        }
       }
     }
 
-    return balanceMap;
+    return { balanceMap, hasAnyTxnMap };
   } catch (err) {
     console.warn('Advanced balance aggregator notice:', err);
-    return new Map();
+    return { balanceMap: new Map(), hasAnyTxnMap: new Map() };
   }
 };
 
@@ -343,7 +394,7 @@ export default function Customers({ lang = 'si' }) {
     email: '',
     nic: '',
     notes: '',
-    profilePicture: ''
+    profilePicture: '',
   });
   const [phoneSuffix, setPhoneSuffix] = useState('');
   const [isSaving, setIsSaving] = useState(false);
@@ -390,18 +441,18 @@ export default function Customers({ lang = 'si' }) {
       }
 
       // Fast Dynamic Balance Ledger Aggregation (Offline Invoices + POS Sales + Debts + Payments)
-      const balanceMap = await aggregateAllCustomerBalances(localData);
+      const { balanceMap, hasAnyTxnMap } = await aggregateAllCustomerBalances(localData);
 
       const dexieUpdates = [];
 
       const sortedLocal = localData.map(c => {
         const cid = String(c.id || c.customerId || c._id || '').trim();
-        const hasLedgerTxns = balanceMap.has(cid);
+        const hasLedgerTxns = hasAnyTxnMap.get(cid) || balanceMap.has(cid);
         const dynamicDelta = balanceMap.get(cid) || 0;
         const openingBal = nn(c.openingBalance || 0);
 
         // Exact calculated balance if ledger transactions exist, or stored currentBalance
-        const calculatedBal = hasLedgerTxns ? (openingBal + dynamicDelta) : nn(c.currentBalance ?? c.balance);
+        const calculatedBal = hasLedgerTxns ? (openingBal + dynamicDelta) : nn(c.currentBalance ?? c.balance ?? openingBal);
         const storedBal = nn(c.currentBalance ?? c.balance);
 
         // Auto-sync back to local Dexie DB so POS & other offline screens immediately see exact debt
@@ -410,7 +461,7 @@ export default function Customers({ lang = 'si' }) {
             id: c.id,
             currentBalance: calculatedBal,
             balance: calculatedBal,
-            updatedAt: new Date().toISOString()
+            updatedAt: new Date().toISOString(),
           });
         }
 
@@ -420,7 +471,7 @@ export default function Customers({ lang = 'si' }) {
           currentBalance: calculatedBal,
           balance: calculatedBal,
           createdAt: normalizeDate(c.createdAt),
-          updatedAt: normalizeDate(c.updatedAt)
+          updatedAt: normalizeDate(c.updatedAt),
         };
       }).sort((a, b) => b.createdAt - a.createdAt);
 
@@ -440,10 +491,10 @@ export default function Customers({ lang = 'si' }) {
           const cloudList = snap.docs.map(d => {
             const data = d.data();
             const cid = d.id;
-            const hasLedgerTxns = balanceMap.has(cid);
+            const hasLedgerTxns = hasAnyTxnMap.get(cid) || balanceMap.has(cid);
             const dynamicDelta = balanceMap.get(cid) || 0;
             const openingBal = nn(data.openingBalance || 0);
-            const calculatedBal = hasLedgerTxns ? (openingBal + dynamicDelta) : nn(data.currentBalance ?? data.balance);
+            const calculatedBal = hasLedgerTxns ? (openingBal + dynamicDelta) : nn(data.currentBalance ?? data.balance ?? openingBal);
 
             return {
               id: cid,
@@ -486,7 +537,6 @@ export default function Customers({ lang = 'si' }) {
     window.addEventListener('focus', onWindowFocus);
     document.addEventListener('visibilitychange', onVisibility);
 
-    // 5-second lightweight local polling for offline POS transactions
     const pollInterval = setInterval(() => {
       fetchCustomers();
     }, 5000);
@@ -506,15 +556,15 @@ export default function Customers({ lang = 'si' }) {
       const unsub = onSnapshot(q, async (snap) => {
         if (snap.metadata.hasPendingWrites) return;
         const allLocal = await localDb.customers.toArray().catch(() => []);
-        const balanceMap = await aggregateAllCustomerBalances(allLocal);
+        const { balanceMap, hasAnyTxnMap } = await aggregateAllCustomerBalances(allLocal);
 
         const cloudDocs = snap.docs.map(d => {
           const data = d.data();
           const cid = d.id;
-          const hasLedgerTxns = balanceMap.has(cid);
+          const hasLedgerTxns = hasAnyTxnMap.get(cid) || balanceMap.has(cid);
           const dynamicDelta = balanceMap.get(cid) || 0;
           const openingBal = nn(data.openingBalance || 0);
-          const calculatedBal = hasLedgerTxns ? (openingBal + dynamicDelta) : nn(data.currentBalance ?? data.balance);
+          const calculatedBal = hasLedgerTxns ? (openingBal + dynamicDelta) : nn(data.currentBalance ?? data.balance ?? openingBal);
 
           return {
             id: cid,
@@ -522,7 +572,7 @@ export default function Customers({ lang = 'si' }) {
             uid: activeUid,
             currentBalance: calculatedBal,
             balance: calculatedBal,
-            synced: 1
+            synced: 1,
           };
         });
 
@@ -586,7 +636,7 @@ export default function Customers({ lang = 'si' }) {
       portalAccessKey: makePortalKey(newCust.name),
       synced: 0,
       createdAt: timestamp,
-      updatedAt: timestamp
+      updatedAt: timestamp,
     };
 
     try {
@@ -603,7 +653,7 @@ export default function Customers({ lang = 'si' }) {
           ...newCustomerObj,
           synced: true,
           createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp()
+          updatedAt: serverTimestamp(),
         }).then(() => {
           localDb.customers.update(customerId, { synced: 1 });
         }).catch(() => {});
@@ -869,7 +919,7 @@ export default function Customers({ lang = 'si' }) {
                   width: 64, height: 64, borderRadius: '50%',
                   background: '#e2e8f0', border: '2px dashed #94a3b8',
                   display: 'flex', alignItems: 'center', justifyContent: 'center',
-                  overflow: 'hidden', flexShrink: 0
+                  overflow: 'hidden', flexShrink: 0,
                 }}>
                   {newCust.profilePicture ? (
                     <img src={newCust.profilePicture} alt="Avatar" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
@@ -883,7 +933,7 @@ export default function Customers({ lang = 'si' }) {
                     <label style={{
                       padding: '6px 12px', background: '#e0e7ff', color: '#4338ca',
                       borderRadius: 8, fontSize: 12, fontWeight: 700, cursor: 'pointer',
-                      display: 'inline-block'
+                      display: 'inline-block',
                     }}>
                       📁 {t.uploadPhoto}
                       <input
@@ -967,7 +1017,7 @@ const S = {
   detailModalContent: {
     background: '#ffffff', borderRadius: 20, width: '100%', maxWidth: 1050,
     maxHeight: '94vh', overflow: 'hidden', boxShadow: '0 25px 60px rgba(0,0,0,0.3)',
-    border: '2px solid #e2e8f0', display: 'flex', flexDirection: 'column'
+    border: '2px solid #e2e8f0', display: 'flex', flexDirection: 'column',
   },
   detailModalBar: {
     display: 'flex', justifyContent: 'space-between', alignItems: 'center',
@@ -975,6 +1025,6 @@ const S = {
   },
   detailCloseBtn: {
     padding: '6px 14px', background: 'rgba(255,255,255,0.2)', border: 'none',
-    color: 'white', borderRadius: 8, cursor: 'pointer', fontWeight: 800, fontSize: 13
-  }
+    color: 'white', borderRadius: 8, cursor: 'pointer', fontWeight: 800, fontSize: 13,
+  },
 };
