@@ -1,5 +1,5 @@
 'use client';
-// components/SyncButton.jsx · v5.2 (High-Reliability 3-Way Parity & Offline Sync Engine)
+// components/SyncButton.jsx · v5.3 (High-Reliability 3-Way Parity & Offline Sync Engine)
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { db, auth, getDb, app } from '@/lib/firebase';
@@ -37,6 +37,7 @@ const isRecordPending = (r, activeUid) => {
   return (
     r.synced === 0 ||
     r.synced === false ||
+    r.synced === '0' ||
     r._synced === false ||
     r._isPendingSync === true ||
     r._localSaved === true
@@ -93,6 +94,14 @@ const ensureDbOpen = async () => {
   }
 };
 
+const getValidLocalTable = (localKeys) => {
+  if (!localDb || !localKeys || !localKeys.length) return null;
+  for (const key of localKeys) {
+    if (localDb[key]) return localDb[key];
+  }
+  return null;
+};
+
 const safeBulkPut = async (table, records) => {
   if (!table || !records || !records.length || !localDb) return;
   try {
@@ -129,6 +138,9 @@ const TARGET_DEFINITIONS = [
   { key: 'suppliers', firestoreCols: ['suppliers', 'vendors'], localKeys: ['suppliers', 'vendors'] },
   { key: 'bankAccounts', firestoreCols: ['bankAccounts', 'bank_accounts'], localKeys: ['bankAccounts'] },
   { key: 'cashTransactions', firestoreCols: ['cashTransactions', 'cash_book'], localKeys: ['cashTransactions', 'cash_book'] },
+  { key: 'customerOrders', firestoreCols: ['customerOrders', 'orders'], localKeys: ['customerOrders', 'orders'] },
+  { key: 'expenses', firestoreCols: ['expenses'], localKeys: ['expenses'] },
+  { key: 'categories', firestoreCols: ['categories'], localKeys: ['categories'] },
 ];
 
 export default function SyncButton() {
@@ -138,7 +150,7 @@ export default function SyncButton() {
   const [fbUser, setFbUser] = useState(null);
   const [statusMsg, setStatusMsg] = useState('');
   const [showMenu, setShowMenu] = useState(false);
-  const [parityStats, setParityStats] = useState(null);
+  const [, setParityStats] = useState(null);
 
   const isSyncingRef = useRef(false);
   const quotaCooldownRef = useRef(0);
@@ -192,7 +204,7 @@ export default function SyncButton() {
 
     let totalPending = 0;
     for (const target of TARGET_DEFINITIONS) {
-      const localTable = localDb[target.localKeys[0]];
+      const localTable = getValidLocalTable(target.localKeys);
       if (!localTable) continue;
       try {
         const allLocal = await localTable.toArray();
@@ -208,6 +220,7 @@ export default function SyncButton() {
   const uploadLocalPendingToCloud = useCallback(async (forcedUid) => {
     const uidToUse = String(forcedUid || activeUid || '').trim();
     if (!uidToUse || !navigator.onLine || !localDb) return { uploaded: 0, errors: 0 };
+    if (Date.now() < quotaCooldownRef.current) return { uploaded: 0, errors: 0 };
 
     const firestore = getSafeFirestoreDb();
     if (!firestore) return { uploaded: 0, errors: 0 };
@@ -219,7 +232,7 @@ export default function SyncButton() {
     const nowIso = new Date().toISOString();
 
     for (const target of TARGET_DEFINITIONS) {
-      const localTable = localDb[target.localKeys[0]];
+      const localTable = getValidLocalTable(target.localKeys);
       if (!localTable) continue;
 
       let allLocal = [];
@@ -292,6 +305,12 @@ export default function SyncButton() {
       }
     }
 
+    if (totalUploaded > 0) {
+      try {
+        autoSaveSingleJsonDebounced(uidToUse);
+      } catch (e) {}
+    }
+
     await refreshPendingCount();
     return { uploaded: totalUploaded };
   }, [activeUid, refreshPendingCount]);
@@ -327,7 +346,7 @@ export default function SyncButton() {
           } catch (e) {}
         }
 
-        const localTable = localDb[target.localKeys[0]];
+        const localTable = getValidLocalTable(target.localKeys);
         const localExistingMap = new Map();
         if (localTable) {
           try {
@@ -400,8 +419,9 @@ export default function SyncButton() {
 
       let totalDexieCount = 0;
       for (const target of TARGET_DEFINITIONS) {
-        if (localDb[target.localKeys[0]]) {
-          const cnt = await localDb[target.localKeys[0]].count();
+        const localTable = getValidLocalTable(target.localKeys);
+        if (localTable) {
+          const cnt = await localTable.count();
           totalDexieCount += cnt;
         }
       }
