@@ -1,14 +1,13 @@
 ﻿'use client';
 
 // components/InvoiceList.jsx
+// ✅ FIXED: Bulletproof Date & Time parsing (Handles Firebase serverTimestamp sentinel, ISO strings, & offline Dexie records)
+// ✅ FIXED: Sri Lankan Standard Format (YYYY-MM-DD and 12-hour AM/PM format)
 // ✅ Dexie-First Offline Architecture: Offline bills created in POS display instantly
 // ✅ Smart Cloud + Dexie Merge: Never hides un-synced local invoices
 // ✅ Auto-refresh on Window Focus & Navigation
-// ✅ Offline-safe Payment collection and Invoice deletion
-// ✅ Integrated with correct @/firebaseConfig wrapper
 // ✅ InvoiceOutputManager integrated cleanly for receipts & WhatsApp
-// ✅ FIXED: Unit (Pcs) profit calculation by properly applying uomFactor & allocatedCostTotal
-// ✅ FIXED: Today's and filtered totals (Sales, Paid, Credit/Balance, and Profit) calculated 100% accurately
+// ✅ Accurate Today & Filter Totals (Sales, Paid, Balance, Net Profit)
 
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import Link from 'next/link';
@@ -16,8 +15,7 @@ import { db } from '@/shared/firebase-config';
 import { useUserAuth } from '@/context/UserContext';
 import {
   collection, query, where, getDocs, getDoc,
-  deleteDoc, doc, addDoc, serverTimestamp, updateDoc,
-  Timestamp
+  deleteDoc, doc, addDoc, serverTimestamp, updateDoc
 } from 'firebase/firestore';
 
 // ★ InvoiceOutputManager import
@@ -54,7 +52,7 @@ const TRANSLATIONS = {
     portalLink:'Portal', remark:'සටහන', revenue:'ආදායම', cost:'පිරිවැය',
     qty:'ප්‍රමාණය', noCostData:'Cost data නොමැත', debugTitle:'Debug',
     lastUpdated:'අවසන් update', loadMore:'Load More',
-    offlineBadge:'නොබැඳි (Offline)',
+    offlineBadge:'Offline',
   },
   en: {
     title:'Invoice List', search:'Search customer / Invoice ID...',
@@ -89,7 +87,156 @@ const TRANSLATIONS = {
   },
 };
 
-// ── Dexie Helper: Fast offline invoice fetch ──
+// ── 🎯 Bulletproof Date Resolver ──
+const resolveDateObj = (raw) => {
+  const candidates = [
+    raw?.createdAt,
+    raw?.timestamp,
+    raw?.createdDate,
+    raw?.date,
+    raw?.updatedAt
+  ];
+
+  for (const val of candidates) {
+    if (!val) continue;
+
+    // 1. Firebase Timestamp instance (.toDate function)
+    if (typeof val?.toDate === 'function') {
+      const d = val.toDate();
+      if (!isNaN(d.getTime())) return d;
+    }
+
+    // 2. Firestore Timestamp-like object ({ seconds, _seconds })
+    if (typeof val?.seconds === 'number') {
+      const d = new Date(val.seconds * 1000);
+      if (!isNaN(d.getTime())) return d;
+    }
+    if (typeof val?._seconds === 'number') {
+      const d = new Date(val._seconds * 1000);
+      if (!isNaN(d.getTime())) return d;
+    }
+
+    // 3. Milliseconds / Seconds Number
+    if (typeof val === 'number') {
+      const ms = val < 10000000000 ? val * 1000 : val;
+      const d = new Date(ms);
+      if (!isNaN(d.getTime())) return d;
+    }
+
+    // 4. Date object
+    if (val instanceof Date) {
+      if (!isNaN(val.getTime())) return val;
+    }
+
+    // 5. String parsing (ISO, standard dates)
+    if (typeof val === 'string' && val.trim() !== '' && val !== 'Invalid Date' && val !== '-') {
+      if (!val.includes('serverTimestamp')) {
+        const parsed = new Date(val);
+        if (!isNaN(parsed.getTime())) return parsed;
+      }
+    }
+  }
+
+  return new Date();
+};
+
+// Format Date: YYYY-MM-DD
+const formatDateStr = (dateObj) => {
+  if (!dateObj || isNaN(dateObj.getTime())) return '-';
+  const year = dateObj.getFullYear();
+  const month = String(dateObj.getMonth() + 1).padStart(2, '0');
+  const day = String(dateObj.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+};
+
+// Format Time: 12-Hour AM/PM (e.g. 02:45 PM)
+const formatTimeStr = (dateObj) => {
+  if (!dateObj || isNaN(dateObj.getTime())) return '';
+  try {
+    return dateObj.toLocaleTimeString('en-US', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+    });
+  } catch {
+    let hours = dateObj.getHours();
+    const minutes = String(dateObj.getMinutes()).padStart(2, '0');
+    const ampm = hours >= 12 ? 'PM' : 'AM';
+    hours = hours % 12 || 12;
+    return `${String(hours).padStart(2, '0')}:${minutes} ${ampm}`;
+  }
+};
+
+const getTsMs = (ts) => {
+  if (!ts) return 0;
+  try {
+    if (typeof ts === 'number') return ts < 10000000000 ? ts * 1000 : ts;
+    if (typeof ts.toMillis === 'function') return ts.toMillis();
+    if (typeof ts.toDate === 'function') return ts.toDate().getTime();
+    if (typeof ts.seconds === 'number') return ts.seconds * 1000;
+    if (typeof ts._seconds === 'number') return ts._seconds * 1000;
+    if (ts instanceof Date) return ts.getTime();
+    if (typeof ts === 'string') {
+      const ms = new Date(ts).getTime();
+      return isNaN(ms) ? 0 : ms;
+    }
+  } catch {
+    return 0;
+  }
+  return 0;
+};
+
+const getAgeDays = (ts) => {
+  const ms = getTsMs(ts);
+  return ms ? Math.floor((Date.now() - ms) / 86400000) : 0;
+};
+
+const getAgeColor = (d) => (d <= 7 ? '#16a34a' : d <= 30 ? '#d97706' : d <= 60 ? '#ea580c' : '#dc2626');
+
+const getDateStart = (f) => {
+  const now = new Date();
+  if (f === 'today') {
+    return new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0).getTime();
+  }
+  if (f === 'thisWeek') {
+    const d = now.getDay();
+    const diff = now.getDate() - d + (d === 0 ? -6 : 1);
+    return new Date(now.getFullYear(), now.getMonth(), diff, 0, 0, 0, 0).getTime();
+  }
+  if (f === 'thisMonth') {
+    return new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0).getTime();
+  }
+  return 0;
+};
+
+const toNum = (v) => {
+  const n = parseFloat(v);
+  return isNaN(n) ? 0 : n;
+};
+
+const R2 = (v) => {
+  const n = parseFloat(v);
+  return isNaN(n) ? 0 : Math.round(n * 100) / 100;
+};
+
+const fmt = (v) => R2(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+const payIcon = (m) =>
+  ({
+    cash: '💵',
+    card: '💳',
+    etransfer: '📱',
+    bank_transfer: '🏦',
+    cheque: '📄',
+    credit: '🏦',
+    bank: '🏦',
+  }[m?.toLowerCase()] || '💰');
+
+const DEFAULT_SVG = `data:image/svg+xml;utf8,${encodeURIComponent(
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100" fill="#f1f5f9" rx="8"/><path d="M30 65 L45 45 L55 55 L70 35 L80 65 H30 Z" fill="#cbd5e1"/><circle cx="70" cy="30" r="5" fill="#fcd34d"/></svg>'
+)}`;
+
+// ── Dexie Helper ──
 const getDexieInvoices = async (uid) => {
   try {
     const localDbModule = await import('@/lib/localDb');
@@ -107,13 +254,15 @@ const getDexieInvoices = async (uid) => {
   }
 };
 
-// Save slim cache to localStorage
 const saveInvoiceCache = (uid, list) => {
   try {
     if (!uid || !Array.isArray(list)) return;
     const slim = list.slice(0, 300).map((inv) => ({
       ...inv,
       _raw: undefined,
+      createdAt: getTsMs(inv.createdAt), // Store as numeric timestamp for perfect JSON cache
+      date: inv.date,
+      time: inv.time,
       items: (inv.items || []).map((it) => ({
         name: it.name || '',
         nameSi: it.nameSi || it.sinhalaName || '',
@@ -155,88 +304,7 @@ const clearInvoiceCache = (uid) => {
   } catch {}
 };
 
-const toNum = (v) => {
-  const n = parseFloat(v);
-  return isNaN(n) ? 0 : n;
-};
-
-const R2 = (v) => {
-  const n = parseFloat(v);
-  return isNaN(n) ? 0 : Math.round(n * 100) / 100;
-};
-
-const fmt = (v) => R2(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-
-const fmtDate = (ts) => {
-  if (!ts) return '-';
-  try {
-    const d = ts.toDate ? ts.toDate() : ts.seconds ? new Date(ts.seconds * 1000) : new Date(ts);
-    if (isNaN(d.getTime())) return '-';
-    return d.toLocaleDateString('si-LK', { year: 'numeric', month: 'short', day: 'numeric' });
-  } catch {
-    return '-';
-  }
-};
-
-const fmtTime = (ts) => {
-  if (!ts) return '';
-  try {
-    const d = ts.toDate ? ts.toDate() : ts.seconds ? new Date(ts.seconds * 1000) : new Date(ts);
-    if (isNaN(d.getTime())) return '';
-    return d.toLocaleTimeString('si-LK', { hour: '2-digit', minute: '2-digit' });
-  } catch {
-    return '';
-  }
-};
-
-const getTsMs = (ts) => {
-  if (!ts) return 0;
-  try {
-    if (typeof ts === 'number') return ts;
-    if (ts.seconds) return ts.seconds * 1000;
-    if (typeof ts.toDate === 'function') return ts.toDate().getTime();
-    if (typeof ts.toMillis === 'function') return ts.toMillis();
-    const d = new Date(ts);
-    const ms = d.getTime();
-    return isNaN(ms) ? 0 : ms;
-  } catch {
-    return 0;
-  }
-};
-
-const getAgeDays = (ts) => {
-  const ms = getTsMs(ts);
-  return ms ? Math.floor((Date.now() - ms) / 86400000) : 0;
-};
-
-const getAgeColor = (d) => (d <= 7 ? '#16a34a' : d <= 30 ? '#d97706' : d <= 60 ? '#ea580c' : '#dc2626');
-
-const getDateStart = (f) => {
-  const now = new Date();
-  if (f === 'today') return new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-  if (f === 'thisWeek') {
-    const d = now.getDay();
-    return new Date(now.getFullYear(), now.getMonth(), now.getDate() - d + (d === 0 ? -6 : 1)).getTime();
-  }
-  if (f === 'thisMonth') return new Date(now.getFullYear(), now.getMonth(), 1).getTime();
-  return 0;
-};
-
-const payIcon = (m) =>
-  ({
-    cash: '💵',
-    card: '💳',
-    etransfer: '📱',
-    bank_transfer: '🏦',
-    cheque: '📄',
-    credit: '🏦',
-    bank: '🏦',
-  }[m?.toLowerCase()] || '💰');
-
-const DEFAULT_SVG = `data:image/svg+xml;utf8,${encodeURIComponent(
-  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100" fill="#f1f5f9" rx="8"/><path d="M30 65 L45 45 L55 55 L70 35 L80 65 H30 Z" fill="#cbd5e1"/><circle cx="70" cy="30" r="5" fill="#fcd34d"/></svg>'
-)}`;
-
+// ── Normalize Invoice with Exact Date/Time ──
 const normalizeInvoice = (raw, id, col = 'invoices', path = '') => {
   const safeId = id || raw?.id || raw?.invoiceCode || `inv_${Date.now()}`;
   const safePath = path || raw?._path || `${col}/${safeId}`;
@@ -244,9 +312,21 @@ const normalizeInvoice = (raw, id, col = 'invoices', path = '') => {
   const pay = toNum(raw?.payAmount || raw?.paidAmount || raw?.paid || 0);
   const gross = toNum(raw?.grossTotal || raw?.subTotal || raw?.invoiceValue || 0);
   const isDraft = ['drafts', 'invoiceDrafts'].includes(col) || raw?.status === 'draft';
-  
-  // Robust timestamp fallback ensures offline bills show under "Today"
-  const createdRaw = raw?.createdAt || raw?.timestamp || raw?.createdDate || (raw?.date ? new Date(raw.date) : null) || new Date();
+
+  // 🎯 Resolve Real Date & Time
+  const dateObj = resolveDateObj(raw);
+  const computedDate = formatDateStr(dateObj);
+  const computedTime = formatTimeStr(dateObj);
+
+  let finalDate = computedDate;
+  if (typeof raw?.date === 'string' && raw.date.trim() && !raw.date.includes('T') && raw.date !== '-' && raw.date !== 'Invalid Date') {
+    finalDate = raw.date;
+  }
+
+  let finalTime = computedTime;
+  if (typeof raw?.time === 'string' && raw.time.trim() && raw.time !== '-' && raw.time !== 'Invalid Date') {
+    finalTime = raw.time;
+  }
 
   return {
     id: safeId,
@@ -273,10 +353,10 @@ const normalizeInvoice = (raw, id, col = 'invoices', path = '') => {
     type: isDraft ? 'draft' : 'invoice',
     paymentMethod: raw?.paymentMethod || 'cash',
     mode: raw?.mode || 'invoice',
-    createdAt: createdRaw,
-    date: raw?.date || fmtDate(createdRaw),
-    time: raw?.time || fmtTime(createdRaw),
-    age: getAgeDays(createdRaw),
+    createdAt: dateObj,
+    date: finalDate,
+    time: finalTime,
+    age: getAgeDays(dateObj),
     invoiceNo: raw?.invoiceNo || raw?.invoiceNumber || `#${safeId.slice(-6).toUpperCase()}`,
     invoiceCode: raw?.invoiceCode || raw?.invoiceNo || `INV-${safeId.slice(-6).toUpperCase()}`,
     draftCode: isDraft ? `DRF-${safeId.slice(-6).toUpperCase()}` : '-',
@@ -501,7 +581,6 @@ function PaymentModal({ invoice, customer, user, t, onClose, onSuccess }) {
     const newStatus = newBal <= 0.01 ? 'completed' : 'partial';
 
     try {
-      // 1. Attempt Firestore save
       await addDoc(collection(db, 'payments'), {
         invoiceId: invoice.id,
         invoicePath: invoice._path,
@@ -521,7 +600,6 @@ function PaymentModal({ invoice, customer, user, t, onClose, onSuccess }) {
       console.warn('[PaymentModal] Firestore save failed (offline mode):', cloudErr.message);
     }
 
-    // 2. Always persist directly into Dexie DB
     try {
       const localDbModule = await import('@/lib/localDb');
       const localDb = localDbModule.default || localDbModule;
@@ -646,7 +724,7 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
   const [loadMsg, setLoadMsg] = useState('');
   const [search, setSearch] = useState('');
   const [statusF, setStatusF] = useState('all');
-  const [dateF, setDateF] = useState('today'); // Default is 'today'
+  const [dateF, setDateF] = useState('today');
   const [selected, setSelected] = useState(null);
   const [expanded, setExpanded] = useState(null);
   const [payModal, setPayModal] = useState(null);
@@ -671,7 +749,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
     if (!customerId || customerId === 'CASH_CUSTOMER') return null;
     if (customerCacheRef.current[customerId]) return customerCacheRef.current[customerId];
 
-    // Try Dexie customer cache first
     try {
       const localDbModule = await import('@/lib/localDb');
       const localDb = localDbModule.default || localDbModule;
@@ -684,7 +761,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
       }
     } catch {}
 
-    // Fallback to Firestore
     try {
       const snap = await getDoc(doc(db, 'customers', customerId));
       if (!snap.exists()) return null;
@@ -714,7 +790,7 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
     setVisibleCount(30);
   }, [search, statusF, dateF]);
 
-  // 🚀 CORE FUNCTION: Dexie-First + Cloud Dual-Merge
+  // 🚀 Fetch Invoices: Dexie DB First + Cloud Merge
   const fetchInvoices = useCallback(
     async (forceRefresh = false, showSpinner = false) => {
       if (!user?.uid) {
@@ -729,7 +805,7 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
       }
       setFetchErr(false);
 
-      // ── STEP 1: Instant load from Dexie DB (Guarantees Offline Bills appear immediately) ──
+      // STEP 1: Dexie Local DB instant load
       const dexieRaw = await getDexieInvoices(uid);
       const invoiceMap = new Map();
 
@@ -746,17 +822,19 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
         setLoading(false);
         setLastFetch(Date.now());
       } else {
-        // Fallback to localStorage slim cache if Dexie is empty
         const cached = loadInvoiceCache(uid);
         if (cached && cached.length > 0) {
-          cached.forEach((item) => invoiceMap.set(item.id, item));
-          setInvoices(cached);
+          cached.forEach((item) => {
+            const norm = normalizeInvoice(item, item.id, item._col, item._path);
+            invoiceMap.set(norm.id, norm);
+          });
+          setInvoices(Array.from(invoiceMap.values()));
           setLoading(false);
           setLastFetch(Date.now());
         }
       }
 
-      // ── STEP 2: Fetch Cloud (Firestore) in Background and Merge ──
+      // STEP 2: Background Cloud Fetch & Overlay
       try {
         const log = [];
         const primaryPlans = INVOICE_COLLECTIONS.map((col) => ({ col, field: 'uid' }));
@@ -775,13 +853,11 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
             res.value.docs.forEach((d) => {
               const p = d.ref.path;
               const norm = normalizeInvoice(d.data(), d.id, d.ref.parent.id, p);
-              // Overlay with verified cloud record
               invoiceMap.set(norm.id, norm);
             });
           }
         });
 
-        // Alternate field checks if primary was completely empty
         if (log.length === 0) {
           const fbPlans = [];
           INVOICE_COLLECTIONS.forEach((col) =>
@@ -812,8 +888,7 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
         setLastFetch(Date.now());
         saveInvoiceCache(uid, mergedList);
       } catch (e) {
-        // Offline handling: Cloud fetch failed, but Dexie records are already rendered!
-        console.log('[InvoiceList] Cloud sync paused (offline): Displaying Dexie Local DB invoices');
+        console.log('[InvoiceList] Cloud offline: Dexie local data active');
         setFetchErr(false);
       } finally {
         setLoading(false);
@@ -823,28 +898,13 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
     [user?.uid, t.loadingAll]
   );
 
-  // Initial mount load & Auto-refresh listeners
   useEffect(() => {
     if (authLoading || !user?.uid) return;
-
-    // Load instantly
     fetchInvoices(false, false);
 
-    // 1. Back online event
-    const handleOnline = () => {
-      console.log('[InvoiceList] Back online: refreshing invoices...');
-      fetchInvoices(true, false);
-    };
-
-    // 2. Window focus event: When returning from /pos after making an offline sale
-    const handleFocus = () => {
-      fetchInvoices(false, false);
-    };
-
-    // 3. Custom POS invoice saved event
-    const handleLocalUpdate = () => {
-      fetchInvoices(false, false);
-    };
+    const handleOnline = () => fetchInvoices(true, false);
+    const handleFocus = () => fetchInvoices(false, false);
+    const handleLocalUpdate = () => fetchInvoices(false, false);
 
     window.addEventListener('online', handleOnline);
     window.addEventListener('focus', handleFocus);
@@ -866,7 +926,6 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
         console.warn('[InvoiceList] Cloud delete skipped (offline):', e.message);
       }
 
-      // Always delete from Dexie
       try {
         const localDbModule = await import('@/lib/localDb');
         const localDb = localDbModule.default || localDbModule;
@@ -897,6 +956,9 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
 
     const outputInv = {
       ...inv,
+      date: inv.date,
+      time: inv.time,
+      createdAt: inv.createdAt,
       customerAddress: inv.customerAddress || '',
       grossTotal: toNum(inv.grossTotal || inv.invoiceValue || 0),
       totalDiscount: toNum(inv.totalDiscount || 0),
@@ -1125,6 +1187,7 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
           </button>
         )}
 
+        {/* Info card with clear Date & Time */}
         <div style={{ background: 'linear-gradient(135deg,#eff6ff,#dbeafe)', borderRadius: 12, padding: 14, marginBottom: 14, border: '1px solid #bfdbfe' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 8, alignItems: 'center' }}>
             <div>
@@ -1145,8 +1208,10 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
               })()}
             </div>
           </div>
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6, fontSize: 13 }}>
-            <div>{selected.date} {selected.time}</div>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, fontSize: 13 }}>
+            <div style={{ fontWeight: 600, color: '#1e293b' }}>
+              📅 {selected.date} &nbsp; ⏰ {selected.time}
+            </div>
             <div style={{ color: getAgeColor(selected.age), fontWeight: 'bold' }}>{selected.age} {t.days}</div>
             <div>{selected.customerName || t.cashCustomer}</div>
             <div>{selected.customerPhone || '-'}</div>
@@ -1546,9 +1611,12 @@ export default function InvoiceList({ lang: initialLang = 'si' }) {
                       </span>
                     </div>
                   </div>
+
+                  {/* ✅ Clear Date & Time Display in list view */}
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 4 }}>
-                    <div style={{ display: 'flex', gap: 8, fontSize: 12, color: '#64748b', flexWrap: 'wrap', alignItems: 'center' }}>
-                      <span>{inv.date}</span>
+                    <div style={{ display: 'flex', gap: 8, fontSize: 12, color: '#475569', flexWrap: 'wrap', alignItems: 'center' }}>
+                      <span style={{ fontWeight: 600, color: '#1e293b' }}>📅 {inv.date}</span>
+                      <span style={{ fontWeight: 600, color: '#2563eb' }}>⏰ {inv.time}</span>
                       <span>{inv.itemCount} items</span>
                       <span>{payIcon(inv.paymentMethod)}</span>
                       {sav > 0 && <span style={{ fontSize: 10, color: '#d97706', fontWeight: 'bold' }}>-{sav.toFixed(0)}</span>}
