@@ -1,5 +1,7 @@
 'use client';
-// components/SyncButton.jsx · v5.3 (High-Reliability 3-Way Parity & Offline Sync Engine)
+// components/SyncButton.jsx · v5.4 (Tier-Aware Dual-Storage & Cloud Parity Engine)
+// 🛡️ Free Tier: 0% Firebase Requests -> Syncs 100% locally to IndexedDB & Hard Disk JSON
+// ☁️ Pro Tier (Approved by wcpriyankara@gmail.com): Full 3-Way Cloud & Local Parity
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { db, auth, getDb, app } from '@/lib/firebase';
@@ -16,6 +18,8 @@ import {
 import localDb from '@/lib/localDb';
 import { onAuthStateChanged } from 'firebase/auth';
 import { autoSaveSingleJsonDebounced, saveAllRecordsToSingleJson } from '@/lib/universalJsonStore';
+import { PlanManager, SUPER_ADMIN_EMAIL } from '@/lib/planManager';
+import { DualStorageManager } from '@/lib/dualStorageManager';
 
 const getSafeFirestoreDb = () => {
   try {
@@ -31,7 +35,6 @@ const getSafeFirestoreDb = () => {
 const isRecordPending = (r, activeUid) => {
   if (!r) return false;
   const recordUid = String(r.uid || r.userId || '').trim();
-  // If record has UID, verify it matches active user; if no UID, allow sync under current user
   if (recordUid && activeUid && recordUid !== activeUid) return false;
 
   return (
@@ -74,7 +77,6 @@ const sanitizeForFirestore = (val) => {
 
   const cleaned = {};
   for (const [key, value] of Object.entries(val)) {
-    // Strip local-only metadata flags
     if (key === '_synced' || key === 'synced' || key === '_localSaved' || key === '_isPendingSync') continue;
     if (value !== undefined && typeof value !== 'function' && typeof value !== 'symbol') {
       const sanitizedVal = sanitizeForFirestore(value);
@@ -115,7 +117,6 @@ const safeBulkPut = async (table, records) => {
   }
 };
 
-// Helper: Get timestamp for Last-Write-Wins comparison
 const getRecordTime = (rec) => {
   if (!rec) return 0;
   const t = rec.updatedAt || rec.createdAt || rec.date || rec.timestamp || rec.syncedAt;
@@ -150,7 +151,7 @@ export default function SyncButton() {
   const [fbUser, setFbUser] = useState(null);
   const [statusMsg, setStatusMsg] = useState('');
   const [showMenu, setShowMenu] = useState(false);
-  const [, setParityStats] = useState(null);
+  const [planStatus, setPlanStatus] = useState({ isPaid: false, isCloudEnabled: false });
 
   const isSyncingRef = useRef(false);
   const quotaCooldownRef = useRef(0);
@@ -188,13 +189,30 @@ export default function SyncButton() {
     setPosition({ x: Math.max(10, window.innerWidth - 220), y: Math.max(10, window.innerHeight - 80) });
   }, [isDuplicate]);
 
+  // Plan verification listener
+  useEffect(() => {
+    const updatePlan = () => setPlanStatus(PlanManager.getPlanStatus());
+    updatePlan();
+    window.addEventListener('weerakkodi-plan-changed', updatePlan);
+    return () => window.removeEventListener('weerakkodi-plan-changed', updatePlan);
+  }, []);
+
   useEffect(() => {
     if (isDuplicate) return;
-    const unsub = onAuthStateChanged(auth, (u) => setFbUser(u));
+    const unsub = onAuthStateChanged(auth, async (u) => {
+      setFbUser(u);
+      if (u) {
+        const verified = await PlanManager.verifyUserSubscription(u);
+        setPlanStatus(verified);
+      }
+    });
     return () => unsub();
   }, [isDuplicate]);
 
   const activeUid = fbUser?.uid || auth?.currentUser?.uid || null;
+  const userEmail = String(fbUser?.email || '').trim().toLowerCase();
+  const isSuperAdmin = userEmail === SUPER_ADMIN_EMAIL.toLowerCase();
+  const isCloudSyncAllowed = planStatus.isCloudEnabled || isSuperAdmin;
 
   // 0. ACCURATE PENDING COUNT SCANNER
   const refreshPendingCount = useCallback(async () => {
@@ -216,8 +234,16 @@ export default function SyncButton() {
     return totalPending;
   }, [activeUid]);
 
-  // 1. FAST BATCHED UPLOAD (LOCAL -> CLOUD) WITH SINGLE-DOC FALLBACK
+  // 1. FAST BATCHED UPLOAD (LOCAL -> CLOUD) — Strictly Pro Only!
   const uploadLocalPendingToCloud = useCallback(async (forcedUid) => {
+    // 🛡️ Free Plan Guard: Do not connect to Firebase Cloud!
+    if (!isCloudSyncAllowed) {
+      // Free users auto-sync to Hard Disk JSON instead
+      await DualStorageManager.syncToMasterDiskJson();
+      await autoSaveSingleJsonDebounced(forcedUid || activeUid);
+      return { uploaded: 0, isFreeTier: true };
+    }
+
     const uidToUse = String(forcedUid || activeUid || '').trim();
     if (!uidToUse || !navigator.onLine || !localDb) return { uploaded: 0, errors: 0 };
     if (Date.now() < quotaCooldownRef.current) return { uploaded: 0, errors: 0 };
@@ -290,7 +316,6 @@ export default function SyncButton() {
             quotaCooldownRef.current = Date.now() + 60000;
             break;
           }
-          // Individual fallback retry if batch commit fails
           for (const rec of recordsToUpdateLocal) {
             try {
               const cleanDoc = sanitizeForFirestore(rec);
@@ -308,16 +333,22 @@ export default function SyncButton() {
     if (totalUploaded > 0) {
       try {
         autoSaveSingleJsonDebounced(uidToUse);
+        DualStorageManager.syncToMasterDiskJson();
       } catch (e) {}
     }
 
     await refreshPendingCount();
     return { uploaded: totalUploaded };
-  }, [activeUid, refreshPendingCount]);
+  }, [activeUid, isCloudSyncAllowed, refreshPendingCount]);
 
-  // 2. DEEP MERGE CLOUD -> LOCAL (PULL & CONFLICT RESOLVE)
+  // 2. DEEP MERGE CLOUD -> LOCAL (PULL & CONFLICT RESOLVE) — Pro Only!
   const downloadCloudToLocalMerged = useCallback(
     async (forcedUid) => {
+      if (!isCloudSyncAllowed) {
+        alert('🔒 Cloud Sync පහසුකම wcpriyankara@gmail.com මඟින් තහවුරු කළ Pro Users ලාට පමණක් සීමා කර ඇත.');
+        return { success: false, total: 0 };
+      }
+
       const uidToUse = String(forcedUid || activeUid || '').trim();
       if (!uidToUse || !navigator.onLine || !localDb) return { success: false, total: 0 };
 
@@ -361,7 +392,6 @@ export default function SyncButton() {
           const cloudClean = sanitizeForDexie(rawData);
           const localRecord = localExistingMap.get(String(cloudClean.id || docId));
 
-          // If local record exists and has unsaved pending changes with a newer local timestamp, keep local
           if (localRecord && isRecordPending(localRecord, uidToUse)) {
             const localTime = getRecordTime(localRecord);
             const cloudTime = getRecordTime(cloudClean);
@@ -396,23 +426,50 @@ export default function SyncButton() {
 
       return { success: true, total: totalDownloaded };
     },
-    [activeUid]
+    [activeUid, isCloudSyncAllowed]
   );
 
-  // 3. MASTER 3-WAY RECONCILIATION ENGINE (DEXIE = JSON = CLOUD)
+  // 3. MASTER RECONCILIATION ENGINE (FREE = HARD DISK JSON | PRO = CLOUD + DISK)
   const runFull3WayReconciliation = useCallback(async () => {
     if (!activeUid || isSyncingRef.current) return;
     isSyncingRef.current = true;
     setSyncing(true);
 
     try {
-      setStatusMsg('🚀 [1/3] Uploading pending local records to Cloud...');
+      // 🛡️ [A] FREE PLAN EXECUTION (Zero Firebase Requests - PC Disk Safe)
+      if (!isCloudSyncAllowed) {
+        setStatusMsg('💾 [1/2] Saving to PC Hard Disk Master JSON...');
+        await DualStorageManager.syncToMasterDiskJson();
+        const jsonRes = await saveAllRecordsToSingleJson(activeUid, fbUser?.email || null);
+
+        // Mark local pending records as backed up to PC Disk
+        for (const target of TARGET_DEFINITIONS) {
+          const localTable = getValidLocalTable(target.localKeys);
+          if (localTable) {
+            const pending = await localTable.toArray();
+            const toUpdate = pending
+              .filter((r) => isRecordPending(r, activeUid))
+              .map((r) => ({ ...r, _localSaved: true, synced: 1, _synced: true, _isPendingSync: false }));
+            if (toUpdate.length > 0) {
+              await safeBulkPut(localTable, toUpdate);
+            }
+          }
+        }
+
+        await refreshPendingCount();
+        setStatusMsg('✅ 100% PC Dual-Storage Synced! (Free Tier)');
+        return { success: true, isFree: true, total: jsonRes?.total || 0 };
+      }
+
+      // ☁️ [B] PRO PLAN EXECUTION (Full 3-Way Parity with Firebase Cloud)
+      setStatusMsg('🚀 [1/3] Uploading records to Firebase Cloud...');
       const uploadRes = await uploadLocalPendingToCloud(activeUid);
 
       setStatusMsg('📥 [2/3] Merging Cloud data into PC Local DB...');
       const pullRes = await downloadCloudToLocalMerged(activeUid);
 
-      setStatusMsg('💾 [3/3] Synchronizing all records to Single JSON Backup file...');
+      setStatusMsg('💾 [3/3] Backing up to PC Hard Disk Master JSON...');
+      await DualStorageManager.syncToMasterDiskJson();
       const jsonRes = await saveAllRecordsToSingleJson(activeUid, fbUser?.email || null);
 
       await refreshPendingCount();
@@ -426,38 +483,39 @@ export default function SyncButton() {
         }
       }
 
-      setParityStats({
-        localCount: totalDexieCount,
-        uploaded: uploadRes.uploaded,
-        downloaded: pullRes.total,
-        jsonStatus: jsonRes?.success ? 'OK' : 'Saved',
-      });
-
-      setStatusMsg(`✅ 100% Synced! (Records: ${totalDexieCount})`);
+      setStatusMsg(`✅ 100% Pro Cloud Synced! (Records: ${totalDexieCount})`);
       return { success: true, total: totalDexieCount };
     } catch (e) {
-      setStatusMsg('⚠️ Sync completed with warnings.');
+      setStatusMsg('⚠️ Sync completed with local storage saved.');
     } finally {
       isSyncingRef.current = false;
       setSyncing(false);
       setTimeout(() => setStatusMsg(''), 5000);
     }
-  }, [activeUid, fbUser, uploadLocalPendingToCloud, downloadCloudToLocalMerged, refreshPendingCount]);
+  }, [activeUid, fbUser, isCloudSyncAllowed, uploadLocalPendingToCloud, downloadCloudToLocalMerged, refreshPendingCount]);
 
-  // Periodic Auto-Sync (Every 12s) & Online Event
+  // Periodic Auto-Sync (Only for Pro users with Cloud enabled)
   useEffect(() => {
     if (isDuplicate || !activeUid) return;
 
     refreshPendingCount();
+
     const interval = setInterval(() => {
-      if (!isSyncingRef.current && navigator.onLine) {
-        uploadLocalPendingToCloud(activeUid);
+      if (!isSyncingRef.current) {
+        if (isCloudSyncAllowed && navigator.onLine) {
+          uploadLocalPendingToCloud(activeUid);
+        } else {
+          // Free users auto-save to PC Hard Disk JSON periodically
+          DualStorageManager.syncToMasterDiskJson();
+        }
       }
-    }, 12000);
+    }, 20000);
 
     const handleOnline = () => {
-      setStatusMsg('🌐 Connection restored! Running 3-Way Auto Reconcile...');
-      runFull3WayReconciliation();
+      if (isCloudSyncAllowed) {
+        setStatusMsg('🌐 Connection restored! Running Pro Cloud Sync...');
+        runFull3WayReconciliation();
+      }
     };
 
     window.addEventListener('online', handleOnline);
@@ -465,7 +523,7 @@ export default function SyncButton() {
       clearInterval(interval);
       window.removeEventListener('online', handleOnline);
     };
-  }, [isDuplicate, activeUid, refreshPendingCount, uploadLocalPendingToCloud, runFull3WayReconciliation]);
+  }, [isDuplicate, activeUid, isCloudSyncAllowed, refreshPendingCount, uploadLocalPendingToCloud, runFull3WayReconciliation]);
 
   // Deep Fix & Reconcile User Trigger
   const handleDeepMergeAndFix = async () => {
@@ -473,12 +531,26 @@ export default function SyncButton() {
       alert('❌ කරුණාකර පළමුව Log වන්න.');
       return;
     }
+
+    setShowMenu(false);
+
+    if (!isCloudSyncAllowed) {
+      setStatusMsg('💾 PC Dual-Storage Backup වෙමින්...');
+      const res = await runFull3WayReconciliation();
+      alert(
+        `🛡️ [FREE TIER] PC DUAL-STORAGE SYNC සාර්ථකයි!\n\n` +
+        `📦 මුළු Records ගණන: ${res?.total || 0}\n` +
+        `💻 පරිගණකයේ IndexedDB සහ 📄 Hard Disk Master JSON ගොනුව යන ස්ථාන 2 හිම දත්ත 100% සුරැකිණි.\n\n` +
+        `💡 Firebase Cloud Sync (Pro) සක්‍රීය කරගැනීමට කරුණාකර Master Admin (${SUPER_ADMIN_EMAIL}) අමතන්න.`
+      );
+      return;
+    }
+
     if (!navigator.onLine) {
       alert('⚠️ ඔබ දැනට Offline තත්වයේ පසුවේ. අන්තර්ජාලය සම්බන්ධ වූ පසු උත්සාහ කරන්න.');
       return;
     }
 
-    setShowMenu(false);
     setStatusMsg('🛠️ Deep Merging & Fixing all records...');
     const result = await runFull3WayReconciliation();
 
@@ -486,8 +558,7 @@ export default function SyncButton() {
       alert(
         `🎉 3-Way Synchronization & Data Merge සාර්ථකයි!\n\n` +
         `📦 මුළු Records ගණන: ${result.total}\n` +
-        `☁️ Cloud, 💻 IndexedDB (Dexie) සහ 📄 Single JSON ගොනුව යන ත්‍රිත්වයම 100% සමාන (Parity) ලෙස තහවුරු විය.\n` +
-        `🔄 සියලුම Pending Records fix කර අවසන්!`
+        `☁️ Firebase Cloud, 💻 IndexedDB සහ 📄 Hard Disk JSON ගොනුව යන ත්‍රිත්වයම 100% සමාන (Parity) ලෙස තහවුරු විය!`
       );
     }
   };
@@ -543,36 +614,49 @@ export default function SyncButton() {
       {showMenu && (
         <div style={{ position: 'absolute', [isTopHalf ? 'top' : 'bottom']: '55px', right: '0', backgroundColor: '#ffffff', borderRadius: '12px', boxShadow: '0 10px 28px rgba(0,0,0,0.28)', padding: '10px', minWidth: '280px', display: 'flex', flexDirection: 'column', gap: '8px', border: '1px solid #e2e8f0' }}>
           <div style={{ fontSize: '12px', fontWeight: 'bold', color: '#64748b', paddingBottom: '4px', borderBottom: '1px solid #f1f5f9', display: 'flex', justifyContent: 'space-between' }}>
-            <span>DATA PARITY & RECONCILE</span>
-            <span>{pendingCount > 0 ? `⚠️ ${pendingCount} Unsynced` : '🟢 Fully Synced'}</span>
+            <span>{isCloudSyncAllowed ? '☁️ PRO CLOUD PARITY' : '🛡️ FREE DUAL-STORAGE'}</span>
+            <span style={{ color: isCloudSyncAllowed ? '#0284c7' : '#059669' }}>
+              {isCloudSyncAllowed ? 'Pro Active' : 'PC Disk Safe'}
+            </span>
           </div>
 
           <button 
             onClick={handleDeepMergeAndFix} 
             disabled={syncing} 
-            style={{ padding: '10px 14px', backgroundColor: '#10b981', color: '#fff', border: 'none', borderRadius: '8px', fontWeight: 'bold', cursor: 'pointer', textAlign: 'left', display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '13px', boxShadow: '0 2px 6px rgba(16,185,129,0.3)' }}
+            style={{ padding: '10px 14px', backgroundColor: isCloudSyncAllowed ? '#0284c7' : '#059669', color: '#fff', border: 'none', borderRadius: '8px', fontWeight: 'bold', cursor: 'pointer', textAlign: 'left', display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '13px', boxShadow: '0 2px 6px rgba(0,0,0,0.15)' }}
           >
-            <span>🛠️ Deep Merge & Fix All</span>
-            <small style={{ backgroundColor: 'rgba(255,255,255,0.2)', padding: '2px 6px', borderRadius: '4px' }}>3-Way</small>
+            <span>{isCloudSyncAllowed ? '🛠️ Deep Merge & Fix All' : '💾 Backup to PC Hard Disk JSON'}</span>
+            <small style={{ backgroundColor: 'rgba(255,255,255,0.2)', padding: '2px 6px', borderRadius: '4px' }}>
+              {isCloudSyncAllowed ? '3-Way' : 'Disk'}
+            </small>
           </button>
 
-          <button 
-            onClick={() => { setShowMenu(false); uploadLocalPendingToCloud(); }} 
-            disabled={syncing || pendingCount === 0} 
-            style={{ padding: '8px 14px', backgroundColor: '#f8fafc', color: '#334155', border: '1px solid #cbd5e1', borderRadius: '8px', fontWeight: '600', cursor: pendingCount === 0 ? 'not-allowed' : 'pointer', textAlign: 'left', display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '12px', opacity: pendingCount === 0 ? 0.6 : 1 }}
-          >
-            <span>📤 Push Unsynced to Cloud</span>
-            <small>({pendingCount})</small>
-          </button>
+          {isCloudSyncAllowed ? (
+            <>
+              <button 
+                onClick={() => { setShowMenu(false); uploadLocalPendingToCloud(); }} 
+                disabled={syncing || pendingCount === 0} 
+                style={{ padding: '8px 14px', backgroundColor: '#f8fafc', color: '#334155', border: '1px solid #cbd5e1', borderRadius: '8px', fontWeight: '600', cursor: pendingCount === 0 ? 'not-allowed' : 'pointer', textAlign: 'left', display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '12px', opacity: pendingCount === 0 ? 0.6 : 1 }}
+              >
+                <span>📤 Push Unsynced to Cloud</span>
+                <small>({pendingCount})</small>
+              </button>
 
-          <button 
-            onClick={() => { setShowMenu(false); downloadCloudToLocalMerged(); }} 
-            disabled={syncing} 
-            style={{ padding: '8px 14px', backgroundColor: '#f8fafc', color: '#334155', border: '1px solid #cbd5e1', borderRadius: '8px', fontWeight: '600', cursor: 'pointer', textAlign: 'left', display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '12px' }}
-          >
-            <span>📥 Pull & Merge from Cloud</span>
-            <small>Cloud ➔ PC</small>
-          </button>
+              <button 
+                onClick={() => { setShowMenu(false); downloadCloudToLocalMerged(); }} 
+                disabled={syncing} 
+                style={{ padding: '8px 14px', backgroundColor: '#f8fafc', color: '#334155', border: '1px solid #cbd5e1', borderRadius: '8px', fontWeight: '600', cursor: 'pointer', textAlign: 'left', display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '12px' }}
+              >
+                <span>📥 Pull & Merge from Cloud</span>
+                <small>Cloud ➔ PC</small>
+              </button>
+            </>
+          ) : (
+            <div style={{ padding: '8px', background: '#f1f5f9', borderRadius: '8px', fontSize: '11px', color: '#64748b', textAlign: 'center' }}>
+              🔒 Cloud Sync is locked.<br />
+              Contact <strong>{SUPER_ADMIN_EMAIL}</strong> to activate Pro Cloud.
+            </div>
+          )}
         </div>
       )}
 
@@ -581,7 +665,7 @@ export default function SyncButton() {
         onTouchStart={handlePointerDown}
         onClick={() => { if (!hasDraggedRef.current) setShowMenu(!showMenu); }}
         style={{
-          backgroundColor: pendingCount > 0 ? '#f59e0b' : '#059669',
+          backgroundColor: isCloudSyncAllowed ? (pendingCount > 0 ? '#0284c7' : '#059669') : '#0f766e',
           color: '#ffffff',
           border: 'none',
           padding: '10px 18px',
@@ -599,10 +683,10 @@ export default function SyncButton() {
         <span style={{ cursor: 'grab', fontSize: '16px', opacity: 0.8 }}>⋮⋮</span>
         <span>
           {syncing 
-            ? '⏳ Reconciling...' 
-            : pendingCount > 0 
-            ? `🔄 Syncing (${pendingCount})` 
-            : `🟢 PC Synced`}
+            ? '⏳ Syncing...' 
+            : isCloudSyncAllowed
+            ? (pendingCount > 0 ? `☁️ Syncing (${pendingCount})` : `🟢 Cloud Synced`)
+            : `🛡️ PC & Disk Saved`}
         </span>
       </div>
     </div>
