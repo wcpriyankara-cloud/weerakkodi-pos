@@ -1,7 +1,7 @@
 'use client';
-// components/SyncButton.jsx · v5.4 (Tier-Aware Dual-Storage & Cloud Parity Engine)
+// components/SyncButton.jsx · v5.5 (Tier-Aware Dual-Storage & Cloud Parity Engine)
 // 🛡️ Free Tier: 0% Firebase Requests -> Syncs 100% locally to IndexedDB & Hard Disk JSON
-// ☁️ Pro Tier (Approved by wcpriyankara@gmail.com): Full 3-Way Cloud & Local Parity
+// ☁️ Pro Tier (Contact WhatsApp +94787666999 to activate): Full 3-Way Cloud & Local Parity
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { db, auth, getDb, app } from '@/lib/firebase';
@@ -20,6 +20,8 @@ import { onAuthStateChanged } from 'firebase/auth';
 import { autoSaveSingleJsonDebounced, saveAllRecordsToSingleJson } from '@/lib/universalJsonStore';
 import { PlanManager, SUPER_ADMIN_EMAIL } from '@/lib/planManager';
 import { DualStorageManager } from '@/lib/dualStorageManager';
+
+const PRO_SUPPORT_CONTACT = 'WhatsApp +94787666999';
 
 const getSafeFirestoreDb = () => {
   try {
@@ -345,7 +347,7 @@ export default function SyncButton() {
   const downloadCloudToLocalMerged = useCallback(
     async (forcedUid) => {
       if (!isCloudSyncAllowed) {
-        alert('🔒 Cloud Sync පහසුකම wcpriyankara@gmail.com මඟින් තහවුරු කළ Pro Users ලාට පමණක් සීමා කර ඇත.');
+        alert(`🔒 Cloud Sync පහසුකම Pro Users ලාට පමණක් සීමා කර ඇත.\n\nකරුණාකර ${PRO_SUPPORT_CONTACT} අමතා Pro Cloud සක්‍රීය කරගන්න.`);
         return { success: false, total: 0 };
       }
 
@@ -541,7 +543,7 @@ export default function SyncButton() {
         `🛡️ [FREE TIER] PC DUAL-STORAGE SYNC සාර්ථකයි!\n\n` +
         `📦 මුළු Records ගණන: ${res?.total || 0}\n` +
         `💻 පරිගණකයේ IndexedDB සහ 📄 Hard Disk Master JSON ගොනුව යන ස්ථාන 2 හිම දත්ත 100% සුරැකිණි.\n\n` +
-        `💡 Firebase Cloud Sync (Pro) සක්‍රීය කරගැනීමට කරුණාකර Master Admin (${SUPER_ADMIN_EMAIL}) අමතන්න.`
+        `💡 Firebase Cloud Sync (Pro) සක්‍රීය කරගැනීමට කරුණාකර ${PRO_SUPPORT_CONTACT} අමතන්න.`
       );
       return;
     }
@@ -652,9 +654,9 @@ export default function SyncButton() {
               </button>
             </>
           ) : (
-            <div style={{ padding: '8px', background: '#f1f5f9', borderRadius: '8px', fontSize: '11px', color: '#64748b', textAlign: 'center' }}>
-              🔒 Cloud Sync is locked.<br />
-              Contact <strong>{SUPER_ADMIN_EMAIL}</strong> to activate Pro Cloud.
+            <div style={{ padding: '10px 8px', background: '#f8fafc', borderRadius: '8px', fontSize: '11.5px', color: '#475569', textAlign: 'center', border: '1px dashed #cbd5e1', lineHeight: '1.5' }}>
+              🔒 <strong>Cloud Sync is locked.</strong><br />
+              Contact <strong>WhatsApp +94787666999</strong> to activate Pro Cloud.
             </div>
           )}
         </div>
