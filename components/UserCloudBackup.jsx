@@ -1,17 +1,25 @@
 'use client';
-// components/UserCloudBackup.jsx · v5.0 (Dual-Tier Free vs Paid + Bulletproof 3-Way Viewer)
-// ✅ FIX: Gated Firebase Queries (0% Quota waste in Free Plan)
-// ✅ FIX: Free Plan: PC IndexedDB + PC Single Hard Disk JSON File
-// ✅ FIX: Paid Plan: Real-time Cloud Sync & Multi-device Access
-// ✅ FIX: Universal Structure Detector + Direct Dexie Injection Engine
+// components/UserCloudBackup.jsx · v5.1 (Exclusive Super Admin Licensing & Dual-Tier Engine)
+// 👑 Super Admin: wcpriyankara@gmail.com has exclusive rights to approve/revoke Pro Cloud Sync
+// 🔒 Gated Firebase Queries: Free users use 0% Firebase Quota (PC IndexedDB + Hard Disk JSON)
+// 🛡️ Bulletproof Restore & 3-Way Independent Viewer (IndexedDB vs Single JSON vs Cloud)
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import localDb, { ensureDbOpen, setupBackupDirectory, restoreFromBackup, getBackupDirHandle } from '@/lib/localDb';
 import { db, auth } from '@/lib/firebase';
-import { collection, query, where, getDocs } from 'firebase/firestore';
+import { 
+  collection, 
+  query, 
+  where, 
+  getDocs, 
+  doc, 
+  setDoc, 
+  deleteDoc, 
+  serverTimestamp 
+} from 'firebase/firestore';
 import { onAuthStateChanged } from 'firebase/auth';
 import { useUserAuth } from '@/context/UserContext';
-import { PlanManager } from '@/lib/planManager';
+import { PlanManager, SUPER_ADMIN_EMAIL } from '@/lib/planManager';
 import { DualStorageManager } from '@/lib/dualStorageManager';
 import {
   SYNC_SCHEMAS,
@@ -35,6 +43,8 @@ const SCHEMAS = [
   { key: 'suppliers', label: '🏭 Suppliers', localTables: ['suppliers', 'vendors'], firestoreCols: ['suppliers', 'vendors'] },
   { key: 'bankAccounts', label: '🏦 Banks', localTables: ['bankAccounts'], firestoreCols: ['bankAccounts'] }
 ];
+
+const MASTER_ADMIN_EMAIL = 'wcpriyankara@gmail.com';
 
 const sanitizeForDexie = (data) => {
   if (!data || typeof data !== 'object') return data;
@@ -67,37 +77,47 @@ export default function UserCloudBackup({ user: propUser }) {
   const [planStatus, setPlanStatus] = useState({ isPaid: false, isCloudEnabled: false, tier: 'FREE_LOCAL_DUAL' });
   const [viewer, setViewer] = useState({ open: false, source: '', category: '', records: [], loading: false, search: '' });
 
+  // 👑 Super Admin Management States
+  const [adminSubs, setAdminSubs] = useState([]);
+  const [adminLoading, setAdminLoading] = useState(false);
+  const [targetEmail, setTargetEmail] = useState('');
+  const [durationMonths, setDurationMonths] = useState('12');
+  const [paymentNote, setPaymentNote] = useState('');
+  const [adminMsg, setAdminMsg] = useState('');
+
   const fileInputRef = useRef(null);
   const isMountedRef = useRef(true);
   const isElectron = typeof window !== 'undefined' && !!window.electronAPI;
 
-  // Real Active User UID
   const cleanUid = String(user?.uid || user?.id || user?.activeUid || auth?.currentUser?.uid || '').trim();
+  const cleanEmail = String(user?.email || auth?.currentUser?.email || '').trim().toLowerCase();
+  const isSuperAdmin = cleanEmail === MASTER_ADMIN_EMAIL.toLowerCase();
 
-  // Load Plan Tier
-  useEffect(() => {
-    const updatePlan = () => {
-      setPlanStatus(PlanManager.getPlanStatus());
-    };
-    updatePlan();
-    window.addEventListener('weerakkodi-plan-changed', updatePlan);
-    return () => window.removeEventListener('weerakkodi-plan-changed', updatePlan);
-  }, []);
-
-  // Auth Listener
+  // 1. Auth Listener & Server-Side Pro Subscription Verification
   useEffect(() => {
     isMountedRef.current = true;
-    const unsub = onAuthStateChanged(auth, (u) => {
+    const unsub = onAuthStateChanged(auth, async (u) => {
       if (isMountedRef.current) {
-        setUser(u || propUser || contextUser || null);
+        const activeUser = u || propUser || contextUser || null;
+        setUser(activeUser);
+
+        if (activeUser) {
+          // Live verification: Is this user approved by wcpriyankara@gmail.com?
+          const verified = await PlanManager.verifyUserSubscription(activeUser);
+          if (isMountedRef.current) setPlanStatus(verified);
+        } else {
+          if (isMountedRef.current) setPlanStatus(PlanManager.getPlanStatus());
+        }
       }
     });
+
     return () => {
       isMountedRef.current = false;
       unsub();
     };
   }, [propUser, contextUser]);
 
+  // Load custom backup path
   useEffect(() => {
     try {
       const s = localStorage.getItem('pos_backup_path');
@@ -105,7 +125,7 @@ export default function UserCloudBackup({ user: propUser }) {
     } catch {}
   }, []);
 
-  // 1. 💻 LOAD INDEXED DB STATS (Local PC Browser)
+  // 2. 💻 LOAD INDEXED DB STATS (Local PC Browser)
   const loadStats = useCallback(async () => {
     try {
       const database = await ensureDbOpen();
@@ -134,11 +154,10 @@ export default function UserCloudBackup({ user: propUser }) {
     }
   }, [cleanUid]);
 
-  // 2. ☁️ LOAD FIREBASE CLOUD COUNTS (Gated for Paid Plan only - Prevents Quota Exhaustion)
+  // 3. ☁️ LOAD FIREBASE CLOUD COUNTS (Strictly Gated for Approved Paid Users only)
   const loadFirebaseCounts = useCallback(async () => {
     const currentPlan = PlanManager.getPlanStatus();
-    // Free plan users do NOT query Firebase, saving 100% of the Spark Plan Quota!
-    if (!currentPlan.isCloudEnabled) {
+    if (!currentPlan.isCloudEnabled && !isSuperAdmin) {
       if (isMountedRef.current) {
         setFirebaseCounts({ _total: 0, _isGated: true });
         setLoadingCloud(false);
@@ -172,9 +191,9 @@ export default function UserCloudBackup({ user: propUser }) {
     } finally {
       if (isMountedRef.current) setLoadingCloud(false);
     }
-  }, [cleanUid]);
+  }, [cleanUid, isSuperAdmin]);
 
-  // 3. 📄 LOAD SINGLE JSON FILE COUNTS (Hard Disk)
+  // 4. 📄 LOAD SINGLE JSON FILE COUNTS (Hard Disk)
   const loadJsonCounts = useCallback(async () => {
     if (!cleanUid) return;
     try {
@@ -196,14 +215,33 @@ export default function UserCloudBackup({ user: propUser }) {
     }
   }, [cleanUid]);
 
-  // Refresh counts on cleanUid change
+  // 5. 👑 SUPER ADMIN: Fetch all subscriptions from Firestore
+  const fetchAdminSubscriptions = useCallback(async () => {
+    if (!isSuperAdmin || !db) return;
+    setAdminLoading(true);
+    try {
+      const snap = await getDocs(collection(db, 'subscriptions'));
+      const list = [];
+      snap.forEach((d) => list.push({ id: d.id, ...d.data() }));
+      if (isMountedRef.current) setAdminSubs(list);
+    } catch (err) {
+      console.error('Error fetching admin subscriptions:', err);
+    } finally {
+      if (isMountedRef.current) setAdminLoading(false);
+    }
+  }, [isSuperAdmin]);
+
+  // Refresh data on auth change
   useEffect(() => {
     loadStats();
     loadFirebaseCounts();
     loadJsonCounts();
-  }, [cleanUid, loadStats, loadFirebaseCounts, loadJsonCounts]);
+    if (isSuperAdmin) {
+      fetchAdminSubscriptions();
+    }
+  }, [cleanUid, isSuperAdmin, loadStats, loadFirebaseCounts, loadJsonCounts, fetchAdminSubscriptions]);
 
-  // Auto-save debounced loop for Single JSON
+  // Auto-save debounced loop for Hard Disk JSON
   useEffect(() => {
     if (!cleanUid) return;
     autoSaveSingleJsonDebounced(cleanUid, user?.email, 1500);
@@ -244,8 +282,8 @@ export default function UserCloudBackup({ user: propUser }) {
         const arr = res?.data?.[key] || [];
         setViewer((v) => ({ ...v, records: Array.isArray(arr) ? arr : [], loading: false }));
       } else if (source === 'cloud') {
-        if (!planStatus.isCloudEnabled) {
-          alert('🔒 Cloud View පහසුකම Paid Cloud Sync Plan (Pro Tier) සඳහා පමණක් සීමා කර ඇත.');
+        if (!planStatus.isCloudEnabled && !isSuperAdmin) {
+          alert('🔒 Cloud View පහසුකම wcpriyankara@gmail.com මඟින් තහවුරු කළ Paid Pro Plan පාරිභෝගිකයන්ට පමණක් විවෘතයි.');
           setViewer((v) => ({ ...v, loading: false }));
           return;
         }
@@ -275,7 +313,7 @@ export default function UserCloudBackup({ user: propUser }) {
     }
   };
 
-  // 🛡️ BULLETPROOF RESTORE: SOLVES "invalid backup file structure"
+  // 🛡️ DIRECT JSON FILE RESTORE
   const handleDirectFileRestore = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -303,7 +341,6 @@ export default function UserCloudBackup({ user: propUser }) {
         throw new Error('තෝරාගත් ගොනුව නිවැරදි JSON ආකෘතියක නැත.');
       }
 
-      // Universal Structure Detector
       let tableSource = null;
       if (raw.data && typeof raw.data === 'object' && !Array.isArray(raw.data)) {
         tableSource = raw.data;
@@ -322,7 +359,6 @@ export default function UserCloudBackup({ user: propUser }) {
       const isolatedData = {};
       let userRecordCount = 0;
 
-      // Extract & Isolate Only Records belonging to Current User
       for (const [tblName, rows] of Object.entries(tableSource)) {
         if (tblName.startsWith('_') || tblName === 'version' || tblName === 'metadata') continue;
         if (Array.isArray(rows)) {
@@ -361,15 +397,12 @@ export default function UserCloudBackup({ user: propUser }) {
       };
 
       let restoreSuccess = false;
-
-      // Method 1: Standard restore
       try {
         restoreSuccess = await restoreFromBackup(standardPayload, cleanUid, { activeUid: cleanUid });
       } catch (backupErr) {
         console.warn('Standard restore failed, activating direct Dexie injection engine:', backupErr);
       }
 
-      // Method 2 (FALLBACK): Direct Dexie Injection (Never Fails)
       if (!restoreSuccess) {
         const database = await ensureDbOpen();
         for (const [tblName, rows] of Object.entries(isolatedData)) {
@@ -387,7 +420,6 @@ export default function UserCloudBackup({ user: propUser }) {
       }
 
       if (restoreSuccess) {
-        // 🔥 Update Both Hard Disk JSON Files (Direct & Master)
         await saveAllRecordsToSingleJson(cleanUid, user?.email);
         await DualStorageManager.syncToMasterDiskJson();
 
@@ -408,10 +440,10 @@ export default function UserCloudBackup({ user: propUser }) {
     }
   };
 
-  // Pull Cloud to PC (Only allowed for Paid Pro Plan)
+  // Pull Cloud to PC (Pro feature)
   const handlePullCloudToPc = async () => {
-    if (!planStatus.isCloudEnabled) {
-      alert('🔒 Cloud Sync පහසුකම Paid Pro Plan සඳහා පමණක් ලබා ගත හැක.\n\nඔබ දැනට Free Plan එකේ සිටින බැවින් පරිගණකයේ IndexedDB සහ Hard Disk Single JSON ගොනුව තුළ දත්ත 100% නොමිලේ සහ ආරක්‍ෂිතව සුරැකේ.');
+    if (!planStatus.isCloudEnabled && !isSuperAdmin) {
+      alert('🔒 Cloud Sync පහසුකම ලබා ගැනීමට කරුණාකර Super Admin (wcpriyankara@gmail.com) අමතා ඔබගේ Pro Subscription එක සක්‍රීය කරගන්න.\n\nFree Plan එකේදී ඔබගේ දත්ත PC IndexedDB සහ Hard Disk JSON File එක තුළ 100% නොමිලේ සහ ආරක්‍ෂිතව සුරැකේ.');
       return;
     }
     if (!window.navigator.onLine) {
@@ -537,13 +569,64 @@ export default function UserCloudBackup({ user: propUser }) {
     }
   };
 
-  const toggleSubscriptionTier = () => {
-    const nextTier = planStatus.isPaid ? 'free' : 'pro';
-    const confirmMsg = nextTier === 'pro' 
-      ? '🚀 Pro Tier (Paid Cloud Sync) සක්‍රීය කිරීමට අවශ්‍යද?' 
-      : '🔒 Free Tier (PC Local Dual-Storage Only) වෙත මාරු වීමට අවශ්‍යද?';
-    if (window.confirm(confirmMsg)) {
-      PlanManager.setPlanTier(nextTier);
+  // User Upgrade Contact Prompt
+  const handleUpgradePrompt = () => {
+    alert(
+      `🔒 PRO CLOUD SYNC සක්‍රීය කරගැනීම:\n\n` +
+      `Firebase Cloud Sync පහසුකම සක්‍රීය කරගැනීමට කරුණාකර Master Admin (${MASTER_ADMIN_EMAIL}) අමතන්න.\n\n` +
+      `ඔබ දැනට Free Plan එකේ සිටින බැවින් ඔබගේ සියලු දත්ත PC IndexedDB සහ Hard Disk Master JSON File එකේ 100% නොමිලේ සුරැකේ.`
+    );
+  };
+
+  // 👑 SUPER ADMIN: Grant Pro License to a Customer
+  const handleAdminGrantPro = async (e) => {
+    e.preventDefault();
+    if (!targetEmail.trim()) {
+      alert('පාරිභෝගිකයාගේ Email ලිපිනය ඇතුළත් කරන්න.');
+      return;
+    }
+
+    const emailKey = targetEmail.trim().toLowerCase();
+    const docId = emailKey.replace(/[^a-zA-Z0-9]/g, '_');
+
+    let validUntilDate = new Date();
+    if (durationMonths === 'lifetime') {
+      validUntilDate = new Date('2099-12-31');
+    } else {
+      validUntilDate.setMonth(validUntilDate.getMonth() + parseInt(durationMonths, 10));
+    }
+
+    try {
+      setAdminMsg('⏳ Pro License සක්‍රීය වෙමින් පවතී...');
+      await setDoc(doc(db, 'subscriptions', docId), {
+        email: emailKey,
+        status: 'active',
+        plan: 'pro_cloud_sync',
+        approvedBy: MASTER_ADMIN_EMAIL,
+        validUntil: validUntilDate.toISOString(),
+        notes: paymentNote.trim() || 'Payment Verified by Admin',
+        updatedAt: serverTimestamp(),
+      });
+
+      setAdminMsg(`✅ සාර්ථකයි! ${emailKey} සඳහා Pro Cloud Sync සක්‍රීය කරන ලදී.`);
+      setTargetEmail('');
+      setPaymentNote('');
+      fetchAdminSubscriptions();
+    } catch (err) {
+      setAdminMsg('❌ දෝෂයකි: ' + err.message);
+    }
+  };
+
+  // 👑 SUPER ADMIN: Revoke Pro License
+  const handleAdminRevokePro = async (subId, email) => {
+    if (!window.confirm(`⚠️ ${email} ගිණුමේ Pro Cloud Sync අයිතිය අහෝසි (Revoke) කිරීමට අවශ්‍යද?`)) return;
+
+    try {
+      await deleteDoc(doc(db, 'subscriptions', subId));
+      alert(`✅ ${email} ගිණුමේ Pro License එක අහෝසි කරන ලදී.`);
+      fetchAdminSubscriptions();
+    } catch (err) {
+      alert('❌ අහෝසි කිරීම අසාර්ථකයි: ' + err.message);
     }
   };
 
@@ -567,22 +650,24 @@ export default function UserCloudBackup({ user: propUser }) {
         <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
           <span style={{ fontSize: '26px' }}>🗄️</span>
           <div>
-            <h2 style={{ margin: 0, fontSize: '18px', fontWeight: '700' }}>Universal Backup - 3 Sources Viewer (v5.0)</h2>
+            <h2 style={{ margin: 0, fontSize: '18px', fontWeight: '700' }}>Universal Backup - 3 Sources Viewer (v5.1)</h2>
             <div style={{ fontSize: '12px', color: '#93c5fd', marginTop: '4px' }}>
               👤 {user?.email || (cleanUid ? cleanUid.slice(0, 8) : 'Not Logged In')}{' '}
               <span style={{ background: cleanUid ? '#059669' : '#ef4444', padding: '2px 6px', borderRadius: '4px', fontSize: '10px', marginLeft: '6px' }}>
                 {cleanUid ? '🔒 Active Tenant' : '⚠️ Offline/Logged Out'}
               </span>
-              <span style={{ background: planStatus.isPaid ? '#0284c7' : '#10b981', padding: '2px 6px', borderRadius: '4px', fontSize: '10px', marginLeft: '6px', fontWeight: 'bold' }}>
-                {planStatus.isPaid ? '☁️ PRO TIER (Cloud Sync)' : '🛡️ FREE TIER (100% PC Dual-Storage)'}
+              <span style={{ background: (planStatus.isPaid || isSuperAdmin) ? '#0284c7' : '#10b981', padding: '2px 6px', borderRadius: '4px', fontSize: '10px', marginLeft: '6px', fontWeight: 'bold' }}>
+                {(planStatus.isPaid || isSuperAdmin) ? '☁️ PRO TIER (Cloud Sync Active)' : '🛡️ FREE TIER (100% PC Dual-Storage)'}
               </span>
             </div>
           </div>
         </div>
         <div style={{ display: 'flex', gap: '8px' }}>
-          <button onClick={toggleSubscriptionTier} style={{ padding: '6px 12px', background: planStatus.isPaid ? '#475569' : '#0284c7', color: '#fff', border: 'none', borderRadius: '6px', fontSize: '11px', fontWeight: 'bold', cursor: 'pointer' }}>
-            {planStatus.isPaid ? 'Switch to Free' : '⚡ Upgrade to Pro'}
-          </button>
+          {!(planStatus.isPaid || isSuperAdmin) && (
+            <button onClick={handleUpgradePrompt} style={{ padding: '6px 14px', background: '#eab308', color: '#000', border: 'none', borderRadius: '6px', fontSize: '12px', fontWeight: 'bold', cursor: 'pointer' }}>
+              ⚡ Upgrade to Pro
+            </button>
+          )}
           <button onClick={() => { loadStats(); loadFirebaseCounts(); loadJsonCounts(); }} style={{ padding: '6px 14px', background: '#38bdf8', color: '#000', border: 'none', borderRadius: '6px', fontSize: '12px', fontWeight: 'bold', cursor: 'pointer' }}>
             🔄 Refresh All 3
           </button>
@@ -637,26 +722,26 @@ export default function UserCloudBackup({ user: propUser }) {
           </div>
         </div>
 
-        {/* Column 3: Firebase Cloud (Paid Subscription Feature) */}
-        <div style={{ background: 'rgba(255,255,255,0.08)', borderRadius: '12px', padding: '16px', border: `1px solid ${planStatus.isCloudEnabled ? 'rgba(34,197,94,0.4)' : 'rgba(148,163,184,0.3)'}` }}>
+        {/* Column 3: Firebase Cloud (Gated by wcpriyankara@gmail.com) */}
+        <div style={{ background: 'rgba(255,255,255,0.08)', borderRadius: '12px', padding: '16px', border: `1px solid ${(planStatus.isCloudEnabled || isSuperAdmin) ? 'rgba(34,197,94,0.4)' : 'rgba(148,163,184,0.3)'}` }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '10px' }}>
-            <span style={{ fontWeight: '700', color: planStatus.isCloudEnabled ? '#22c55e' : '#94a3b8', fontSize: '14px' }}>
-              ☁️ 3. Firebase Cloud {planStatus.isCloudEnabled ? '(Pro)' : '(Locked)'}
+            <span style={{ fontWeight: '700', color: (planStatus.isCloudEnabled || isSuperAdmin) ? '#22c55e' : '#94a3b8', fontSize: '14px' }}>
+              ☁️ 3. Firebase Cloud {(planStatus.isCloudEnabled || isSuperAdmin) ? '(Pro Active)' : '(Locked)'}
             </span>
-            <strong style={{ color: planStatus.isCloudEnabled ? '#22c55e' : '#94a3b8' }}>
-              {!planStatus.isCloudEnabled ? '🔒 OFF' : loadingCloud ? '⏳' : `${firebaseCounts?._total || 0}`}
+            <strong style={{ color: (planStatus.isCloudEnabled || isSuperAdmin) ? '#22c55e' : '#94a3b8' }}>
+              {!(planStatus.isCloudEnabled || isSuperAdmin) ? '🔒 OFF' : loadingCloud ? '⏳' : `${firebaseCounts?._total || 0}`}
             </strong>
           </div>
           <div style={{ fontSize: '12px', color: '#cbd5e1' }}>
-            {!planStatus.isCloudEnabled ? (
+            {!(planStatus.isCloudEnabled || isSuperAdmin) ? (
               <div style={{ padding: '20px 10px', textAlign: 'center', color: '#94a3b8' }}>
                 <div style={{ fontSize: '24px', marginBottom: '8px' }}>🔒</div>
                 <strong>Free Tier Active</strong>
                 <p style={{ fontSize: '11px', margin: '6px 0 12px' }}>
-                  Cloud Sync සක්‍රීය වන්නේ Pro Plan සඳහා පමණි. ඔබගේ දත්ත PC IndexedDB &amp; Hard Disk JSON හි සුරැකේ.
+                  Cloud Sync සක්‍රීය වන්නේ Admin අනුමත Pro Users සඳහා පමණි. දත්ත පරිගණකයේ IndexedDB සහ Single JSON ගොනුවේ සුරැකේ.
                 </p>
-                <button onClick={toggleSubscriptionTier} style={{ padding: '6px 12px', background: '#0284c7', color: '#fff', border: 'none', borderRadius: '6px', fontSize: '11px', fontWeight: 'bold', cursor: 'pointer' }}>
-                  ⚡ Activate Pro
+                <button onClick={handleUpgradePrompt} style={{ padding: '6px 12px', background: '#0284c7', color: '#fff', border: 'none', borderRadius: '6px', fontSize: '11px', fontWeight: 'bold', cursor: 'pointer' }}>
+                  ⚡ Activate Pro License
                 </button>
               </div>
             ) : (
@@ -678,8 +763,21 @@ export default function UserCloudBackup({ user: propUser }) {
 
       {/* Main Buttons */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '12px', marginBottom: '16px' }}>
-        <button onClick={handlePullCloudToPc} disabled={pulling || !cleanUid} style={{ padding: '14px', borderRadius: '10px', border: 'none', background: planStatus.isCloudEnabled ? '#0284c7' : '#475569', color: 'white', fontWeight: '700', fontSize: '14px', cursor: planStatus.isCloudEnabled ? 'pointer' : 'not-allowed' }}>
-          {pulling ? '⏳ බාගත වෙමින්...' : planStatus.isCloudEnabled ? '☁️ ➔ 💻 Pull Cloud to PC + JSON' : '🔒 Pull Cloud (Pro Feature)'}
+        <button 
+          onClick={handlePullCloudToPc} 
+          disabled={pulling || !cleanUid} 
+          style={{ 
+            padding: '14px', 
+            borderRadius: '10px', 
+            border: 'none', 
+            background: (planStatus.isCloudEnabled || isSuperAdmin) ? '#0284c7' : '#475569', 
+            color: 'white', 
+            fontWeight: '700', 
+            fontSize: '14px', 
+            cursor: (planStatus.isCloudEnabled || isSuperAdmin) ? 'pointer' : 'not-allowed' 
+          }}
+        >
+          {pulling ? '⏳ බාගත වෙමින්...' : (planStatus.isCloudEnabled || isSuperAdmin) ? '☁️ ➔ 💻 Pull Cloud to PC + JSON' : '🔒 Pull Cloud (Pro Only)'}
         </button>
         <button onClick={handleSaveSingleJsonNow} disabled={savingJson || !cleanUid} style={{ padding: '14px', borderRadius: '10px', border: 'none', background: '#d97706', color: 'white', fontWeight: '700', fontSize: '14px', cursor: 'pointer' }}>
           {savingJson ? '⏳ Saving...' : '📄 Save ALL to Single JSON NOW'}
@@ -705,6 +803,129 @@ export default function UserCloudBackup({ user: propUser }) {
       {statusMessage && (
         <div style={{ marginTop: '12px', padding: '10px 14px', background: status === 'error' ? 'rgba(239,68,68,0.2)' : 'rgba(16,185,129,0.2)', border: `1px solid ${status === 'error' ? '#ef4444' : '#10b981'}`, borderRadius: '8px', fontSize: '13px' }}>
           {statusMessage}
+        </div>
+      )}
+
+      {/* ════════════════════════════════════════════════════════════════════════ */}
+      {/* 👑 EXCLUSIVE SUPER ADMIN CONSOLE — wcpriyankara@gmail.com හට පමණක් පෙනේ */}
+      {/* ════════════════════════════════════════════════════════════════════════ */}
+      {isSuperAdmin && (
+        <div style={{ marginTop: '24px', background: 'linear-gradient(135deg, #0f172a 0%, #1e293b 100%)', border: '2px solid #38bdf8', borderRadius: '16px', padding: '24px', color: '#fff' }}>
+          
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid rgba(56,189,248,0.3)', paddingBottom: '14px', marginBottom: '18px' }}>
+            <div>
+              <h3 style={{ margin: 0, fontSize: '18px', color: '#38bdf8', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                👑 Super Admin Pro Licensing Console
+              </h3>
+              <span style={{ fontSize: '12px', color: '#94a3b8' }}>
+                Logged as Master Admin: <strong>{MASTER_ADMIN_EMAIL}</strong>
+              </span>
+            </div>
+            <button onClick={fetchAdminSubscriptions} style={{ padding: '6px 14px', background: '#38bdf8', color: '#000', border: 'none', borderRadius: '6px', fontSize: '12px', fontWeight: 'bold', cursor: 'pointer' }}>
+              🔄 Refresh Users ({adminSubs.length})
+            </button>
+          </div>
+
+          {/* Form to Grant Pro */}
+          <form onSubmit={handleAdminGrantPro} style={{ background: 'rgba(255,255,255,0.05)', padding: '16px', borderRadius: '12px', marginBottom: '20px' }}>
+            <h4 style={{ margin: '0 0 12px 0', fontSize: '14px', color: '#fbbf24' }}>
+              ➕ නව පාරිභෝගිකයෙකුට Cloud Sync (Pro) සක්‍රීය කරන්න:
+            </h4>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '12px', marginBottom: '12px' }}>
+              <div>
+                <label style={{ fontSize: '11px', color: '#cbd5e1' }}>User Email (අනිවාර්යයි)*</label>
+                <input
+                  type="email"
+                  required
+                  placeholder="customer@gmail.com"
+                  value={targetEmail}
+                  onChange={(e) => setTargetEmail(e.target.value)}
+                  style={{ width: '100%', padding: '8px 10px', borderRadius: '6px', border: '1px solid #475569', background: '#0f172a', color: '#fff', boxSizing: 'border-box' }}
+                />
+              </div>
+              <div>
+                <label style={{ fontSize: '11px', color: '#cbd5e1' }}>Duration (වලංගු කාලය)</label>
+                <select
+                  value={durationMonths}
+                  onChange={(e) => setDurationMonths(e.target.value)}
+                  style={{ width: '100%', padding: '8px 10px', borderRadius: '6px', border: '1px solid #475569', background: '#0f172a', color: '#fff', boxSizing: 'border-box' }}
+                >
+                  <option value="1">මාස 1 (1 Month)</option>
+                  <option value="3">මාස 3 (3 Months)</option>
+                  <option value="6">මාස 6 (6 Months)</option>
+                  <option value="12">වසර 1 (1 Year - Standard)</option>
+                  <option value="lifetime">Lifetime (සදාකාලික)</option>
+                </select>
+              </div>
+              <div>
+                <label style={{ fontSize: '11px', color: '#cbd5e1' }}>Payment / Slip Reference</label>
+                <input
+                  type="text"
+                  placeholder="Slip #00124"
+                  value={paymentNote}
+                  onChange={(e) => setPaymentNote(e.target.value)}
+                  style={{ width: '100%', padding: '8px 10px', borderRadius: '6px', border: '1px solid #475569', background: '#0f172a', color: '#fff', boxSizing: 'border-box' }}
+                />
+              </div>
+            </div>
+            <button type="submit" style={{ padding: '10px 20px', background: '#22c55e', color: '#000', border: 'none', borderRadius: '8px', fontWeight: 'bold', fontSize: '13px', cursor: 'pointer' }}>
+              ⚡ Activate Pro Cloud Sync
+            </button>
+          </form>
+
+          {adminMsg && (
+            <div style={{ marginBottom: '16px', padding: '10px', background: adminMsg.startsWith('✅') ? 'rgba(34,197,94,0.2)' : 'rgba(239,68,68,0.2)', border: '1px solid #334155', borderRadius: '8px', fontSize: '12px' }}>
+              {adminMsg}
+            </div>
+          )}
+
+          {/* Subscribed Customers Table */}
+          <h4 style={{ margin: '0 0 10px 0', fontSize: '14px', color: '#38bdf8' }}>
+            📋 Pro License ලබාදී ඇති පාරිභෝගිකයන්:
+          </h4>
+          <div style={{ overflowX: 'auto' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px' }}>
+              <thead>
+                <tr style={{ background: '#1e293b', textAlign: 'left', color: '#94a3b8' }}>
+                  <th style={{ padding: '8px' }}>User Email</th>
+                  <th style={{ padding: '8px' }}>Status</th>
+                  <th style={{ padding: '8px' }}>Valid Until</th>
+                  <th style={{ padding: '8px' }}>Payment Reference</th>
+                  <th style={{ padding: '8px' }}>Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {adminLoading ? (
+                  <tr><td colSpan={5} style={{ padding: '16px', textAlign: 'center' }}>⏳ Loading Pro Users...</td></tr>
+                ) : adminSubs.length === 0 ? (
+                  <tr><td colSpan={5} style={{ padding: '16px', textAlign: 'center', color: '#94a3b8' }}>දැනට කිසිදු Pro පාරිභෝගිකයෙකු නැත.</td></tr>
+                ) : (
+                  adminSubs.map((s) => {
+                    const isExpired = s.validUntil && new Date(s.validUntil) < new Date();
+                    return (
+                      <tr key={s.id} style={{ borderBottom: '1px solid rgba(255,255,255,0.06)' }}>
+                        <td style={{ padding: '8px', fontWeight: 'bold' }}>{s.email}</td>
+                        <td style={{ padding: '8px' }}>
+                          <span style={{ padding: '2px 8px', borderRadius: '4px', fontSize: '10px', background: isExpired ? '#ef4444' : '#22c55e', color: isExpired ? '#fff' : '#000', fontWeight: 'bold' }}>
+                            {isExpired ? 'EXPIRED' : 'ACTIVE PRO'}
+                          </span>
+                        </td>
+                        <td style={{ padding: '8px', color: '#fbbf24' }}>
+                          {s.validUntil ? new Date(s.validUntil).toLocaleDateString('si-LK') : 'Lifetime'}
+                        </td>
+                        <td style={{ padding: '8px', color: '#cbd5e1' }}>{s.notes || '-'}</td>
+                        <td style={{ padding: '8px' }}>
+                          <button onClick={() => handleAdminRevokePro(s.id, s.email)} style={{ background: '#ef4444', color: '#fff', border: 'none', padding: '4px 8px', borderRadius: '4px', fontSize: '11px', cursor: 'pointer', fontWeight: 'bold' }}>
+                            Revoke ✖
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
 
