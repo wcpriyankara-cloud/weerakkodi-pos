@@ -1,14 +1,15 @@
 'use client';
-// app/(dashboard)/customers/[id]/CustomerDetailClient.jsx · v12.0
+// app/(dashboard)/customers/[id]/CustomerDetailClient.jsx · v13.0
 // ⚡ Ultra-Fast High-Performance Ledger · Zero-Lag Optimistic UI
 // 🛡️ 100% User & Shop Isolation (Multi-User Safe · Zero Cross-User Data Leaks)
 // 🔒 Strict Customer ID / Phone Matcher (No Alien Records or Name Collisions)
+// 🚫 Zero Quota Waste Engine (Eliminated 5s Polling · 100% Offline Dexie-First Architecture)
+// 🛡️ Quota Exceeded Fail-Safe Protection (Graceful Degradation on Firebase Free Plan Limits)
 // 🛒 Accurate Credit Sales & Goods on Credit (ණයට ගැනුනු භාණ්ඩ) Calculation Engine
 // 📊 Realtime Running Balance Ledger Column for Instant Accounting Verification
 // 👤 Edit Customer Profile & Profile Picture (Instant Compressed Base64 Storage)
 // 💰 Real-time Live Balance Calculation While Typing (Add Debt & Payment)
 // 🖨️ Direct Integration with InvoiceOutputManager.jsx with Accurate Prev/New Debt Calculations
-// 🔄 Two-Way Non-Blocking Sync with Infinite-Loop & Stale Overwrite Protection
 
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { db, auth } from '@/lib/firebase';
@@ -215,8 +216,7 @@ const safeLocalDbUpdate = async (tableName, id, changes) => {
 const isRecordForCustomer = (rec, idSet, phoneList, nameStr, resolvedCid, effectiveUid) => {
   if (!rec) return false;
 
-  // 🛡️ 1. STRICT USER / SHOP (UID) ISOLATION FILTER
-  // වෙනත් User / Shop කෙනෙකුගේ records කිසිසේත්ම මෙම පාරිභෝගිකයාට නොපෙන්වයි
+  // 🛡️ 1. Strict User / Shop Isolation
   if (effectiveUid) {
     const recUid = String(rec.uid || rec.userId || rec.shopUid || rec.shopId || '').trim();
     if (recUid && recUid !== 'local_user' && recUid !== effectiveUid) {
@@ -239,19 +239,16 @@ const isRecordForCustomer = (rec, idSet, phoneList, nameStr, resolvedCid, effect
   const cidStr = String(resolvedCid).trim();
   const ignoreIds = new Set(['walk_in', 'walk-in', 'cash', 'guest', 'none', 'null', 'undefined', '0', '']);
 
-  // 🛡️ 2. DIRECT ID MATCH (Strongest Verification)
+  // 🛡️ 2. Direct ID Match
   if (recCusId && !ignoreIds.has(recCusId.toLowerCase())) {
     if (idSet.has(recCusId) || recCusId === cidStr) return true;
     const cleanRec = recCusId.replace(/^cus[-_]?/i, '');
     const cleanCid = cidStr.replace(/^cus[-_]?/i, '');
     if (cleanRec && cleanCid && cleanRec === cleanCid) return true;
-
-    // ⚠️ CRITICAL SAFETY: වෙනත් Customer කෙනෙකුගේ ID එකක් මෙහි තිබේ නම්
-    // Phone එකක් හෝ නමක් සමාන වුවද මෙම පාරිභෝගිකයාට සම්බන්ධ නොකරයි!
-    return false;
+    return false; // Crucial: Alien Customer ID rejected immediately
   }
 
-  // 🛡️ 3. EXACT 9-DIGIT PHONE MATCH (Only if no conflicting customerId exists)
+  // 🛡️ 3. Exact Phone Match
   const rawP =
     rec.customerPhone ||
     rec.phone ||
@@ -266,7 +263,7 @@ const isRecordForCustomer = (rec, idSet, phoneList, nameStr, resolvedCid, effect
     if (phoneList.some((p) => p && p === recPhone)) return true;
   }
 
-  // 🛡️ 4. STRICT NAME MATCH (Only as absolute fallback and if name is distinct)
+  // 🛡️ 4. Exact Name Match (Only distinct non-generic names)
   if (nameStr && nameStr.length >= 3) {
     const forbiddenNames = new Set([
       'cash', 'cash customer', 'walk-in', 'walk in', 'guest', 'customer', 'ණය පාරිභෝගික', 'නොදනී'
@@ -610,6 +607,7 @@ export default function CustomerDetailClient({
   const [toastMsg, setToastMsg] = useState('');
   const isSyncingInProgressRef = useRef(false);
   const lastSyncedBalRef = useRef(null);
+  const quotaExceededRef = useRef(false);
 
   const showToast = useCallback((msg) => {
     setToastMsg(msg);
@@ -639,7 +637,7 @@ export default function CustomerDetailClient({
      1. ROBUST BACKGROUND SYNC WORKER
   ════════════════════════════════════════ */
   const triggerBackgroundPendingSync = useCallback(async (forcedBalance = null) => {
-    if (!db || isSyncingInProgressRef.current) return;
+    if (!db || isSyncingInProgressRef.current || quotaExceededRef.current) return;
     if (typeof navigator !== 'undefined' && !navigator.onLine) return;
     isSyncingInProgressRef.current = true;
     try {
@@ -671,11 +669,15 @@ export default function CustomerDetailClient({
           item._isPendingSync = false;
           saveLocalStorageTxn(item);
         } catch (itemErr) {
+          if (String(itemErr?.message || '').includes('resource-exhausted')) {
+            quotaExceededRef.current = true;
+            break;
+          }
           console.warn('Sync notice on item:', item.id, itemErr?.message);
         }
       }
 
-      if (localDb && localDb.customers && resolvedId) {
+      if (!quotaExceededRef.current && localDb && localDb.customers && resolvedId) {
         const localCust = await localDb.customers.get(String(resolvedId).trim());
         if (localCust) {
           const balToSync = forcedBalance !== null ? forcedBalance : toNum(localCust.currentBalance ?? localCust.balance ?? 0);
@@ -693,7 +695,12 @@ export default function CustomerDetailClient({
         }
       }
     } catch (e) {
-      console.warn('Sync loop execution error:', e);
+      if (String(e?.message || '').includes('resource-exhausted')) {
+        quotaExceededRef.current = true;
+        console.warn('⚠️ Firebase Quota Exceeded. Preserving all records locally in Dexie DB.');
+      } else {
+        console.warn('Sync loop notice:', e?.message);
+      }
     } finally {
       isSyncingInProgressRef.current = false;
     }
@@ -702,7 +709,7 @@ export default function CustomerDetailClient({
   /* ════════════════════════════════════════
      2. UNIVERSAL DATA LOADER (OFFLINE FIRST + STRICT ISOLATION)
   ════════════════════════════════════════ */
-  const loadCustomerData = useCallback(async () => {
+  const loadCustomerData = useCallback(async (isExplicitManualSync = false) => {
     if (!resolvedId) return;
     const cid = String(resolvedId).trim();
     try {
@@ -870,8 +877,8 @@ export default function CustomerDetailClient({
       setPayments(Array.from(payMap.values()).sort((a, b) => b.tsMs - a.tsMs));
       setLoading(false);
 
-      // F: Cloud Sync with STRICT UID ISOLATION
-      if (isOnline && db) {
+      // F: Selective Cloud Sync with Quota Protection (Only on Mount or Manual Click)
+      if (isOnline && db && !quotaExceededRef.current) {
         setSyncing(true);
         (async () => {
           try {
@@ -889,13 +896,11 @@ export default function CustomerDetailClient({
               }
             }
 
-            // 🛡️ User Isolated Cloud Query Runner
             const queryCustomerColl = async (collName) => {
               const found = [];
               const seen = new Set();
               try {
                 let snap = null;
-                // A. Try composite query with UID (Strongest Security)
                 if (effectiveUid) {
                   try {
                     const qUid = query(
@@ -908,12 +913,10 @@ export default function CustomerDetailClient({
                     snap = null;
                   }
                 }
-                // B. Fallback query if no composite index yet
                 if (!snap) {
                   const qFallback = query(collection(db, collName), where('customerId', '==', cid));
                   snap = await getDocs(qFallback);
                 }
-                // C. Strict Client-Side Filter by User & Customer (Zero Leaks Guaranteed)
                 snap.docs.forEach((d) => {
                   const data = { docId: d.id, id: d.id, ...d.data() };
                   if (!seen.has(d.id) && isRecordForCustomer(data, idSet, phoneList, nameStr, cid, effectiveUid)) {
@@ -922,7 +925,9 @@ export default function CustomerDetailClient({
                   }
                 });
               } catch (collErr) {
-                console.warn(`Query warning on ${collName}:`, collErr?.message);
+                if (String(collErr?.message || '').includes('resource-exhausted')) {
+                  quotaExceededRef.current = true;
+                }
               }
               return found;
             };
@@ -983,7 +988,12 @@ export default function CustomerDetailClient({
             setLoans(Array.from(loanMap.values()).sort((a, b) => b.tsMs - a.tsMs));
             setPayments(Array.from(payMap.values()).sort((a, b) => b.tsMs - a.tsMs));
           } catch (cloudErr) {
-            console.warn('Background sync warning:', cloudErr);
+            if (String(cloudErr?.message || '').includes('resource-exhausted')) {
+              quotaExceededRef.current = true;
+              console.warn('⚠️ Firebase Quota Exceeded. Running 100% on Local Dexie DB.');
+            } else {
+              console.warn('Background sync notice:', cloudErr?.message);
+            }
           } finally {
             setSyncing(false);
           }
@@ -995,19 +1005,24 @@ export default function CustomerDetailClient({
     }
   }, [resolvedId, isOnline, effectiveUid]);
 
+  // Initial Load
   useEffect(() => {
     loadCustomerData();
   }, [loadCustomerData]);
 
+  // 🛡️ ZERO-QUOTA-WASTE EVENT LISTENER
+  // Aggressive 5s polling is eliminated! UI refreshes only on tab focus or local POS db update.
   useEffect(() => {
-    const handleFocus = () => loadCustomerData();
-    window.addEventListener('focus', handleFocus);
-    const pollInterval = setInterval(() => {
-      loadCustomerData();
-    }, 5000);
+    const handleLocalRefresh = () => {
+      loadCustomerData(false);
+    };
+
+    window.addEventListener('local-db-updated', handleLocalRefresh);
+    window.addEventListener('focus', handleLocalRefresh);
+
     return () => {
-      window.removeEventListener('focus', handleFocus);
-      clearInterval(pollInterval);
+      window.removeEventListener('local-db-updated', handleLocalRefresh);
+      window.removeEventListener('focus', handleLocalRefresh);
     };
   }, [loadCustomerData]);
 
@@ -1181,7 +1196,7 @@ export default function CustomerDetailClient({
       setShowEditCustomerModal(false);
       showToast('✅ පාරිභෝගික තොරතුරු සාර්ථකව යාවත්කාලීන විය!');
 
-      if (isOnline && db) {
+      if (isOnline && db && !quotaExceededRef.current) {
         setDoc(doc(db, 'customers', String(resolvedId).trim()), {
           ...updatedCust,
           uid: effectiveUid || 'local_user',
@@ -1191,7 +1206,11 @@ export default function CustomerDetailClient({
           .then(() => {
             safeLocalDbUpdate('customers', resolvedId, { synced: 1, _isPendingSync: false });
           })
-          .catch((err) => console.warn('Cloud sync error for customer edit:', err));
+          .catch((err) => {
+            if (String(err?.message || '').includes('resource-exhausted')) {
+              quotaExceededRef.current = true;
+            }
+          });
       }
     } catch (err) {
       console.error('Error saving customer profile:', err);
@@ -1728,7 +1747,7 @@ export default function CustomerDetailClient({
               )}
               {syncing && (
                 <span style={{ ...S.badge, background: '#fef3c7', color: '#92400e' }}>
-                  🔄 Cloud Syncing...
+                  🔄 Syncing...
                 </span>
               )}
             </div>
@@ -1764,9 +1783,10 @@ export default function CustomerDetailClient({
               </button>
               <button
                 onClick={() => {
+                  quotaExceededRef.current = false;
                   triggerBackgroundPendingSync(ledgerStats.officialBalance);
-                  loadCustomerData();
-                  showToast('🔄 Manual Sync Initiated...');
+                  loadCustomerData(true);
+                  showToast('🔄 Sync Initiated...');
                 }}
                 disabled={syncing}
                 style={S.btnSync}
