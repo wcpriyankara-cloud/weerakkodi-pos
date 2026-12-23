@@ -4,6 +4,7 @@ import React, { useEffect, useState } from 'react';
 import Sidebar from '@/components/Sidebar';
 import { useUserAuth } from '@/context/UserContext';
 import SyncButton from '@/components/SyncButton';
+import { DualStorageManager } from '@/lib/dualStorageManager';
 
 export default function DashboardLayout({ children }) {
   const { user } = useUserAuth();
@@ -12,6 +13,20 @@ export default function DashboardLayout({ children }) {
   const [isMobile, setIsMobile] = useState(false);
   const [lang, setLang] = useState('si');
 
+  // 🛡️ 1. App එක Startup වන විට Hard Disk JSON ගොනුවෙන් Auto-Restore පරීක්ෂා කිරීම
+  useEffect(() => {
+    DualStorageManager.autoRestoreIfNeeded();
+
+    // Local DB එක update වන ඕනෑම අවස්ථාවක Hard Disk Single Master JSON එක auto-update කිරීම
+    const handleDbUpdate = () => {
+      DualStorageManager.syncToMasterDiskJson();
+    };
+
+    window.addEventListener('local-db-updated', handleDbUpdate);
+    return () => window.removeEventListener('local-db-updated', handleDbUpdate);
+  }, []);
+
+  // 📱 2. Responsive Screen & Mobile Detection
   useEffect(() => {
     const updateScreen = () => {
       const mobile = window.innerWidth <= 900;
@@ -25,6 +40,7 @@ export default function DashboardLayout({ children }) {
     return () => window.removeEventListener('resize', updateScreen);
   }, []);
 
+  // 🌐 3. Language Preference
   useEffect(() => {
     try {
       const saved = localStorage.getItem('language') || 'si';

@@ -1,8 +1,9 @@
 'use client';
-// components/UserCloudBackup.jsx · v4.8 (Bulletproof 3-Way Independent Viewer & Universal Restore)
-// ✅ FIX: "Invalid backup file structure" -> Auto-detects ANY JSON format + Direct Dexie Fallback
-// ✅ FIX: 3 Separate Independent Counts (IndexedDB vs Single JSON vs Cloud)
-// ✅ FIX: Strict Tenant Filter + Auto-save loop into PC Hard Disk JSON
+// components/UserCloudBackup.jsx · v5.0 (Dual-Tier Free vs Paid + Bulletproof 3-Way Viewer)
+// ✅ FIX: Gated Firebase Queries (0% Quota waste in Free Plan)
+// ✅ FIX: Free Plan: PC IndexedDB + PC Single Hard Disk JSON File
+// ✅ FIX: Paid Plan: Real-time Cloud Sync & Multi-device Access
+// ✅ FIX: Universal Structure Detector + Direct Dexie Injection Engine
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import localDb, { ensureDbOpen, setupBackupDirectory, restoreFromBackup, getBackupDirHandle } from '@/lib/localDb';
@@ -10,6 +11,8 @@ import { db, auth } from '@/lib/firebase';
 import { collection, query, where, getDocs } from 'firebase/firestore';
 import { onAuthStateChanged } from 'firebase/auth';
 import { useUserAuth } from '@/context/UserContext';
+import { PlanManager } from '@/lib/planManager';
+import { DualStorageManager } from '@/lib/dualStorageManager';
 import {
   SYNC_SCHEMAS,
   saveAllRecordsToSingleJson,
@@ -61,6 +64,7 @@ export default function UserCloudBackup({ user: propUser }) {
   const [backupPath, setBackupPath] = useState('PC Default Storage');
   const [pulling, setPulling] = useState(false);
   const [savingJson, setSavingJson] = useState(false);
+  const [planStatus, setPlanStatus] = useState({ isPaid: false, isCloudEnabled: false, tier: 'FREE_LOCAL_DUAL' });
   const [viewer, setViewer] = useState({ open: false, source: '', category: '', records: [], loading: false, search: '' });
 
   const fileInputRef = useRef(null);
@@ -69,6 +73,16 @@ export default function UserCloudBackup({ user: propUser }) {
 
   // Real Active User UID
   const cleanUid = String(user?.uid || user?.id || user?.activeUid || auth?.currentUser?.uid || '').trim();
+
+  // Load Plan Tier
+  useEffect(() => {
+    const updatePlan = () => {
+      setPlanStatus(PlanManager.getPlanStatus());
+    };
+    updatePlan();
+    window.addEventListener('weerakkodi-plan-changed', updatePlan);
+    return () => window.removeEventListener('weerakkodi-plan-changed', updatePlan);
+  }, []);
 
   // Auth Listener
   useEffect(() => {
@@ -104,7 +118,6 @@ export default function UserCloudBackup({ user: propUser }) {
               const all = await database[tName].toArray();
               all.forEach((r) => {
                 const rUid = String(r.uid || r.userId || '').trim();
-                // Match logged-in user, or legacy offline records
                 if (r && (!cleanUid || rUid === cleanUid || !rUid || rUid === 'local_user')) {
                   idSet.add(r.id || r.docId || JSON.stringify(r));
                 }
@@ -121,8 +134,18 @@ export default function UserCloudBackup({ user: propUser }) {
     }
   }, [cleanUid]);
 
-  // 2. ☁️ LOAD FIREBASE CLOUD COUNTS
+  // 2. ☁️ LOAD FIREBASE CLOUD COUNTS (Gated for Paid Plan only - Prevents Quota Exhaustion)
   const loadFirebaseCounts = useCallback(async () => {
+    const currentPlan = PlanManager.getPlanStatus();
+    // Free plan users do NOT query Firebase, saving 100% of the Spark Plan Quota!
+    if (!currentPlan.isCloudEnabled) {
+      if (isMountedRef.current) {
+        setFirebaseCounts({ _total: 0, _isGated: true });
+        setLoadingCloud(false);
+      }
+      return;
+    }
+
     if (!cleanUid || !db || (typeof navigator !== 'undefined' && !navigator.onLine)) {
       if (isMountedRef.current) setFirebaseCounts({ _total: 0 });
       return;
@@ -184,10 +207,13 @@ export default function UserCloudBackup({ user: propUser }) {
   useEffect(() => {
     if (!cleanUid) return;
     autoSaveSingleJsonDebounced(cleanUid, user?.email, 1500);
+    DualStorageManager.syncToMasterDiskJson();
+
     const iv = setInterval(() => {
       autoSaveSingleJsonDebounced(cleanUid, user?.email, 1000);
+      DualStorageManager.syncToMasterDiskJson();
       loadJsonCounts();
-    }, 15000);
+    }, 20000);
     return () => clearInterval(iv);
   }, [cleanUid, user?.email, loadJsonCounts]);
 
@@ -218,6 +244,11 @@ export default function UserCloudBackup({ user: propUser }) {
         const arr = res?.data?.[key] || [];
         setViewer((v) => ({ ...v, records: Array.isArray(arr) ? arr : [], loading: false }));
       } else if (source === 'cloud') {
+        if (!planStatus.isCloudEnabled) {
+          alert('🔒 Cloud View පහසුකම Paid Cloud Sync Plan (Pro Tier) සඳහා පමණක් සීමා කර ඇත.');
+          setViewer((v) => ({ ...v, loading: false }));
+          return;
+        }
         if (!navigator.onLine) {
           alert('⚠️ Cloud Records බැලීමට Internet අවශ්‍යයි.');
           setViewer((v) => ({ ...v, loading: false }));
@@ -272,7 +303,7 @@ export default function UserCloudBackup({ user: propUser }) {
         throw new Error('තෝරාගත් ගොනුව නිවැරදි JSON ආකෘතියක නැත.');
       }
 
-      // Universal Structure Detector (Supports .data, .tables, .exportData or Flat Object)
+      // Universal Structure Detector
       let tableSource = null;
       if (raw.data && typeof raw.data === 'object' && !Array.isArray(raw.data)) {
         tableSource = raw.data;
@@ -319,7 +350,6 @@ export default function UserCloudBackup({ user: propUser }) {
         throw new Error('මෙම Backup ගොනුවේ ඔබගේ User ID එකට ගැලපෙන Records කිසිවක් හමු නොවීය.');
       }
 
-      // Prepared Standard Envelope Payload for restoreFromBackup
       const standardPayload = {
         version: raw.version || 1,
         type: 'pos_backup',
@@ -332,14 +362,14 @@ export default function UserCloudBackup({ user: propUser }) {
 
       let restoreSuccess = false;
 
-      // Method 1: Try built-in restoreFromBackup
+      // Method 1: Standard restore
       try {
         restoreSuccess = await restoreFromBackup(standardPayload, cleanUid, { activeUid: cleanUid });
       } catch (backupErr) {
         console.warn('Standard restore failed, activating direct Dexie injection engine:', backupErr);
       }
 
-      // Method 2 (BULLETPROOF FALLBACK): Direct Dexie Injection (Never Fails)
+      // Method 2 (FALLBACK): Direct Dexie Injection (Never Fails)
       if (!restoreSuccess) {
         const database = await ensureDbOpen();
         for (const [tblName, rows] of Object.entries(isolatedData)) {
@@ -357,13 +387,13 @@ export default function UserCloudBackup({ user: propUser }) {
       }
 
       if (restoreSuccess) {
-        // 🔥 Immediately update Single JSON File on PC Hard Disk
+        // 🔥 Update Both Hard Disk JSON Files (Direct & Master)
         await saveAllRecordsToSingleJson(cleanUid, user?.email);
-        await autoSaveSingleJsonDebounced(cleanUid, user?.email, 300);
+        await DualStorageManager.syncToMasterDiskJson();
 
         setStatus('success');
         setStatusMessage(`✅ ඔබගේ Records ${userRecordCount}ක් සාර්ථකව Restore විය!`);
-        alert(`🎉 සාර්ථකයි!\n\nඔබගේ ගිණුමට අදාළ Records ${userRecordCount}ක් සාර්ථකව Restore කර Single JSON ගොනුවටද Update කරන ලදී.`);
+        alert(`🎉 සාර්ථකයි!\n\nඔබගේ ගිණුමට අදාළ Records ${userRecordCount}ක් සාර්ථකව Restore කර PC Hard Disk ගොනුවටද Update කරන ලදී.`);
         window.location.reload();
       } else {
         throw new Error('දත්ත ගබඩා කිරීමේදී ගැටලුවක් සිදු විය.');
@@ -378,7 +408,12 @@ export default function UserCloudBackup({ user: propUser }) {
     }
   };
 
+  // Pull Cloud to PC (Only allowed for Paid Pro Plan)
   const handlePullCloudToPc = async () => {
+    if (!planStatus.isCloudEnabled) {
+      alert('🔒 Cloud Sync පහසුකම Paid Pro Plan සඳහා පමණක් ලබා ගත හැක.\n\nඔබ දැනට Free Plan එකේ සිටින බැවින් පරිගණකයේ IndexedDB සහ Hard Disk Single JSON ගොනුව තුළ දත්ත 100% නොමිලේ සහ ආරක්‍ෂිතව සුරැකේ.');
+      return;
+    }
     if (!window.navigator.onLine) {
       alert('⚠️ Offline. Cloud එකෙන් ලබා ගැනීමට Internet සම්බන්ධතාවය අවශ්‍යයි.');
       return;
@@ -439,6 +474,7 @@ export default function UserCloudBackup({ user: propUser }) {
       }
 
       const saveRes = await saveAllRecordsToSingleJson(cleanUid, user?.email);
+      await DualStorageManager.syncToMasterDiskJson();
       await loadStats();
       await loadFirebaseCounts();
       await loadJsonCounts();
@@ -462,6 +498,7 @@ export default function UserCloudBackup({ user: propUser }) {
     setStatusMessage('💾 සියලුම Records තනි JSON ගොනුවට Hard Disk එකට Save වෙමින්...');
     try {
       const res = await saveAllRecordsToSingleJson(cleanUid, user?.email);
+      await DualStorageManager.syncToMasterDiskJson();
       await loadStats();
       await loadJsonCounts();
       setStatus('success');
@@ -500,6 +537,16 @@ export default function UserCloudBackup({ user: propUser }) {
     }
   };
 
+  const toggleSubscriptionTier = () => {
+    const nextTier = planStatus.isPaid ? 'free' : 'pro';
+    const confirmMsg = nextTier === 'pro' 
+      ? '🚀 Pro Tier (Paid Cloud Sync) සක්‍රීය කිරීමට අවශ්‍යද?' 
+      : '🔒 Free Tier (PC Local Dual-Storage Only) වෙත මාරු වීමට අවශ්‍යද?';
+    if (window.confirm(confirmMsg)) {
+      PlanManager.setPlanTier(nextTier);
+    }
+  };
+
   const filteredViewerRecords = viewer.records
     .filter((r) => {
       if (!viewer.search) return true;
@@ -520,21 +567,26 @@ export default function UserCloudBackup({ user: propUser }) {
         <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
           <span style={{ fontSize: '26px' }}>🗄️</span>
           <div>
-            <h2 style={{ margin: 0, fontSize: '18px', fontWeight: '700' }}>Universal Backup - 3 Sources Viewer (v4.8)</h2>
-            <div style={{ fontSize: '12px', color: '#93c5fd' }}>
+            <h2 style={{ margin: 0, fontSize: '18px', fontWeight: '700' }}>Universal Backup - 3 Sources Viewer (v5.0)</h2>
+            <div style={{ fontSize: '12px', color: '#93c5fd', marginTop: '4px' }}>
               👤 {user?.email || (cleanUid ? cleanUid.slice(0, 8) : 'Not Logged In')}{' '}
               <span style={{ background: cleanUid ? '#059669' : '#ef4444', padding: '2px 6px', borderRadius: '4px', fontSize: '10px', marginLeft: '6px' }}>
                 {cleanUid ? '🔒 Active Tenant' : '⚠️ Offline/Logged Out'}
               </span>
-              <span style={{ background: '#d97706', padding: '2px 6px', borderRadius: '4px', fontSize: '10px', marginLeft: '6px' }}>
-                📄 Single JSON Store
+              <span style={{ background: planStatus.isPaid ? '#0284c7' : '#10b981', padding: '2px 6px', borderRadius: '4px', fontSize: '10px', marginLeft: '6px', fontWeight: 'bold' }}>
+                {planStatus.isPaid ? '☁️ PRO TIER (Cloud Sync)' : '🛡️ FREE TIER (100% PC Dual-Storage)'}
               </span>
             </div>
           </div>
         </div>
-        <button onClick={() => { loadStats(); loadFirebaseCounts(); loadJsonCounts(); }} style={{ padding: '6px 14px', background: '#38bdf8', color: '#000', border: 'none', borderRadius: '6px', fontSize: '12px', fontWeight: 'bold', cursor: 'pointer' }}>
-          🔄 Refresh All 3
-        </button>
+        <div style={{ display: 'flex', gap: '8px' }}>
+          <button onClick={toggleSubscriptionTier} style={{ padding: '6px 12px', background: planStatus.isPaid ? '#475569' : '#0284c7', color: '#fff', border: 'none', borderRadius: '6px', fontSize: '11px', fontWeight: 'bold', cursor: 'pointer' }}>
+            {planStatus.isPaid ? 'Switch to Free' : '⚡ Upgrade to Pro'}
+          </button>
+          <button onClick={() => { loadStats(); loadFirebaseCounts(); loadJsonCounts(); }} style={{ padding: '6px 14px', background: '#38bdf8', color: '#000', border: 'none', borderRadius: '6px', fontSize: '12px', fontWeight: 'bold', cursor: 'pointer' }}>
+            🔄 Refresh All 3
+          </button>
+        </div>
       </div>
 
       {/* ── 3 SEPARATE COLUMNS (IndexedDB vs JSON vs Cloud) ── */}
@@ -543,7 +595,7 @@ export default function UserCloudBackup({ user: propUser }) {
         {/* Column 1: IndexedDB (Local PC DB) */}
         <div style={{ background: 'rgba(255,255,255,0.08)', borderRadius: '12px', padding: '16px', border: '1px solid rgba(56,189,248,0.4)' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '10px' }}>
-            <span style={{ fontWeight: '700', color: '#38bdf8', fontSize: '14px' }}>💻 PC IndexedDB</span>
+            <span style={{ fontWeight: '700', color: '#38bdf8', fontSize: '14px' }}>💻 1. PC IndexedDB (Free)</span>
             <strong style={{ color: '#38bdf8' }}>{stats._total || 0}</strong>
           </div>
           <div style={{ fontSize: '12px', color: '#cbd5e1' }}>
@@ -564,7 +616,7 @@ export default function UserCloudBackup({ user: propUser }) {
         {/* Column 2: Single JSON File (PC Hard Disk) */}
         <div style={{ background: 'rgba(255,255,255,0.08)', borderRadius: '12px', padding: '16px', border: '1px solid rgba(251,191,36,0.5)' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '10px' }}>
-            <span style={{ fontWeight: '700', color: '#fbbf24', fontSize: '14px' }}>📄 PC Single JSON File</span>
+            <span style={{ fontWeight: '700', color: '#fbbf24', fontSize: '14px' }}>📄 2. PC Single JSON File (Free)</span>
             <strong style={{ color: '#fbbf24' }}>{jsonCounts?._total ?? 0}</strong>
           </div>
           <div style={{ fontSize: '11px', color: '#fde68a', wordBreak: 'break-all', marginBottom: '8px' }}>
@@ -585,32 +637,49 @@ export default function UserCloudBackup({ user: propUser }) {
           </div>
         </div>
 
-        {/* Column 3: Firebase Cloud */}
-        <div style={{ background: 'rgba(255,255,255,0.08)', borderRadius: '12px', padding: '16px', border: '1px solid rgba(34,197,94,0.4)' }}>
+        {/* Column 3: Firebase Cloud (Paid Subscription Feature) */}
+        <div style={{ background: 'rgba(255,255,255,0.08)', borderRadius: '12px', padding: '16px', border: `1px solid ${planStatus.isCloudEnabled ? 'rgba(34,197,94,0.4)' : 'rgba(148,163,184,0.3)'}` }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '10px' }}>
-            <span style={{ fontWeight: '700', color: '#22c55e', fontSize: '14px' }}>☁️ Firebase Cloud</span>
-            <strong style={{ color: '#22c55e' }}>{loadingCloud ? '⏳' : `${firebaseCounts?._total || 0}`}</strong>
+            <span style={{ fontWeight: '700', color: planStatus.isCloudEnabled ? '#22c55e' : '#94a3b8', fontSize: '14px' }}>
+              ☁️ 3. Firebase Cloud {planStatus.isCloudEnabled ? '(Pro)' : '(Locked)'}
+            </span>
+            <strong style={{ color: planStatus.isCloudEnabled ? '#22c55e' : '#94a3b8' }}>
+              {!planStatus.isCloudEnabled ? '🔒 OFF' : loadingCloud ? '⏳' : `${firebaseCounts?._total || 0}`}
+            </strong>
           </div>
           <div style={{ fontSize: '12px', color: '#cbd5e1' }}>
-            {SCHEMAS.map((s) => (
-              <div key={s.key} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '4px 0', borderBottom: '1px solid rgba(255,255,255,0.06)' }}>
-                <span>{s.label}:</span>
-                <span style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
-                  <strong>{firebaseCounts?.[s.key] ?? 0}</strong>
-                  <button onClick={() => handleViewRecords('cloud', s.key)} style={{ background: '#22c55e', border: 'none', borderRadius: '4px', cursor: 'pointer', fontSize: '11px', padding: '2px 6px', color: '#fff' }}>
-                    👁️ Cloud
-                  </button>
-                </span>
+            {!planStatus.isCloudEnabled ? (
+              <div style={{ padding: '20px 10px', textAlign: 'center', color: '#94a3b8' }}>
+                <div style={{ fontSize: '24px', marginBottom: '8px' }}>🔒</div>
+                <strong>Free Tier Active</strong>
+                <p style={{ fontSize: '11px', margin: '6px 0 12px' }}>
+                  Cloud Sync සක්‍රීය වන්නේ Pro Plan සඳහා පමණි. ඔබගේ දත්ත PC IndexedDB &amp; Hard Disk JSON හි සුරැකේ.
+                </p>
+                <button onClick={toggleSubscriptionTier} style={{ padding: '6px 12px', background: '#0284c7', color: '#fff', border: 'none', borderRadius: '6px', fontSize: '11px', fontWeight: 'bold', cursor: 'pointer' }}>
+                  ⚡ Activate Pro
+                </button>
               </div>
-            ))}
+            ) : (
+              SCHEMAS.map((s) => (
+                <div key={s.key} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '4px 0', borderBottom: '1px solid rgba(255,255,255,0.06)' }}>
+                  <span>{s.label}:</span>
+                  <span style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+                    <strong>{firebaseCounts?.[s.key] ?? 0}</strong>
+                    <button onClick={() => handleViewRecords('cloud', s.key)} style={{ background: '#22c55e', border: 'none', borderRadius: '4px', cursor: 'pointer', fontSize: '11px', padding: '2px 6px', color: '#fff' }}>
+                      👁️ Cloud
+                    </button>
+                  </span>
+                </div>
+              ))
+            )}
           </div>
         </div>
       </div>
 
       {/* Main Buttons */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '12px', marginBottom: '16px' }}>
-        <button onClick={handlePullCloudToPc} disabled={pulling || !cleanUid} style={{ padding: '14px', borderRadius: '10px', border: 'none', background: '#0284c7', color: 'white', fontWeight: '700', fontSize: '14px', cursor: 'pointer' }}>
-          {pulling ? '⏳ බාගත වෙමින්...' : '☁️ ➔ 💻 Pull Cloud to PC + JSON'}
+        <button onClick={handlePullCloudToPc} disabled={pulling || !cleanUid} style={{ padding: '14px', borderRadius: '10px', border: 'none', background: planStatus.isCloudEnabled ? '#0284c7' : '#475569', color: 'white', fontWeight: '700', fontSize: '14px', cursor: planStatus.isCloudEnabled ? 'pointer' : 'not-allowed' }}>
+          {pulling ? '⏳ බාගත වෙමින්...' : planStatus.isCloudEnabled ? '☁️ ➔ 💻 Pull Cloud to PC + JSON' : '🔒 Pull Cloud (Pro Feature)'}
         </button>
         <button onClick={handleSaveSingleJsonNow} disabled={savingJson || !cleanUid} style={{ padding: '14px', borderRadius: '10px', border: 'none', background: '#d97706', color: 'white', fontWeight: '700', fontSize: '14px', cursor: 'pointer' }}>
           {savingJson ? '⏳ Saving...' : '📄 Save ALL to Single JSON NOW'}

@@ -1,5 +1,6 @@
 // C:\Users\chandana\StudioProjects\weerakkodi_pos_app\main.js
 // ✅ Weerakkodi POS - Ultra-Stable Electron Main Process
+// ✅ Dual-Storage (IndexedDB + Master Disk JSON File) Architecture
 // ✅ Safe from Quota DB Lock, Multi-Instance Conflicts, GPU Crashes & Route 404s
 
 const { app, BrowserWindow, ipcMain, dialog, shell, session, net } = require('electron');
@@ -315,8 +316,55 @@ app.on('activate', () => {
 });
 
 // ══════════════════════════════════════════════════════
-// 9. IPC HANDLERS - Hard Disk Backups, Printing & System
+// 9. IPC HANDLERS - Master JSON, Backups, Printing & System
 // ══════════════════════════════════════════════════════
+
+// 🌟 Master Single JSON Database File Handler (Atomic Safe Write with Backup)
+ipcMain.handle('save-master-json', async (_event, dataString) => {
+  try {
+    const backupDir = getBackupDirectory();
+    if (!fs.existsSync(backupDir)) fs.mkdirSync(backupDir, { recursive: true });
+
+    const masterFilePath = path.join(backupDir, 'weerakkodi_pos_master.json');
+    const backupFilePath = path.join(backupDir, 'weerakkodi_pos_master.bak.json');
+    const tempFilePath = path.join(backupDir, 'weerakkodi_pos_master.tmp');
+
+    // 1. කලින් තිබූ File එක Backup ගොනුවක් ලෙස Copy කර තබාගැනීම
+    if (fs.existsSync(masterFilePath)) {
+      try { fs.copyFileSync(masterFilePath, backupFilePath); } catch (e) {}
+    }
+
+    // 2. Temp file එකට ලියා ක්ෂණිකව Rename කිරීම (Power Cut වලදී Data Corrupt වීම 100% වළකයි)
+    await fs.promises.writeFile(tempFilePath, dataString, 'utf-8');
+    await fs.promises.rename(tempFilePath, masterFilePath);
+
+    return { success: true, path: masterFilePath, timestamp: new Date().toISOString() };
+  } catch (err) {
+    console.error('[Electron] Error saving master JSON:', err);
+    return { success: false, error: err.message };
+  }
+});
+
+// 🌟 Load Master Single JSON Database File
+ipcMain.handle('load-master-json', async () => {
+  try {
+    const backupDir = getBackupDirectory();
+    const masterFilePath = path.join(backupDir, 'weerakkodi_pos_master.json');
+    const backupFilePath = path.join(backupDir, 'weerakkodi_pos_master.bak.json');
+
+    if (fs.existsSync(masterFilePath)) {
+      const content = await fs.promises.readFile(masterFilePath, 'utf-8');
+      return { success: true, data: content, path: masterFilePath };
+    } else if (fs.existsSync(backupFilePath)) {
+      const content = await fs.promises.readFile(backupFilePath, 'utf-8');
+      return { success: true, data: content, path: backupFilePath, isBackup: true };
+    }
+    return { success: true, data: null, notFound: true };
+  } catch (err) {
+    console.error('[Electron] Error loading master JSON:', err);
+    return { success: false, error: err.message };
+  }
+});
 
 // Save general JSON data to local PC disk
 ipcMain.handle('save-local-data', async (_event, { key, data, customPath }) => {
